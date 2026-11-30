@@ -15,7 +15,12 @@
 """Business logic and totals tests for the UCP Shopping vertical."""
 
 from absl.testing import absltest
-from framework.decorators import requires_capability
+from framework.decorators import (
+  no_rule,
+  partly,
+  requires_capability,
+  spec_assert,
+)
 from shopping.base import ShoppingIntegrationTestBase
 from ucp_sdk.models.schemas.shopping import checkout as checkout
 from ucp_sdk.models.schemas.shopping import (
@@ -57,6 +62,14 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
   - GET /checkout-sessions/{id}
   """
 
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-CHECKOUT-0016",  # line total MUST be price x quantity
+      "a quantity of 1 with integer prices only, so scale and rounding "
+      "aren't checked",
+    ),
+    "REQ-SHOPPING-CHECKOUT-0134",  # Exactly one "total" MUST be present
+  )
   def test_totals_calculation_on_create(self):
     """Test that totals are calculated correctly upon checkout creation.
 
@@ -96,6 +109,9 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     # Verify Totals Breakdown
     self.assert_totals_consistent(checkout_obj, expected_price)
 
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0134",  # Exactly one "total" MUST be present
+  )
   def test_totals_recalculation_on_update(self):
     """Test that totals are recalculated correctly upon checkout update.
 
@@ -143,6 +159,14 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     expected_total = expected_price * 2
     self.assert_totals_consistent(updated_checkout, expected_total)
 
+  @no_rule(
+    "buyer_consent.md: the business advertises each purpose and segment"
+    " (buyer_consent.json requires granted, source and description) and the"
+    " platform confirms by echoing them; the test checks that shape and that"
+    " a confirm leaves the advertised set unchanged, which the page describes"
+    " without a keyword. Completeness (REQ-SHOPPING-BUYER-CONSENT-0005) is"
+    " not observable over the wire"
+  )
   @requires_capability("dev.ucp.shopping.buyer_consent")
   def test_buyer_consent(self):
     """Test that buyer consent is exchanged in the shape of the target release.
@@ -365,6 +389,11 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
       }
     return entry
 
+  @no_rule(
+    "checkout/index.md, Update Checkout: the request 'will replace the "
+    "existing checkout session state on the business side', with no "
+    "keyword"
+  )
   def test_buyer_info_persistence(self):
     """Test that buyer information is persisted on update.
 
