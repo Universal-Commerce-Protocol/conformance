@@ -187,6 +187,32 @@ class CapabilityGatingTest(unittest.TestCase):
     self.assertEqual(problems(result), [])
     self.assertEqual(result.skipped, [])
 
+  def test_search_only_server_gets_the_agent_check(self):
+    """Test that a missing ucp-agent is checked without catalog lookup."""
+    server = FakeMcpServer(["search_catalog"])
+    result, _ = run_test(
+      catalog_suite.McpCatalogTest("test_ucp_agent_is_required"),
+      profile([SEARCH], ["mcp"]),
+      server,
+    )
+    self.assertEqual(result.skipped, [])
+    self.assertEqual(
+      [call["name"] for call in server.calls], ["search_catalog"]
+    )
+    self.assertNotIn("ucp-agent", server.calls[0]["arguments"]["meta"])
+    # The stand-in answers every call, so the check has to fail on it.
+    self.assertEqual(len(result.failures), 1)
+
+  def test_lookup_server_gets_the_agent_check_on_get_product(self):
+    """Test that get_product carries the check when lookup is advertised."""
+    server = FakeMcpServer(["search_catalog", "get_product"])
+    run_test(
+      catalog_suite.McpCatalogTest("test_ucp_agent_is_required"),
+      profile([SEARCH, LOOKUP], ["mcp"]),
+      server,
+    )
+    self.assertEqual([call["name"] for call in server.calls], ["get_product"])
+
   def test_checkout_suite_skips_without_checkout(self):
     """Test that the checkout suite still needs the checkout capability."""
     result, _ = run_test(
@@ -246,6 +272,28 @@ class TransportTest(unittest.TestCase):
     self.assertEqual(result.skipped, [])
 
 
+class InitializedNotificationTest(unittest.TestCase):
+  """Tests for the notification that ends the MCP handshake."""
+
+  def test_a_refused_notification_fails_the_test(self):
+    """Test that an HTTP error for notifications/initialized is not ignored."""
+    server = FakeMcpServer(["create_cart"])
+
+    def refuse_notifications(request: httpx.Request) -> httpx.Response:
+      if "id" not in json.loads(request.content):
+        return httpx.Response(400, text="no session")
+      return server(request)
+
+    result, _ = run_test(
+      cart_suite.McpCartTest("test_lists_cart_tools"),
+      profile([CART], ["mcp"]),
+      refuse_notifications,
+    )
+    self.assertEqual(len(result.failures), 1)
+    self.assertIn("notifications/initialized", result.failures[0][1])
+    self.assertIn("400", result.failures[0][1])
+
+
 class McpEntryTest(unittest.TestCase):
   """Tests for finding the MCP entry of the shopping service."""
 
@@ -299,6 +347,14 @@ class EventStreamTest(unittest.TestCase):
     text = 'data: {"jsonrpc":"2.0",\r\ndata: "id":3,"result":{}}\r\n\r\n'
     self.assertEqual(self.test._rpc_body(self.response(text), 3)["id"], 3)
 
+  def test_reads_lone_cr_line_ends(self):
+    """Test a stream whose lines end with a carriage return alone."""
+    text = (
+      ": keep-alive\r\r"
+      'event: message\rdata: {"jsonrpc":"2.0",\rdata: "id":5,"result":{}}\r\r'
+    )
+    self.assertEqual(self.test._rpc_body(self.response(text), 5)["id"], 5)
+
   def test_boolean_id_is_not_the_request_id(self):
     """Test that a message whose id is `true` does not answer request 1."""
     text = 'data: {"jsonrpc":"2.0","id":true,"result":{}}\n\n'
@@ -350,6 +406,24 @@ class CheckoutArgumentTest(unittest.TestCase):
           self.assertNotIn(field, argument)
         self.assertEqual(argument["line_items"][0]["quantity"], 1)
         self.assertIn("payment", argument)
+
+  def test_has_no_fields_the_request_schema_omits(self):
+    """Test that nothing marked `ucp_request: "omit"` is sent."""
+    self.serve([CHECKOUT])
+    argument = self.test.create_argument()
+    self.assertNotIn("currency", argument)
+    self.assertNotIn("handlers", argument["payment"])
+    self.assertEqual(
+      argument["line_items"],
+      [{"item": {"id": self.test.product_sku()}, "quantity": 1}],
+    )
+
+  def test_buyer_uses_the_fields_of_the_buyer_schema(self):
+    """Test that the default buyer has no field the schema lacks."""
+    self.assertLessEqual(
+      set(checkout_suite.McpCheckoutTest.DEFAULT_BUYER),
+      {"first_name", "last_name", "email", "phone_number"},
+    )
 
   def test_carries_fulfillment_when_advertised(self):
     """Test that a server with fulfillment is sent a fulfillment block."""

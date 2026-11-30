@@ -51,8 +51,13 @@ CHECKOUT_TOOLS = (
 
 # Fields of the payload ShoppingIntegrationTestBase builds for REST that a
 # create_checkout call must not carry: the checkout has no id before it is
-# created, and the others are for the business to set.
-NOT_IN_CREATE_ARGUMENT = frozenset({"id", "status", "ucp", "totals", "links"})
+# created, and the others are for the business to set. The schemas mark them
+# `ucp_request: "omit"`, so a server that forbids unknown fields answers them
+# with JSON-RPC's "invalid params".
+NOT_IN_CREATE_ARGUMENT = frozenset(
+  {"id", "status", "ucp", "totals", "links", "currency"}
+)
+NOT_IN_CREATE_LINE_ITEM = frozenset({"id", "totals"})
 
 FULFILLMENT = "dev.ucp.shopping.fulfillment"
 
@@ -72,7 +77,8 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
   # Some servers need to know the buyer before they complete a checkout.
   DEFAULT_BUYER = {
     "email": "conformance-test-buyer@example.com",
-    "name": "Conformance Test Buyer",
+    "first_name": "Conformance",
+    "last_name": "Test Buyer",
   }
 
   def fetch_checkout(self, checkout_id: str) -> Any:
@@ -111,7 +117,20 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
     payload = self.create_checkout_payload(**kwargs).model_dump(
       mode="json", by_alias=True, exclude_none=True
     )
-    return {k: v for k, v in payload.items() if k not in NOT_IN_CREATE_ARGUMENT}
+    argument = {
+      k: v for k, v in payload.items() if k not in NOT_IN_CREATE_ARGUMENT
+    }
+    argument["line_items"] = [
+      {
+        **{k: v for k, v in li.items() if k not in NOT_IN_CREATE_LINE_ITEM},
+        # The business prices the item; the request only names it.
+        "item": {k: v for k, v in li["item"].items() if k != "price"},
+      }
+      for li in argument["line_items"]
+    ]
+    # The business lists its payment handlers in the response.
+    argument.get("payment", {}).pop("handlers", None)
+    return argument
 
   def ready_for_completion(self, checkout_id: str) -> dict[str, Any]:
     """Return the checkout once nothing but payment is left to complete it.
@@ -397,6 +416,8 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
         "complete_checkout", meta=meta, id=checkout_id, checkout=payment
       )
     )
+    # Two identical error payloads must not pass for a replayed order.
+    self.assertEqual(first.get("status"), "completed", msg=str(first))
     self.assertEqual(replay, first)
 
     other_payment = get_valid_payment_payload()
