@@ -316,15 +316,15 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     )
 
   @no_rule(
-    "checkout/index.md, Get Checkout and Complete Checkout: Get exposes the "
-    "latest checkout state, and a synchronously completed checkout carries "
-    "the placed order. This checks the Business response in the recovery "
-    "scenario."
+    "checkout/index.md, Get Checkout and Complete Checkout: the Business "
+    "exposes the latest checkout state and a synchronously completed "
+    "checkout includes the placed order. Both are described without an "
+    "RFC 2119 keyword."
   )
   def test_get_checkout_after_lost_complete_response(self) -> None:
-    """Recover the placed order by reading the checkout after response loss."""
-    if self.ucp_version != "2026-08-25":
-      self.skipTest("Lost-response fixture targets UCP 2026-08-25")
+    """Verify the Business exposes the placed order through Get Checkout."""
+    if self.ucp_version < "2026-08-25":
+      self.skipTest("Lost-response fixture requires UCP 2026-08-25 or later")
 
     checkout_data = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
     checkout_id = checkout_data["id"]
@@ -332,8 +332,8 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     discarded: list[httpx.Response] = []
 
     def discard_complete_response(response: httpx.Response) -> None:
-      # Drain the server response before simulating loss at the client
-      # boundary. Keep it only as the test oracle for the later Get.
+      # Simulate response loss at the test-client boundary. The test keeps
+      # the Business's response to compare its order ID with the later Get.
       response.read()
       discarded.append(response)
       raise httpx.ReadError(
