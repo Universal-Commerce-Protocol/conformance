@@ -57,6 +57,7 @@ class CardCredentialTest(ShoppingIntegrationTestBase):
 
     payment_payload = get_valid_payment_payload()
     payment_instrument = payment_payload["payment"]["instruments"][0]
+    payment_instrument["type"] = "card"
     payment_instrument["credential"] = {
       "type": "card",
       "card_number_type": "fpan",

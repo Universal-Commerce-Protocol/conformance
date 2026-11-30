@@ -23,6 +23,7 @@ from unittest.mock import patch
 from common.payments import card_credential_test, token_binding_test
 import httpx
 from shopping import base
+from shopping.validation import validation_test
 
 
 class PaymentFixtureTest(unittest.TestCase):
@@ -36,7 +37,14 @@ class PaymentFixtureTest(unittest.TestCase):
     self.patch.start()
     self.addCleanup(self.patch.stop)
 
-  def exercise(self, test_class, method, expected_handler, expected_token=None):
+  def exercise(
+    self,
+    test_class,
+    method,
+    expected_handler,
+    expected_token=None,
+    expected_status=200,
+  ):
     """Invoke a real payment test against an independently checked request."""
     case = test_class(method)
     requests = []
@@ -48,7 +56,10 @@ class PaymentFixtureTest(unittest.TestCase):
       if expected_token is not None:
         self.assertEqual(instrument["credential"]["token"], expected_token)
       requests.append(instrument)
-      return httpx.Response(200, json={"status": "completed"})
+      return httpx.Response(
+        expected_status,
+        json={"status": "completed", "detail": "Payment failed"},
+      )
 
     with (
       httpx.Client(transport=httpx.MockTransport(handler)) as client,
@@ -58,7 +69,7 @@ class PaymentFixtureTest(unittest.TestCase):
         case, "get_shopping_url", return_value="https://store.test/complete"
       ),
       patch.object(case, "get_headers", return_value={}),
-      patch("common.payments.card_credential_test.checkout.Checkout") as model,
+      patch("ucp_sdk.models.schemas.shopping.checkout.Checkout") as model,
     ):
       model.return_value.id = "chk"
       getattr(case, method)()
@@ -75,6 +86,41 @@ class PaymentFixtureTest(unittest.TestCase):
     )
     self.assertEqual(instrument["credential"]["type"], "card")
     self.assertEqual(instrument["credential"]["number"], "4242424242424242")
+
+  def test_card_overrides_configured_instrument_type(self):
+    """A non-card fixture still produces a consistent card instrument."""
+    self.data.payment_instruments[0]["type"] = "wallet"
+    instrument = self.exercise(
+      card_credential_test.CardCredentialTest,
+      "test_card_credential_payment",
+      "mock_payment_handler",
+    )
+    self.assertEqual(instrument["type"], "card")
+    self.assertEqual(instrument["credential"]["type"], "card")
+    self.assertEqual(self.data.payment_instruments[0]["type"], "wallet")
+
+  def test_payment_failure_uses_configured_failing_token(self):
+    """The failure test submits the merchant's instr_fail credential."""
+    failing = next(
+      row for row in self.data.payment_instruments if row["id"] == "instr_fail"
+    )
+    failing["token"] = "merchant_failure_token"
+    instrument = self.exercise(
+      validation_test.ValidationTest,
+      "test_payment_failure",
+      "mock_payment_handler",
+      "merchant_failure_token",
+      expected_status=402,
+    )
+    self.assertEqual(instrument["id"], "instr_fail")
+
+  def test_missing_failing_instrument_is_a_configuration_error(self):
+    """Missing instr_fail names the row the merchant must configure."""
+    self.data.payment_instruments = [
+      row for row in self.data.payment_instruments if row["id"] != "instr_fail"
+    ]
+    with self.assertRaisesRegex(ValueError, "instr_fail"):
+      base.get_valid_payment_payload("instr_fail")
 
   def test_token_uses_configured_handler(self):
     """The token-binding test reads the same handler as other payments."""
