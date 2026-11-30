@@ -137,10 +137,11 @@ class McpCatalogTest(McpIntegrationTestBase):
       variants = product.get("variants")
       self.assertTrue(variants, msg=f"{product.get('id')}: no variants")
       for variant in variants:
-        price = variant.get("price", {})
+        price = variant.get("price") or {}
         self.assertIsInstance(price.get("amount"), int, msg=str(variant))
         # bool is a subclass of int, and JSON `true` is not an amount.
         self.assertNotIsInstance(price.get("amount"), bool, msg=str(variant))
+        self.assertGreaterEqual(price["amount"], 0, msg=str(variant))
         self.assertRegex(str(price.get("currency")), r"^[A-Z]{3}$")
 
   @requires_capability(SEARCH)
@@ -172,7 +173,8 @@ class McpCatalogTest(McpIntegrationTestBase):
     )
 
     first_ids = {p.get("id") for p in self.products_of(first)}
-    second_ids = {p.get("id") for p in self.products_of(second)}
+    # A product without an id must not make the second page look filled.
+    second_ids = {p.get("id") for p in self.products_of(second) if p.get("id")}
     self.assertTrue(second_ids, msg="The second page is empty")
     self.assertFalse(first_ids & second_ids, msg="The second page repeats")
 

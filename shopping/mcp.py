@@ -151,7 +151,11 @@ class McpIntegrationTestBase(BaseIntegrationTest):
     else:
       messages = [self._parse_json(response.text)]
     for message in messages:
-      if isinstance(message, dict) and message.get("id") == rpc_id:
+      if not isinstance(message, dict):
+        continue
+      msg_id = message.get("id")
+      # bool is a subclass of int, and JSON `true` is not the id 1.
+      if not isinstance(msg_id, bool) and msg_id == rpc_id:
         return message
     self.fail(f"No JSON-RPC response for id {rpc_id} in: {response.text!r}")
 

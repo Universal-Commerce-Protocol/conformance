@@ -54,6 +54,8 @@ CHECKOUT_TOOLS = (
 # created, and the others are for the business to set.
 NOT_IN_CREATE_ARGUMENT = frozenset({"id", "status", "ucp", "totals", "links"})
 
+FULFILLMENT = "dev.ucp.shopping.fulfillment"
+
 
 @requires_capability("dev.ucp.shopping.checkout")
 class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
@@ -92,12 +94,35 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
       )
     )
 
+  def _supports_fulfillment(self) -> bool:
+    """Return whether the server advertises the fulfillment extension."""
+    return bool(
+      self.server_profile
+      and self.server_profile.supports_capability(FULFILLMENT)
+    )
+
   def create_argument(self, **kwargs: Any) -> dict[str, Any]:
-    """Build the `checkout` argument of a create_checkout call."""
+    """Build the `checkout` argument of a create_checkout call.
+
+    Fulfillment is optional for a checkout server, so the argument carries
+    a `fulfillment` block only when the server advertises the extension.
+    """
+    kwargs.setdefault("include_fulfillment", self._supports_fulfillment())
     payload = self.create_checkout_payload(**kwargs).model_dump(
       mode="json", by_alias=True, exclude_none=True
     )
     return {k: v for k, v in payload.items() if k not in NOT_IN_CREATE_ARGUMENT}
+
+  def ready_for_completion(self, checkout_id: str) -> dict[str, Any]:
+    """Return the checkout once nothing but payment is left to complete it.
+
+    A fulfillment option is selected when the server advertises fulfillment.
+    A checkout-only server, one that sells digital goods for example, has
+    none to select, so the checkout is read as it is.
+    """
+    if self._supports_fulfillment():
+      return self.ensure_fulfillment_ready(checkout_id)
+    return self.fetch_checkout(checkout_id)
 
   def create_over_mcp(self, **kwargs: Any) -> dict[str, Any]:
     """Create a checkout through create_checkout and return it."""
@@ -216,7 +241,7 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
     """
     created = self.create_over_mcp(buyer=self.DEFAULT_BUYER)
     checkout_id = created["id"]
-    self.ensure_fulfillment_ready(checkout_id)
+    self.ready_for_completion(checkout_id)
 
     completed = self.tool_payload(
       self.call_tool(
@@ -284,7 +309,7 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
     """
     created = self.create_over_mcp(buyer=self.DEFAULT_BUYER)
     checkout_id = created["id"]
-    ready = self.ensure_fulfillment_ready(checkout_id)
+    ready = self.ready_for_completion(checkout_id)
 
     self.assert_not_processed(
       self.call_tool(
@@ -358,7 +383,7 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
     """
     created = self.create_over_mcp(buyer=self.DEFAULT_BUYER)
     checkout_id = created["id"]
-    self.ensure_fulfillment_ready(checkout_id)
+    self.ready_for_completion(checkout_id)
     meta = self.request_meta()
     payment = get_valid_payment_payload()
 

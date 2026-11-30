@@ -38,6 +38,7 @@ from shopping import mcp
 
 CHECKOUT = "dev.ucp.shopping.checkout"
 CART = "dev.ucp.shopping.cart"
+FULFILLMENT = "dev.ucp.shopping.fulfillment"
 SEARCH = "dev.ucp.shopping.catalog.search"
 LOOKUP = "dev.ucp.shopping.catalog.lookup"
 
@@ -298,6 +299,12 @@ class EventStreamTest(unittest.TestCase):
     text = 'data: {"jsonrpc":"2.0",\r\ndata: "id":3,"result":{}}\r\n\r\n'
     self.assertEqual(self.test._rpc_body(self.response(text), 3)["id"], 3)
 
+  def test_boolean_id_is_not_the_request_id(self):
+    """Test that a message whose id is `true` does not answer request 1."""
+    text = 'data: {"jsonrpc":"2.0","id":true,"result":{}}\n\n'
+    with self.assertRaises(AssertionError):
+      self.test._rpc_body(self.response(text), 1)
+
   def test_fails_without_an_answer(self):
     """Test that a stream with no response for the request fails."""
     for text in ("", "data: not json\n\n", 'data: {"id":1,"result":{}}\n\n'):
@@ -325,19 +332,72 @@ class CheckoutArgumentTest(unittest.TestCase):
       Path(DEFAULT_CONFORMANCE_INPUT).read_text(encoding="utf-8")
     )
 
+  def serve(self, capabilities: list[str]) -> None:
+    """Stand in a server that advertises these capabilities."""
+    patcher = mock.patch.object(
+      BaseIntegrationTest, "server_profile", profile(capabilities, ["mcp"])
+    )
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
   def test_has_no_id_or_business_fields(self):
     """Test that the argument leaves out what the business assigns."""
-    argument = self.test.create_argument()
-    for field in ("id", "status", "ucp", "totals", "links"):
-      self.assertNotIn(field, argument)
-    self.assertEqual(argument["line_items"][0]["quantity"], 1)
-    self.assertIn("payment", argument)
-    self.assertIn("fulfillment", argument)
+    for capabilities in ([CHECKOUT], [CHECKOUT, FULFILLMENT]):
+      with self.subTest(capabilities=capabilities):
+        self.serve(capabilities)
+        argument = self.test.create_argument()
+        for field in ("id", "status", "ucp", "totals", "links"):
+          self.assertNotIn(field, argument)
+        self.assertEqual(argument["line_items"][0]["quantity"], 1)
+        self.assertIn("payment", argument)
+
+  def test_carries_fulfillment_when_advertised(self):
+    """Test that a server with fulfillment is sent a fulfillment block."""
+    self.serve([CHECKOUT, FULFILLMENT])
+    self.assertTrue(self.test.create_argument()["fulfillment"]["methods"])
+
+  def test_checkout_only_server_gets_no_fulfillment(self):
+    """Test that fulfillment is not sent to a server that lacks it."""
+    self.serve([CHECKOUT])
+    self.assertNotIn("fulfillment", self.test.create_argument())
+
+  def test_caller_can_override_fulfillment(self):
+    """Test that an explicit include_fulfillment wins over the profile."""
+    self.serve([CHECKOUT, FULFILLMENT])
+    argument = self.test.create_argument(include_fulfillment=False)
+    self.assertNotIn("fulfillment", argument)
 
   def test_carries_buyer(self):
     """Test that a buyer given to the helper reaches the argument."""
+    self.serve([CHECKOUT])
     buyer = checkout_suite.McpCheckoutTest.DEFAULT_BUYER
     self.assertEqual(self.test.create_argument(buyer=buyer)["buyer"], buyer)
+
+  def test_selects_fulfillment_before_completion_when_advertised(self):
+    """Test that a fulfillment option is selected on a server that has it."""
+    self.serve([CHECKOUT, FULFILLMENT])
+    with (
+      mock.patch.object(
+        self.test, "ensure_fulfillment_ready", return_value={"id": "c1"}
+      ) as select,
+      mock.patch.object(self.test, "fetch_checkout") as fetch,
+    ):
+      self.assertEqual(self.test.ready_for_completion("c1"), {"id": "c1"})
+    select.assert_called_once_with("c1")
+    fetch.assert_not_called()
+
+  def test_checkout_only_server_is_read_before_completion(self):
+    """Test that no fulfillment update is sent to a checkout-only server."""
+    self.serve([CHECKOUT])
+    with (
+      mock.patch.object(self.test, "ensure_fulfillment_ready") as select,
+      mock.patch.object(
+        self.test, "fetch_checkout", return_value={"id": "c1"}
+      ) as fetch,
+    ):
+      self.assertEqual(self.test.ready_for_completion("c1"), {"id": "c1"})
+    fetch.assert_called_once_with("c1")
+    select.assert_not_called()
 
 
 class ProductSkuTest(unittest.TestCase):
