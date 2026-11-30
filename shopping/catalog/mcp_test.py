@@ -313,7 +313,6 @@ class McpCatalogTest(McpIntegrationTestBase):
     self.assertTrue(errors, msg=f"Expected an error message: {payload}")
     self.assertNotIn("product", payload)
 
-  @requires_capability(LOOKUP)
   @no_rule(
     'catalog/mcp.md, Request Metadata: meta["ucp-agent"] is required '
     "on all requests, in bold but without an RFC 2119 keyword; the "
@@ -323,14 +322,23 @@ class McpCatalogTest(McpIntegrationTestBase):
   def test_ucp_agent_is_required(self) -> None:
     """Test that a call without meta["ucp-agent"] fails discovery.
 
-    Given a get_product call whose meta names no platform profile,
+    Given a catalog call whose meta names no platform profile, get_product
+    when the server advertises lookup and search_catalog when it advertises
+    only search,
     When it is sent,
     Then the server answers with the discovery error, as REST does for a
     missing profile URL, or rejects the arguments as invalid.
     """
-    body = self.call_tool(
-      "get_product", meta={}, catalog={"id": self.known_product_id()}
-    )
+    if self.server_profile.supports_capability(LOOKUP):
+      name, catalog = "get_product", {"id": self.known_product_id()}
+    elif self.server_profile.supports_capability(SEARCH):
+      # The call is turned away before the search runs, so any query does.
+      query = self.catalog_config.get("search_query") or "conformance"
+      name, catalog = "search_catalog", {"query": query}
+    else:
+      self.skipTest("Server advertises neither catalog search nor lookup")
+
+    body = self.call_tool(name, meta={}, catalog=catalog)
 
     self.assert_missing_agent_rejected(body)
 
