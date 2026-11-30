@@ -128,13 +128,29 @@ class CheckoutEscalationTest(ShoppingIntegrationTestBase):
           continue_url,
           f"{step} returned requires_escalation without continue_url",
         )
+        self.assertIsInstance(
+          continue_url,
+          str,
+          f"{step} returned continue_url {continue_url!r}, which is not a "
+          "string",
+        )
         parts = urlsplit(continue_url)
         self.assertTrue(
           parts.scheme == "https" and parts.netloc,
           f"{step} returned continue_url {continue_url!r}, which is not an "
           "absolute HTTPS URL",
         )
-        severities = {m.get("severity") for m in body.get("messages") or []}
+        messages = body.get("messages") or []
+        self.assertIsInstance(
+          messages,
+          list,
+          f"{step} returned messages {messages!r}, which is not a list",
+        )
+        severities = {
+          m.get("severity")
+          for m in messages
+          if isinstance(m, dict) and m.get("type") == "error"
+        }
         self.assertTrue(
           severities & _ESCALATION_SEVERITIES,
           f"{step} returned requires_escalation with no message of severity "
