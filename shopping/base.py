@@ -628,7 +628,9 @@ def explains(
 
   """
   path = str(message.get("path") or "")
-  if path and any(path == p or path.startswith(p) for p in paths):
+  if path and any(
+    path == p or path.startswith((f"{p}.", f"{p}[")) for p in paths
+  ):
     return True
   if message.get("code") in codes:
     return True
@@ -1008,9 +1010,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     and messages array"). A transport-level 4xx, the posture the sample
     server implements, is accepted too. Each posture is checked strictly:
 
-    * 4xx: the body describes the problem (a UCP Error Response whose
-      error message explains it, or a `detail` / text that mentions one
-      of `words`).
+    * 4xx: the body describes the problem — a UCP Error Response (`messages[]`
+      with the full error envelope), a REST protocol-error JSON object
+      (`{"code": ..., "content": ...}`), or a `detail` / plain-text body that
+      mentions one of `words`.
     * 200/201: `messages[]` carries at least one `type: "error"` entry
       with the full envelope (type, code, content, severity, which
       message_error.json requires), and at least one error explains the
@@ -1025,7 +1028,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         and the checkout must not have been completed by the failed
         call — unless `terminal` names the status the session already
         had (`"completed"` or `"canceled"`), in which case the business
-        returned it unchanged, order and all.
+        returned it unchanged (with no `order` when `"canceled"`).
 
     Args:
       response: The response to the refused request.
@@ -1044,7 +1047,16 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       return
 
     self.assert_response_status(response, [200, 201])
-    data = response.json()
+    try:
+      data = response.json()
+    except ValueError:
+      data = None
+    self.assertIsInstance(
+      data,
+      dict,
+      f"A refusal ({about}) answered with {response.status_code} must return"
+      f" a JSON object; got: {response.text[:500]}",
+    )
     errors = error_messages(data)
     self.assertTrue(
       errors,
@@ -1052,13 +1064,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       " an in-band messages[] entry of type 'error' (checkout/index.md,"
       f" Error Handling); got: {response.text[:500]}",
     )
-    for message in errors:
-      for field in ("type", "code", "content", "severity"):
-        self.assertTrue(
-          message.get(field),
-          f"Error message missing required field '{field}' "
-          f"(message_error.json): {message}",
-        )
+    self._assert_error_envelope(errors)
     self.assertTrue(
       any(explains(m, paths=paths, codes=codes, words=words) for m in errors),
       f"Expected an error message about {about} (a path under"
@@ -1094,6 +1100,12 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         f"A refusal on a {terminal} session must return it unchanged;"
         f" got status {data.get('status')!r}",
       )
+      if terminal == "canceled":
+        self.assertIsNone(
+          data.get("order"),
+          "A canceled checkout carrying an in-band refusal must not carry an"
+          " order",
+        )
       return
     self.assertIn(
       data.get("status"),
@@ -1105,6 +1117,16 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       data.get("order"),
       "A checkout carrying an in-band refusal must not carry an order",
     )
+
+  def _assert_error_envelope(self, errors: list[dict[str, Any]]) -> None:
+    """Assert every error message carries the required message_error fields."""
+    for message in errors:
+      for field in ("type", "code", "content", "severity"):
+        self.assertTrue(
+          message.get(field),
+          f"Error message missing required field '{field}' "
+          f"(message_error.json): {message}",
+        )
 
   def _assert_structured_4xx_error(
     self,
@@ -1127,15 +1149,27 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         f"A 4xx Error Response ({about}) must carry at least one error"
         f" message; got: {response.text[:500]}",
       )
+      self._assert_error_envelope(errors)
       self.assertTrue(
         any(explains(m, paths=paths, codes=codes, words=words) for m in errors),
         f"Expected the 4xx error message to be about {about}; got:\n"
         f"{describe_messages(errors)}",
       )
       return
-    text = (
-      str(data.get("detail")) if isinstance(data, dict) else response.text
-    ).casefold()
+    if isinstance(data, dict) and ("code" in data or "content" in data):
+      # REST binding protocol-error object: {"code": ..., "content": ...}.
+      self.assertTrue(
+        explains(data, paths=paths, codes=codes, words=words),
+        f"Expected the 4xx protocol error to be about {about} (a path under"
+        f" {list(paths) or '-'}, a code in {sorted(codes) or '-'}, or a"
+        f" mention of {list(words) or '-'}); got: {response.text[:500]}",
+      )
+      return
+    if isinstance(data, dict):
+      detail = data.get("detail")
+      text = str(detail).casefold() if detail is not None else ""
+    else:
+      text = response.text.casefold()
     self.assertTrue(
       any(word.casefold() in text for word in words),
       f"Expected the 4xx body to describe {about} (one of {list(words)});"

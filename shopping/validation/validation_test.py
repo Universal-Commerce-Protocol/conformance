@@ -49,22 +49,6 @@ class ValidationTest(ShoppingIntegrationTestBase):
   - POST /checkout-sessions/{id}/complete
   """
 
-  def assert_4xx_error(
-    self,
-    response,
-    expected_status: int,
-    substring: str,
-  ) -> None:
-    """Assert a 4xx rejection with a specific status and error message."""
-    self.assert_response_status(response, expected_status)
-    self._assert_structured_4xx_error(
-      response,
-      about=substring,
-      paths=(),
-      codes=frozenset(),
-      words=(substring,),
-    )
-
   @spec_assert(
     "REQ-SHOPPING-CHECKOUT-0105",  # SHOULD provide accurate error messages
   )
@@ -218,11 +202,9 @@ class ValidationTest(ShoppingIntegrationTestBase):
     Given a checkout session ready for completion,
     When a payment instrument with a known failing token ('fail_token') is
     submitted,
-    Then the server either rejects with a 4xx describing the payment
-    problem, or answers in-band per the spec's error model with a typed
-    'payment_failed' error message (checkout.md standard error codes /
-    error_code.json; checkout-rest.md "Error Responses": business
-    outcomes return HTTP 200 with the UCP envelope and messages[]).
+    Then the server refuses it via any spec-permitted posture (a 4xx, an
+    in-band Error Response, or the checkout carrying a typed error message)
+    describing the payment failure by path ($.payment), code, or wording.
     """
     # With a buyer, so that a business which needs one to place an order
     # gets as far as the payment and reports that, not the missing buyer.
@@ -258,9 +240,10 @@ class ValidationTest(ShoppingIntegrationTestBase):
 
     Given a newly created checkout session without fulfillment details,
     When a completion request is submitted,
-    Then the server either rejects with a 4xx describing the fulfillment
-    problem, or returns an in-band error message with code 'missing' or
-    'field_required'.
+    Then the server refuses it via any spec-permitted posture (a 4xx, an
+    in-band Error Response, or the checkout carrying a typed error message)
+    describing the missing fulfillment by path ($.fulfillment), code, or
+    wording.
     """
     response_json = self.create_checkout_session(
       select_fulfillment=False, buyer=self.DEFAULT_BUYER
@@ -290,10 +273,10 @@ class ValidationTest(ShoppingIntegrationTestBase):
     """Test that error responses carry structured, machine-readable detail.
 
     Given a request that triggers an error (e.g., out of stock),
-    Then a 4xx rejection must carry a structured 'detail' field describing
-    the error, and an in-band answer must carry the full message envelope
-    (type, code, content, severity) — the structural requirement behind
-    both postures.
+    Then the server refuses it with structured detail describing the stock
+    problem — a 4xx error (with messages[], protocol-error code/content,
+    or detail/text), an in-band Error Response, or the checkout carrying a
+    full message envelope (type, code, content, severity).
     """
     # Get out of stock item from config
     out_of_stock_item = self.conformance_config.get(

@@ -14,6 +14,7 @@
 
 """Checkout Lifecycle tests for the UCP SDK Server."""
 
+import contextlib
 from absl.testing import absltest
 from framework.decorators import (
   no_rule,
@@ -376,16 +377,21 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     return response
 
   # Words a refusal on a terminal session may use, in a message or a 4xx
-  # body, besides the codes a business may choose for it.
+  # body, besides the codes a business may choose for it. Explicit phrases
+  # avoid bare "complete" (which would also match "incomplete" or "required
+  # to complete checkout") and generic terms like "state" or "status".
   TERMINAL_WORDS = (
-    "cancel",
-    "complete",
+    "completed",
+    "canceled",
+    "cancelled",
+    "cannot complete",
+    "cannot cancel",
+    "cannot update",
     "closed",
     "immutable",
     "not allowed",
+    "not editable",
     "not found",
-    "state",
-    "status",
     "modifiable",
     "modified",
     "expired",
@@ -403,6 +409,40 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       "checkout_canceled",
     }
   )
+  # Narrower vocabulary for REQ-SHOPPING-CHECKOUT-0119 (cancel after
+  # completion SHOULD fail with an error indicating the operation is not
+  # allowed): omits generic/canceled-only terms and "not found", while still
+  # allowing free-form error codes and wording permitted by the spec.
+  CANCEL_COMPLETED_WORDS = (
+    "completed",
+    "cannot cancel",
+    "not allowed",
+    "immutable",
+    "closed",
+    "modifiable",
+    "modified",
+  )
+  CANCEL_COMPLETED_CODES = frozenset(
+    {
+      "not_allowed",
+      "invalid_state",
+      "invalid_parameter",
+      "conflict",
+      "already_completed",
+      "checkout_completed",
+    }
+  )
+
+  @staticmethod
+  def _json_object(response) -> dict | None:
+    """Return the parsed JSON object for a 200 response, else None."""
+    if response.status_code != 200:
+      return None
+    with contextlib.suppress(ValueError):
+      body = response.json()
+      if isinstance(body, dict):
+        return body
+    return None
 
   @no_rule(
     "accepts the error REQ-SHOPPING-CHECKOUT-0119 recommends or an "
@@ -435,8 +475,12 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       500,
       msg="Repeated cancellation must not produce a server error.",
     )
-    body = response.json() if response.status_code == 200 else {}
-    if body.get("id") is not None and not error_messages(body):
+    body = self._json_object(response)
+    if (
+      body is not None
+      and body.get("id") is not None
+      and not error_messages(body)
+    ):
       # Idempotent success: the same canceled checkout again.
       repeated_checkout = checkout.Checkout(**body)
       self.assertEqual(
@@ -559,16 +603,17 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
 
     # Try Complete again (new idempotency key)
     response = self.attempt_complete_checkout(checkout_id)
-    body = response.json() if response.status_code == 200 else {}
-    again = placed_order(body)
-    if again is not None and not error_messages(body):
+    body = self._json_object(response)
+    again = placed_order(body) if body is not None else None
+    if again is not None:
       self.assertEqual(
         again["id"],
         completed["order"]["id"],
         "A second completion placed another order; a completed session is"
         " immutable",
       )
-      return
+      if not error_messages(body):
+        return
     self.assert_business_error(
       response,
       about="completing a completed session again",
@@ -644,8 +689,8 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       response,
       about="cancelling a completed session",
       paths=("$.status",),
-      codes=self.TERMINAL_CODES,
-      words=self.TERMINAL_WORDS,
+      codes=self.CANCEL_COMPLETED_CODES,
+      words=self.CANCEL_COMPLETED_WORDS,
       terminal="completed",
     )
 
