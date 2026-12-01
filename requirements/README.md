@@ -197,7 +197,9 @@ A rule the server's version removed reads `removed in 2026-04-08`, and one
 only the draft states, `not yet in a release`. A test that cites one stated
 rule among others runs. Tests without rules (`no_rule`, `scenario`, and the
 rest) always run, and so does everything when the server's profile can't be
-fetched.
+fetched. Pass `--version_gating=off` (or `--version-gating=off`, or set
+`FLAGS_version_gating=off` when running pytest directly) to turn version
+gating off and run every test regardless of the release the server advertises.
 
 A version the catalog doesn't know is read as the newest release that isn't
 newer than it. A version newer than every release, a version older than all
@@ -208,7 +210,9 @@ The runner records such a skip as **not applicable**, an outcome of its own,
 and lists it apart from the other skips in its summary. In the coverage
 report a rule the server's version doesn't state is not applicable too,
 whatever its tests did: it neither passes nor fails, and it leaves the
-denominator of the results. Coverage is unaffected: it is measured against
+denominator of the results. When `--version_gating=off` is set, tests run as
+normal and the coverage report records their actual outcomes rather than
+marking rules not applicable. Coverage is unaffected: it is measured against
 the pinned specification, as before.
 
 ## Why a test was skipped
@@ -223,6 +227,13 @@ test skips through one of the base class's methods, which write the prefix:
 | `skip_not_exercised(...)` | `not exercised:`             | The server's responses gave the test nothing to check: an optional feature it doesn't use, such as discount `allocations[]`, or data they didn't carry |
 | (the framework)           | `capability not advertised:` | A capability the test requires, from `@requires_capability`, that the server doesn't advertise                                                         |
 | `skipTest(...)`           | anything else                | Another reason, such as a check on hold for a specification fix; the report counts it as "other reason"                                                |
+
+`BaseIntegrationTest` already emits `environment:` (for a missing server URL
+or unreachable webhook port) and `capability not advertised:` (for
+`@requires_capability`). Existing shopping tests still call plain
+`skipTest(...)` — counted as "other reason" — until they are migrated to
+`skip_no_trigger`, `skip_environment`, and `skip_not_exercised` in a
+follow-up.
 
 The runner's summary breaks the skips down by reason. In the coverage
 report, a rule whose tests all skipped or didn't run is "not run", and
@@ -275,11 +286,11 @@ The Markdown and HTML pages hold:
 - **By release:** for each release and the draft, the testable MUST and MUST
   NOT rules it states, removed rules included, and how many a test checks;
 - **Results,** after a run: for each capability, how many of its testable
-  rules with a test passed, failed, hit an error, weren't run, or don't apply
-  to the server's version; the upgrade list; then the rules that failed, the
-  rules whose tests hit an error, the rules whose tests didn't run, broken
-  down by reason, and the rules the server's version doesn't state, with
-  their tests' messages;
+  rules with a test passed, passed in part, failed, hit an error, weren't run,
+  or don't apply to the server's version; the upgrade list; then the rules that
+  failed, the rules whose tests hit an error, the rules whose tests didn't run,
+  broken down by reason, the rules that passed only in part, and the rules the
+  server's version doesn't state, with their tests' messages;
 - **A section per capability:** the rules a test checks fully, then those
   checked only in part, each test with its gap, with their results after a
   run; then the testable MUST and MUST NOT rules without a test, which is the
@@ -292,18 +303,19 @@ The Markdown and HTML pages hold:
 A rule counts as covered when a `spec_assert` marker cites it as fully
 checked. A rule cited only with `partly` counts as checked in part, not
 covered, and in `matrix.json` each rule's `coverage` is `full`, `partial`, or
-`none`. After a run, a rule passed when at least one of the tests that cite
-it passed and none failed or hit an error; it failed when any of them failed
-an assertion; it hit an error (`error` in `matrix.json`) when none failed and
-one raised an unexpected exception before checking it; and it wasn't run when
-they were all skipped or didn't run. Because outcomes are recorded per test
-method, a failure or error in a test that cites more than one rule applies to
-every rule it cites unless another test for the rule failed an assertion. A
-rule the version the server implements doesn't state is not applicable instead
-(see [Rules the server's version doesn't state](#rules-the-servers-version-doesnt-state)).
-Tests that check the rule only in part count here too, so a pass shows only
-what their assertions check. Outcomes come from the runner, so a pytest run
-doesn't record them.
+`none`. After a run, a rule passed when at least one test that checks it
+fully passed and none failed or hit an error; it passed in part
+(`passed_in_part` in `matrix.json`) when only `partly` tests passed
+(including when a full check was skipped) and none failed or hit an error; it
+failed when any of them failed an assertion; it hit an error (`error` in
+`matrix.json`) when none failed and one raised an unexpected exception before
+checking it; and it wasn't run when none of them passed. Because outcomes are
+recorded per test method, a failure or error in a test that cites more than
+one rule applies to every rule it cites unless another test for the rule
+failed an assertion. A rule the version the server implements doesn't state
+is not applicable instead (see
+[Rules the server's version doesn't state](#rules-the-servers-version-doesnt-state)).
+Outcomes come from the runner, so a pytest run doesn't record them.
 
 The report covers the tests the run selects, with `--suite` and `-k`.
 `requirements/reports/` isn't committed.

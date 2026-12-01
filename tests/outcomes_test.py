@@ -247,6 +247,23 @@ class RecordingResultTest(unittest.TestCase):
     self.assertTrue(detail.endswith("…"))
     self.assertEqual(outcomes.STATUSES[-1], NOT_RUN)
 
+  def test_not_applicable_preserves_long_rule_list(self):
+    """Test that NOT_APPLICABLE keeps every rule ID without clipping."""
+    long_reason = (
+      "the server implements 2026-04-08, which doesn't state "
+      + ", ".join(f"REQ-SHOPPING-FULFILLMENT-00{n:02d}" for n in range(1, 9))
+      + " (introduced in 2026-08-25)"
+    )
+    self.assertGreater(len(long_reason), MAX_DETAIL)
+
+    class Example(unittest.TestCase):
+      def test_many_rules(self):
+        """Skip because none of several rules apply."""
+        self.skipTest(f"{NOT_APPLICABLE_PREFIX}\n  {long_reason}  ")
+
+    outcome = run(Example).outcomes[name(Example, "test_many_rules")]
+    self.assertEqual(outcome, Outcome(NOT_APPLICABLE, long_reason))
+
   def test_skip_categories(self):
     """Test that a skip's category comes from the start of its reason."""
 

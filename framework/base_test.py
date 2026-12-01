@@ -42,6 +42,7 @@ from framework.outcomes import (
   skip_reason,
 )
 from framework.requirements import Catalog, CatalogError, load_catalog
+from framework.versions import MODES as VERSION_GATING_MODES
 from framework.versions import applicability
 import httpx
 
@@ -162,6 +163,21 @@ _define_flag(
   "that cannot reach this machine's localhost. The agent profile gives "
   "it as the webhook address.",
 )
+_define_flag(
+  flags.DEFINE_enum,
+  "version_gating",
+  None,
+  list(VERSION_GATING_MODES),
+  "Whether to skip spec_assert tests whose rules are not stated by the "
+  "server's advertised release: 'on' (default) or 'off'.",
+)
+
+
+def _version_gating_enabled() -> bool:
+  """Return whether version gating is enabled via flag or environment."""
+  value = flag_value("version_gating")
+  return value is None or str(value).strip().lower() != "off"
+
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
@@ -425,11 +441,14 @@ class BaseIntegrationTest(absltest.TestCase):
     """Skip the test if the server's version states none of its rules.
 
     Only a test that cites rules with `spec_assert` can be skipped here, and
-    only when the server's profile is known. The skip reason starts with
-    the not-applicable prefix, so the runner records it apart from other
-    skips. A catalog that can't be loaded is logged once, not fatal: the
-    marker check reports it when asked.
+    only when the server's profile is known and version gating is enabled
+    (`--version_gating=off` or `FLAGS_version_gating=off` turns it off). The
+    skip reason starts with the not-applicable prefix, so the runner records
+    it apart from other skips. A catalog that can't be loaded is logged once,
+    not fatal: the marker check reports it when asked.
     """
+    if not _version_gating_enabled():
+      return
     marker = spec_marker(self)
     if marker is None or self.server_profile is None:
       return

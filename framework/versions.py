@@ -35,6 +35,9 @@ from framework.discovery import FORMER_NAMES, UcpProfile
 from framework.outcomes import NOT_APPLICABLE_PREFIX
 from framework.requirements import DRAFT, Catalog, Rule
 
+# Modes for --version_gating and FLAGS_version_gating.
+MODES = ("on", "off")
+
 
 @dataclasses.dataclass(frozen=True)
 class Applicability:
@@ -176,6 +179,9 @@ def applicability(
 def _reason(unstated: Sequence[_Unstated], versions: Sequence[str]) -> str:
   """Say which version the server implements and what it doesn't state.
 
+  Rules sharing the same version and qualifier (such as "introduced in
+  2026-08-25") are grouped so multi-rule reasons stay compact.
+
   Args:
     unstated: The test's rules, none of which the server's version states,
       each with the version compared.
@@ -186,16 +192,17 @@ def _reason(unstated: Sequence[_Unstated], versions: Sequence[str]) -> str:
     state REQ-SHOPPING-CHECKOUT-0016 (introduced in 2026-08-25)".
 
   """
-  by_version: dict[tuple[str | None, str], list[str]] = {}
+  by_version: dict[tuple[str | None, str], dict[str, list[str]]] = {}
   for entry in unstated:
-    rules = by_version.setdefault((entry.advertised, entry.version), [])
-    rules.append(
-      f"{entry.rule.id} ({_when(entry.rule, entry.version, versions)})"
-    )
+    by_when = by_version.setdefault((entry.advertised, entry.version), {})
+    when = _when(entry.rule, entry.version, versions)
+    ids = by_when.setdefault(when, [])
+    if entry.rule.id not in ids:
+      ids.append(entry.rule.id)
   return "; ".join(
     f"{_implements(advertised, version, versions)}, which doesn't state "
-    + " or ".join(rules)
-    for (advertised, version), rules in by_version.items()
+    + " or ".join(f"{', '.join(ids)} ({when})" for when, ids in by_when.items())
+    for (advertised, version), by_when in by_version.items()
   )
 
 

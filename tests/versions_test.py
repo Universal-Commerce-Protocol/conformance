@@ -367,9 +367,9 @@ class ApplicabilityTest(unittest.TestCase):
         cites(NEWER.id, DRAFT_ONLY.id, ORDER_NEWER.id), CATALOG, server
       ).reason,
       "the server implements 2026-01-11, which doesn't state "
-      "REQ-SHOPPING-CHECKOUT-0002 (introduced in 2026-04-08) or "
-      "REQ-SHOPPING-CHECKOUT-0003 (not yet in a release) or "
-      "REQ-SHOPPING-ORDER-0001 (introduced in 2026-04-08)",
+      "REQ-SHOPPING-CHECKOUT-0002, REQ-SHOPPING-ORDER-0001 "
+      "(introduced in 2026-04-08) or "
+      "REQ-SHOPPING-CHECKOUT-0003 (not yet in a release)",
     )
     # The order capability is ahead of checkout: the order rule applies.
     server = profile(
@@ -396,7 +396,13 @@ class ApplicabilityTest(unittest.TestCase):
     self.assertFalse(rule_applies(DRAFT_ONLY, CATALOG, server))
 
 
-def run_gated(server: UcpProfile | None, catalog: Catalog | None):
+def run_gated(
+  server: UcpProfile | None,
+  catalog: Catalog | None,
+  *,
+  version_gating: str | None = None,
+  env: dict[str, str] | None = None,
+):
   """Run two base-test subclasses' tests against a fake server profile.
 
   One test cites a rule the 2026-01-11 server states, one a rule it doesn't,
@@ -426,7 +432,11 @@ def run_gated(server: UcpProfile | None, catalog: Catalog | None):
   }
   suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gated)
   with (
-    flagsaver.flagsaver(server_url="http://127.0.0.1:9"),
+    flagsaver.flagsaver(
+      server_url="http://127.0.0.1:9",
+      version_gating=version_gating,
+    ),
+    mock.patch.dict("os.environ", env or {}, clear=False),
     mock.patch.object(BaseIntegrationTest, "server_profile", server),
     mock.patch.object(BaseIntegrationTest, "_start_agent_server"),
     mock.patch.object(base_test, "_catalog", return_value=catalog),
@@ -482,6 +492,23 @@ class SetUpGateTest(unittest.TestCase):
       with self.subTest(profile=case, catalog=catalog):
         result, ids = run_gated(case, catalog)
         self.assertEqual(result.outcomes[ids["test_unstated"]].status, PASSED)
+
+  def test_version_gating_off_runs_unstated_tests(self):
+    """Test --version_gating=off and FLAGS_version_gating=off opt out."""
+    server = profile("2026-01-11", dev_ucp_shopping_checkout="2026-01-11")
+    for label, kwargs in (
+      ("flag", {"version_gating": "off"}),
+      ("env", {"env": {"FLAGS_version_gating": "off"}}),
+    ):
+      with self.subTest(via=label):
+        result, ids = run_gated(server, CATALOG, **kwargs)
+        self.assertEqual(
+          {
+            name: result.outcomes[test_id].status
+            for name, test_id in ids.items()
+          },
+          dict.fromkeys(ids, PASSED),
+        )
 
 
 class ModuleTest(unittest.TestCase):

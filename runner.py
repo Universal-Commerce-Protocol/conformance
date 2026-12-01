@@ -27,6 +27,7 @@ import unittest
 from absl import flags
 from framework import marker_check
 from framework import report as requirements_report
+from framework import versions
 from framework.base_test import BaseIntegrationTest, is_local_url
 from framework.discovery import (
   UcpProfile,
@@ -231,6 +232,7 @@ def _sync_absl_flags(args: argparse.Namespace) -> None:
     f"--server_url={args.server_url}",
     f"--mock_webhook_port={args.mock_webhook_port}",
     f"--mock_agent_port={args.mock_agent_port}",
+    f"--version_gating={args.version_gating}",
   ]
   if args.simulation_secret:
     flag_args.append(f"--simulation_secret={args.simulation_secret}")
@@ -446,6 +448,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     "have a test; after a run it also gives each test's outcome and each "
     "rule's result.",
   )
+  parser.add_argument(
+    "--version_gating",
+    "--version-gating",
+    dest="version_gating",
+    choices=versions.MODES,
+    default="on",
+    help="Skip spec_assert tests whose rules are not stated in the server's "
+    "advertised release: on skips them as not applicable, off runs every "
+    "test regardless of advertised release (default: on).",
+  )
   args = parser.parse_args(argv)
   target = {}
   if args.target_dir:
@@ -549,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
       sys.stdout.write(f"  - {test.id()}\n")
     return 0
 
+  BaseIntegrationTest.server_profile = None
   server_profile: UcpProfile | None = None
   try:
     server_profile = fetch_server_profile(
@@ -629,13 +642,18 @@ def main(argv: list[str] | None = None) -> int:
 
   if args.requirements_report:
     report_outcomes = result.outcomes_for(test.test_id for test in loaded)
+    effective_profile = (
+      None
+      if args.version_gating == "off"
+      else (server_profile or BaseIntegrationTest.server_profile)
+    )
     try:
       text = requirements_report.generate(
         loaded,
         args.requirements_report,
         outcomes=report_outcomes,
         target=args.server_url,
-        profile=server_profile,
+        profile=effective_profile,
       )
     except (CatalogError, OSError) as error:
       return _report_failed(error)

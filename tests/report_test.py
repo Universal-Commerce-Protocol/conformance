@@ -31,6 +31,7 @@ from unittest import mock
 
 import runner
 from framework import report
+from framework.base_test import BaseIntegrationTest
 from framework.decorators import SpecMarker, requires_capability, spec_assert
 from framework.discovery import UcpProfile
 from framework.marker_check import LoadedTest
@@ -543,6 +544,29 @@ class RenderTest(unittest.TestCase):
       self.assertNotIn("example.com", text)
       self.assertNotIn("_blank", text)
 
+  def test_html_code_span_keeps_asterisks_literal(self):
+    """Test that ** inside or across code spans never creates <strong>."""
+    tricky = Catalog(
+      rules=MappingProxyType(
+        {
+          "REQ-SHOPPING-CART-0009": dataclasses.replace(
+            rule("REQ-SHOPPING-CART-0009", (CART,)),
+            clause="Match `**glob**` or `a**b` and `c**d`; **MUST** hold.",
+          )
+        }
+      ),
+      retired=frozenset(),
+    )
+    page = report.to_html(report.build(tricky, ()))
+    self.assertIn(
+      "<td>Match <code>**glob**</code> or <code>a**b</code> and "
+      "<code>c**d</code>; <strong>MUST</strong> hold.</td>",
+      page,
+    )
+    balance = TagBalance()
+    balance.feed(page)
+    self.assertEqual((balance.open, balance.mismatched), ([], []))
+
   def test_rule_groups_match_the_counts(self):
     """Test that each capability's groups add up to its counts."""
     for row in self.report.capabilities:
@@ -697,7 +721,7 @@ class PartialClaimTest(unittest.TestCase):
     self.assertEqual((balance.open, balance.mismatched), ([], []))
 
   def test_summary_and_results(self):
-    """Test the console lines, and that results count partly checked rules."""
+    """Test the console lines, and that partial passes stay separate."""
     text = report.summary(self.report, [Path("out/matrix.json")])
     self.assertIn(
       "1 of the 4 testable MUST and MUST NOT rules are fully checked by a "
@@ -714,14 +738,19 @@ class PartialClaimTest(unittest.TestCase):
       TARGET,
     )
     self.assertEqual(
+      run.result("REQ-SHOPPING-CHECKOUT-0001"), report.PASSED_IN_PART
+    )
+    self.assertEqual(
       report.results(run, run.rules),
       {
-        "passed": 1,
+        "passed": 0,
+        "passed_in_part": 1,
         "failed": 2,
         "error": 0,
         "not_run": 0,
         "not_applicable": 0,
-        "must_passed": 1,
+        "must_passed": 0,
+        "must_passed_in_part": 1,
         "must_failed": 2,
         "must_error": 0,
         "must_not_run": 0,
@@ -729,14 +758,69 @@ class PartialClaimTest(unittest.TestCase):
       },
     )
     self.assertIn(
-      "results against http://localhost:8182: 1 of the 3 testable MUST and "
-      "MUST NOT rules with a test passed, 2 failed, 0 weren't run\n",
+      "results against http://localhost:8182: 0 of the 3 testable MUST and "
+      "MUST NOT rules with a test passed, 1 passed in part, 2 failed, "
+      "0 weren't run\n",
       report.summary(run, []),
     )
-    self.assertIn(
-      "**Of the 3 testable MUST and MUST NOT rules with a test, 1 passed, 2 "
-      "failed and 0 weren't run.**",
-      report.to_markdown(run),
+    markdown = report.to_markdown(run)
+    for expected in (
+      "**Of the 3 testable MUST and MUST NOT rules with a test, 0 passed, "
+      "1 passed in part, 2 failed and 0 weren't run.**",
+      "### Rules that passed only in part: 1",
+      "| CHECKOUT-0001 | MUST | passed in part |",
+    ):
+      self.assertIn(expected, markdown)
+    page = report.to_html(run)
+    for expected in (
+      '<div class="big">0 / 3</div>testable MUST and MUST NOT rules with a '
+      "test passed (1 more passed in part): 2 failed, 0 not run",
+      '<span class="part" style="width: 33%"></span>',
+      '<span class="r-passed_in_part">passed in part</span>',
+      "<h3>Rules that passed only in part: 1</h3>",
+    ):
+      self.assertIn(expected, page)
+    balance = TagBalance()
+    balance.feed(page)
+    self.assertEqual((balance.open, balance.mismatched), ([], []))
+    data = report.to_json(run)
+    self.assertEqual(data["format"], report.FORMAT_VERSION)
+    rules = {entry["id"]: entry["result"] for entry in data["rules"]}
+    self.assertEqual(rules["REQ-SHOPPING-CHECKOUT-0001"], "passed_in_part")
+
+  def test_skipped_full_test_is_not_masked_by_passing_partial_test(self):
+    """Test that a skipped full check with a passing partly test isn't full."""
+    # CHECKOUT-0002 has test_p (full) and test_q (partial).
+    run = report.build(
+      CATALOG,
+      PARTIAL_TESTS,
+      {
+        full_id("test_p"): Outcome(SKIPPED, "missing fixture", "no_trigger"),
+        full_id("test_q"): Outcome(PASSED),
+      },
+      TARGET,
+    )
+    self.assertEqual(
+      run.result("REQ-SHOPPING-CHECKOUT-0002"), report.PASSED_IN_PART
+    )
+    self.assertEqual(
+      run.result("REQ-SHOPPING-CART-0001"), report.PASSED_IN_PART
+    )
+    self.assertEqual(run.result("REQ-SHOPPING-CHECKOUT-0001"), NOT_RUN)
+    # Conversely, when the full test passes and the partial test skips, the
+    # rule is a full pass.
+    full_pass = report.build(
+      CATALOG,
+      PARTIAL_TESTS,
+      {
+        full_id("test_p"): Outcome(PASSED),
+        full_id("test_q"): Outcome(SKIPPED, "not exercised", "not_exercised"),
+      },
+      TARGET,
+    )
+    self.assertEqual(full_pass.result("REQ-SHOPPING-CHECKOUT-0002"), PASSED)
+    self.assertEqual(
+      full_pass.result("REQ-SHOPPING-CHECKOUT-0001"), report.PASSED_IN_PART
     )
 
 
@@ -920,11 +1004,13 @@ class ResultsTest(unittest.TestCase):
       report.results(self.report, self.report.rules),
       {
         "passed": 2,
+        "passed_in_part": 0,
         "failed": 2,
         "error": 0,
         "not_run": 1,
         "not_applicable": 0,
         "must_passed": 1,
+        "must_passed_in_part": 0,
         "must_failed": 2,
         "must_error": 0,
         "must_not_run": 1,
@@ -936,11 +1022,13 @@ class ResultsTest(unittest.TestCase):
       report.results(self.report, checkout),
       {
         "passed": 2,
+        "passed_in_part": 0,
         "failed": 1,
         "error": 0,
         "not_run": 0,
         "not_applicable": 0,
         "must_passed": 1,
+        "must_passed_in_part": 0,
         "must_failed": 1,
         "must_error": 0,
         "must_not_run": 0,
@@ -965,11 +1053,13 @@ class ResultsTest(unittest.TestCase):
         },
         "results": {
           "passed": 2,
+          "passed_in_part": 0,
           "failed": 2,
           "error": 0,
           "not_run": 1,
           "not_applicable": 0,
           "must_passed": 1,
+          "must_passed_in_part": 0,
           "must_failed": 2,
           "must_error": 0,
           "must_not_run": 1,
@@ -1011,11 +1101,13 @@ class ResultsTest(unittest.TestCase):
       data["capabilities"][0]["results"],
       {
         "passed": 0,
+        "passed_in_part": 0,
         "failed": 0,
         "error": 0,
         "not_run": 1,
         "not_applicable": 0,
         "must_passed": 0,
+        "must_passed_in_part": 0,
         "must_failed": 0,
         "must_error": 0,
         "must_not_run": 1,
@@ -1058,10 +1150,10 @@ class ResultsTest(unittest.TestCase):
       "run, by reason: other reason 1.** Test outcomes: 3 passed, 1 failed, "
       "1 error, 2 skipped, 0 not applicable, 1 not run.",
       "## Results",
-      "| cart | 1 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |",
-      "| checkout | 3 | 2 | 1 | 0 | 0 | 0 | 2 | 1 | 1 | 0 | 0 | 0 |",
-      "| **All rules, each counted once** | 5 | 2 | 2 | 0 | 1 | 0 | 4 | 1 "
-      "| 2 | 0 | 1 | 0 |",
+      "| cart | 1 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 1 | 0 |",
+      "| checkout | 3 | 2 | 0 | 1 | 0 | 0 | 0 | 2 | 1 | 0 | 1 | 0 | 0 | 0 |",
+      "| **All rules, each counted once** | 5 | 2 | 0 | 2 | 0 | 1 | 0 | 4 | 1 "
+      "| 0 | 2 | 0 | 1 | 0 |",
       "### Rules that failed: 2",
       "### Rules whose tests hit an error: 0",
       "`ExampleTest.test_b` **failed**: total 5 \\| expected \\*6\\* \\<b\\>",
@@ -1077,7 +1169,7 @@ class ResultsTest(unittest.TestCase):
       "CHECKOUT-0005, CHECKOUT-0099 | **error**: KeyError: 'id' |",
       "| `ExampleTest.test_f` | `shopping/checkout/example_test.py` | "
       "not run: no outcome was recorded |",
-      "- **Results:** A passing test shows",
+      "- **Results:** A rule is reported as passed only when",
     ):
       self.assertIn(expected, text)
 
@@ -1171,11 +1263,13 @@ class NotApplicableTest(unittest.TestCase):
       report.results(self.report, self.report.rules),
       {
         "passed": 1,
+        "passed_in_part": 0,
         "failed": 0,
         "error": 0,
         "not_run": 0,
         "not_applicable": 1,
         "must_passed": 1,
+        "must_passed_in_part": 0,
         "must_failed": 0,
         "must_error": 0,
         "must_not_run": 0,
@@ -1227,7 +1321,7 @@ class NotApplicableTest(unittest.TestCase):
       "failed and 0 weren't run. 1 more rule with a test doesn't apply to "
       "the version the server implements.** Test outcomes: 2 passed, 0 "
       "failed, 0 errors, 0 skipped, 1 not applicable, 0 not run.",
-      "| checkout | 2 | 1 | 0 | 0 | 0 | 1 | 2 | 1 | 0 | 0 | 0 | 1 |",
+      "| checkout | 2 | 1 | 0 | 0 | 0 | 0 | 1 | 2 | 1 | 0 | 0 | 0 | 0 | 1 |",
       "### Rules the version the server implements doesn't state: 1",
       "| CHECKOUT-0002 | MUST NOT | The business MUST NOT do "
       "REQ-SHOPPING-CHECKOUT-0002. | `ExampleTest.test_both` passed<br>"
@@ -1262,7 +1356,7 @@ class NotApplicableTest(unittest.TestCase):
   def test_json(self):
     """Test the result and the counts in matrix.json."""
     data = report.to_json(self.report)
-    self.assertEqual(data["format"], 5)
+    self.assertEqual(data["format"], report.FORMAT_VERSION)
     rules = {entry["id"]: entry["result"] for entry in data["rules"]}
     self.assertEqual(rules["REQ-SHOPPING-CHECKOUT-0002"], "not_applicable")
     self.assertEqual(data["run"]["tests"]["not_applicable"], 1)
@@ -1324,11 +1418,13 @@ class ErrorResultTest(unittest.TestCase):
       report.results(self.report, self.report.rules),
       {
         "passed": 1,
+        "passed_in_part": 0,
         "failed": 1,
         "error": 2,
         "not_run": 1,
         "not_applicable": 0,
         "must_passed": 1,
+        "must_passed_in_part": 0,
         "must_failed": 1,
         "must_error": 2,
         "must_not_run": 0,
@@ -1355,7 +1451,7 @@ class ErrorResultTest(unittest.TestCase):
     for expected in (
       "**Of the 4 testable MUST and MUST NOT rules with a test, 1 passed, 1 "
       "failed, 2 hit an error and 0 weren't run.**",
-      "| checkout | 3 | 1 | 0 | 1 | 1 | 0 | 2 | 1 | 0 | 1 | 0 | 0 |",
+      "| checkout | 3 | 1 | 0 | 0 | 1 | 1 | 0 | 2 | 1 | 0 | 0 | 1 | 0 | 0 |",
       "### Rules whose tests hit an error: 2",
       "| CART-0001 | MUST | The business MUST do REQ-SHOPPING-CART-0001. | "
       "`ExampleTest.test_err_only` **error**: KeyError: 'buyer' |",
@@ -1384,7 +1480,7 @@ class ErrorResultTest(unittest.TestCase):
     self.assertEqual((balance.open, balance.mismatched), ([], []))
 
     data = report.to_json(self.report)
-    self.assertEqual(data["format"], 5)
+    self.assertEqual(data["format"], report.FORMAT_VERSION)
     self.assertEqual(data["run"]["results"]["error"], 2)
     self.assertEqual(data["run"]["results"]["must_error"], 2)
     rules = {entry["id"]: entry["result"] for entry in data["rules"]}
@@ -1780,6 +1876,111 @@ class RunnerTest(unittest.TestCase):
       "Errors: 0\n",
     ):
       self.assertIn(line, summary)
+
+  def test_runner_resets_stale_server_profile_when_discovery_fails(self):
+    """Test that a failed discovery clears any cached server_profile."""
+
+    @requires_capability(CHECKOUT)
+    class NewRuleTest(unittest.TestCase):
+      @spec_assert("REQ-SHOPPING-CHECKOUT-0016")
+      def test_new_rule(self):
+        """Pass."""
+
+    NewRuleTest.__module__ = "shopping.fake_test"
+    NewRuleTest.__qualname__ = "NewRuleTest"
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(NewRuleTest)
+
+    self.addCleanup(setattr, BaseIntegrationTest, "server_profile", None)
+    BaseIntegrationTest.server_profile = SERVER_2026_04_08
+    with (
+      tempfile.TemporaryDirectory() as directory,
+      mock.patch.object(runner, "_load_tests", return_value=(suite, [])),
+    ):
+      code, output = self.run_main(
+        "--server_url=http://127.0.0.1:9",
+        f"--requirements_report={directory}",
+      )
+      data = json.loads((Path(directory) / report.JSON_FILE).read_text())
+    self.assertEqual(code, 0, output)
+    self.assertIsNone(BaseIntegrationTest.server_profile)
+    rules = {entry["id"]: entry["result"] for entry in data["rules"]}
+    self.assertEqual(rules["REQ-SHOPPING-CHECKOUT-0016"], "passed")
+
+  def test_runner_uses_lazily_fetched_profile_for_report(self):
+    """Test that a profile fetched lazily during a run reaches the report."""
+
+    @requires_capability(CHECKOUT)
+    class LazyProfileTest(unittest.TestCase):
+      @spec_assert("REQ-SHOPPING-CHECKOUT-0016")
+      def test_lazy(self):
+        """Simulate BaseIntegrationTest.setUp fetching the profile lazily."""
+        BaseIntegrationTest.server_profile = SERVER_2026_04_08
+
+    LazyProfileTest.__module__ = "shopping.fake_test"
+    LazyProfileTest.__qualname__ = "LazyProfileTest"
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(LazyProfileTest)
+
+    self.addCleanup(setattr, BaseIntegrationTest, "server_profile", None)
+    with (
+      tempfile.TemporaryDirectory() as directory,
+      mock.patch.object(runner, "_load_tests", return_value=(suite, [])),
+    ):
+      code, output = self.run_main(
+        "--server_url=http://127.0.0.1:9",
+        f"--requirements_report={directory}",
+      )
+      data = json.loads((Path(directory) / report.JSON_FILE).read_text())
+    self.assertEqual(code, 0, output)
+    rules = {entry["id"]: entry["result"] for entry in data["rules"]}
+    self.assertEqual(rules["REQ-SHOPPING-CHECKOUT-0016"], "not_applicable")
+
+  def test_version_gating_off_runs_unstated_tests_and_reports_outcomes(self):
+    """Test --version_gating=off runs unstated rules and keeps results."""
+
+    @requires_capability(CHECKOUT)
+    class GatedRunnerTest(BaseIntegrationTest):
+      @spec_assert("REQ-SHOPPING-CHECKOUT-0016")
+      def test_introduced_in_2026_08_25(self):
+        """Pass when executed."""
+
+    GatedRunnerTest.__module__ = "shopping.fake_test"
+    GatedRunnerTest.__qualname__ = "GatedRunnerTest"
+
+    def run_with(*extra_args: str) -> dict:
+      suite = unittest.defaultTestLoader.loadTestsFromTestCase(GatedRunnerTest)
+      out, err = io.StringIO(), io.StringIO()
+      with (
+        tempfile.TemporaryDirectory() as directory,
+        mock.patch.object(
+          runner, "fetch_server_profile", return_value=SERVER_2026_04_08
+        ),
+        mock.patch.object(runner, "_load_tests", return_value=(suite, [])),
+        mock.patch.object(BaseIntegrationTest, "_start_agent_server"),
+        contextlib.redirect_stdout(out),
+        contextlib.redirect_stderr(err),
+      ):
+        code = runner.main(
+          [
+            "--server_url=http://127.0.0.1:9",
+            f"--requirements_report={directory}",
+            *extra_args,
+          ]
+        )
+        data = json.loads((Path(directory) / report.JSON_FILE).read_text())
+      self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+      return data
+
+    self.addCleanup(setattr, BaseIntegrationTest, "server_profile", None)
+    off_data = run_with("--version_gating=off")
+    off_rules = {entry["id"]: entry["result"] for entry in off_data["rules"]}
+    self.assertEqual(off_rules["REQ-SHOPPING-CHECKOUT-0016"], "passed")
+    self.assertEqual(off_data["run"]["tests"]["passed"], 1)
+    self.assertEqual(off_data["run"]["tests"]["not_applicable"], 0)
+
+    on_data = run_with()
+    on_rules = {entry["id"]: entry["result"] for entry in on_data["rules"]}
+    self.assertEqual(on_rules["REQ-SHOPPING-CHECKOUT-0016"], "not_applicable")
+    self.assertEqual(on_data["run"]["tests"]["not_applicable"], 1)
 
 
 if __name__ == "__main__":

@@ -80,7 +80,10 @@ from framework.versions import rule_applies
 # 5: `error` as a rule result of its own, apart from `failed`, when a test
 # raised an unexpected exception and none failed an assertion; `error` and
 # `must_error` in `results`.
-FORMAT_VERSION = 5
+# 6: `passed_in_part` as a rule result of its own when only `partly` tests
+# passed (including when a full test didn't run), keeping `passed`
+# conservative; `passed_in_part` and `must_passed_in_part` in `results`.
+FORMAT_VERSION = 6
 JSON_FILE = "matrix.json"
 MARKDOWN_FILE = "matrix.md"
 HTML_FILE = "matrix.html"
@@ -104,13 +107,23 @@ KIND_TITLES = {
 }
 # The result of a rule no test cites.
 NO_TEST = "no_test"
+# The result of a rule where only `partly` tests passed (no full check passed).
+PASSED_IN_PART = "passed_in_part"
 # The results of a rule with a test, in the order the report lists them.
-RULE_RESULTS = (PASSED, FAILED, ERROR, NOT_RUN, NOT_APPLICABLE)
+RULE_RESULTS = (
+  PASSED,
+  PASSED_IN_PART,
+  FAILED,
+  ERROR,
+  NOT_RUN,
+  NOT_APPLICABLE,
+)
 # The lists under the results table, with their titles.
 RESULT_LISTS = (
   ("Rules that failed", FAILED),
   ("Rules whose tests hit an error", ERROR),
   ("Rules whose tests didn't run", NOT_RUN),
+  ("Rules that passed only in part", PASSED_IN_PART),
   ("Rules the version the server implements doesn't state", NOT_APPLICABLE),
 )
 # Why a rule wasn't run, when its tests give different reasons: the first of
@@ -148,6 +161,7 @@ VERSIONS_HEADER = (
 # How the report writes test outcomes and rule results.
 LABELS = {
   PASSED: "passed",
+  PASSED_IN_PART: "passed in part",
   FAILED: "failed",
   ERROR: "error",
   SKIPPED: "skipped",
@@ -158,8 +172,8 @@ LABELS = {
 # A Markdown link, with the attribute list that may follow it, as in
 # `[RFC 9535](https://www.rfc-editor.org/rfc/rfc9535){ target="_blank" }`.
 _LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)(?:\{[^}]*\})?")
-_CODE = re.compile(r"`([^`]+)`")
-_BOLD = re.compile(r"\*\*([^*]+)\*\*")
+# Single-pass inline code or bold so `**...**` inside code stays literal.
+_INLINE = re.compile(r"`([^`]+)`|\*\*([^*]+)\*\*")
 # Characters that Markdown could read as formatting in a table cell.
 _MD_SPECIAL = re.compile(r"([\\`*_\[\]<>|&~])")
 _CSS = """
@@ -191,11 +205,13 @@ tr.total td { font-weight: 600; background: #f6f8fa; }
 .stack { display: inline-flex; width: 90px; height: 10px; border-radius: 5px;
   background: #eaeef2; vertical-align: middle; overflow: hidden; }
 .stack .pass { background: #1a7f37; }
+.stack .part { background: #1b7c83; }
 .stack .fail { background: #cf222e; }
 .stack .err { background: #bc4c00; }
 .stack .skip { background: #bf8700; }
 .stack .na { background: #8c959f; }
 .r-passed { color: #1a7f37; }
+.r-passed_in_part { color: #1b7c83; }
 .r-failed, .r-error { color: #cf222e; font-weight: 600; }
 .r-skipped, .r-not_run { color: #9a6700; }
 .r-not_applicable { color: #59636e; }
@@ -381,19 +397,19 @@ class Report:
 
     A rule the version the server implements doesn't state is not
     applicable: it neither passes nor fails, whatever its tests did. Any
-    other rule passed when at least one of its tests passed and none failed
-    or hit an error. It failed when any of them failed an assertion, hit an
-    error when none failed and one raised an unexpected exception, and
-    wasn't run when none of them ran. Tests that check the rule only in part
-    count too.
+    other rule failed when any test that cites it failed an assertion, and
+    hit an error when none failed and one raised an unexpected exception.
+    Otherwise it passed when at least one test that checks it fully passed,
+    passed in part when only `partly` tests passed (including when a full
+    test didn't run), and wasn't run when none of them passed.
 
     Args:
       rule_id: The rule's ID.
 
     Returns:
-      `PASSED`, `FAILED`, `ERROR`, `NOT_RUN` or `NOT_APPLICABLE`, or
-      `NO_TEST` when no test cites the rule; None when the tests weren't
-      run.
+      `PASSED`, `PASSED_IN_PART`, `FAILED`, `ERROR`, `NOT_RUN` or
+      `NOT_APPLICABLE`, or `NO_TEST` when no test cites the rule; None when
+      the tests weren't run.
 
     """
     if self.outcomes is None:
@@ -408,8 +424,14 @@ class Report:
       return FAILED
     if ERROR in statuses:
       return ERROR
-    if PASSED in statuses:
+    if any(
+      self.outcomes[test_id].status == PASSED
+      for test_id in tests
+      if (rule_id, test_id) not in self.gaps
+    ):
       return PASSED
+    if PASSED in statuses:
+      return PASSED_IN_PART
     return NOT_RUN
 
   def not_run_category(self, rule_id: str) -> str | None:
@@ -946,7 +968,8 @@ def summary(report: Report, paths: Sequence[Path]) -> str:
     text += (
       f"  results{against}: {counts['must_passed']} of the "
       f"{_must_applicable(total, counts)} testable MUST and MUST NOT rules "
-      f"with a test passed, {counts['must_failed']} failed"
+      f"with a test passed{_passed_in_part(counts['must_passed_in_part'])}, "
+      f"{counts['must_failed']} failed"
       f"{_hit_error(counts['must_error'])}, "
       f"{_not_run(counts['must_not_run'])}"
       + (f", {_not_applicable(not_applicable)}" if not_applicable else "")
@@ -1242,8 +1265,9 @@ def _intro(report: Report, code: Callable[[str], str]) -> str:
   text = (
     f"Built from the requirements catalog at {code(commit)}, the shopping "
     f"tests' markers and {run}. {covered} A rule passed when at least one "
-    "of its tests passed and none failed or hit an error, failed when any "
-    "of them failed an assertion, hit an error when none failed and one "
+    "test that checks it fully passed and none failed or hit an error, "
+    f"passed in part when only {code('partly')} tests passed, failed when "
+    "any of them failed an assertion, hit an error when none failed and one "
     "raised an unexpected exception before checking it, and wasn't run when "
     "none of them ran."
   )
@@ -1296,7 +1320,8 @@ def _results_headline(report: Report) -> str:
   )
   text = (
     f"Of the {_must_applicable(report.total, counts)} testable MUST and MUST "
-    f"NOT rules with a test, {counts['must_passed']} passed, "
+    f"NOT rules with a test, {counts['must_passed']} passed"
+    f"{_passed_in_part(counts['must_passed_in_part'])}, "
     f"{counts['must_failed']} failed{_hit_error(counts['must_error'])} and "
     f"{_not_run(counts['must_not_run'])}."
     + _not_applicable_sentence(counts["must_not_applicable"])
@@ -1316,6 +1341,11 @@ def _outcome_counts(report: Report) -> str:
     f"{counts[ERROR]} {errors}, {counts[SKIPPED]} skipped, "
     f"{counts[NOT_APPLICABLE]} not applicable, {counts[NOT_RUN]} not run."
   )
+
+
+def _passed_in_part(count: int) -> str:
+  """Return how many rules passed only in part, or '' when none did."""
+  return f", {count} passed in part" if count else ""
 
 
 def _hit_error(count: int) -> str:
@@ -1412,7 +1442,8 @@ def _capability_sentence(
         else f"Of those {applicable}"
       )
       sentence += (
-        f" {lead}, {counts['must_passed']} passed, "
+        f" {lead}, {counts['must_passed']} passed"
+        f"{_passed_in_part(counts['must_passed_in_part'])}, "
         f"{counts['must_failed']} failed{_hit_error(counts['must_error'])} "
         f"and {_not_run(counts['must_not_run'])}."
       )
@@ -1489,14 +1520,17 @@ def _notes(
     notes.append(
       (
         "Results",
-        "A passing test shows the server did what the test's assertions "
-        "check, which may be only part of the rule it cites. A skipped test "
-        "counts as not run. An unexpected exception in a test gives the rule "
-        f"result {code('error')}, separate from {code('failed')}, unless "
-        "another test for the rule failed an assertion: the crash prevented "
-        "the test from checking the rule. Because outcomes are recorded per "
-        "test method, a failure or error in a test that cites more than one "
-        "rule applies to every rule it cites, even if the test stopped at an "
+        "A rule is reported as passed only when at least one test that checks "
+        "it fully passed and none failed or hit an error. When only "
+        f"{code('partly')} tests passed (including when a full check was "
+        f"skipped), the rule is reported as {code('passed_in_part')} so "
+        "headline pass counts stay conservative. A skipped test counts as not "
+        "run. An unexpected exception in a test gives the rule result "
+        f"{code('error')}, separate from {code('failed')}, unless another "
+        "test for the rule failed an assertion: the crash prevented the test "
+        "from checking the rule. Because outcomes are recorded per test "
+        "method, a failure or error in a test that cites more than one rule "
+        "applies to every rule it cites, even if the test stopped at an "
         "earlier assertion. A test is not applicable when the version the "
         "server implements states none of the rules it cites, and a rule is "
         "not applicable when that version doesn't state it: neither counts "
@@ -1747,11 +1781,12 @@ def _md_results(report: Report) -> list[str]:
   lines = [
     "## Results",
     "",
-    "| Capability | With a test | Passed | Failed | Error | Not run "
-    "| Not applicable | MUST with a test | MUST passed | MUST failed "
-    "| MUST error | MUST not run | MUST not applicable |",
+    "| Capability | With a test | Passed | Passed in part | Failed | Error "
+    "| Not run | Not applicable | MUST with a test | MUST passed "
+    "| MUST passed in part | MUST failed | MUST error | MUST not run "
+    "| MUST not applicable |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: "
-    "| ---: | ---: | ---: |",
+    "| ---: | ---: | ---: | ---: | ---: |",
   ]
   for row in _ordered(report):
     counts = results(report, _rules_of(report, row.capability.name))
@@ -1784,12 +1819,14 @@ def _md_results_row(label: str, tally: Tally, counts: Mapping[str, int]) -> str:
     label,
     tally.covered + tally.partial,
     counts[PASSED],
+    counts[PASSED_IN_PART],
     counts[FAILED],
     counts[ERROR],
     counts[NOT_RUN],
     counts[NOT_APPLICABLE],
     _must_with_a_test(tally),
     counts["must_passed"],
+    counts["must_passed_in_part"],
     counts["must_failed"],
     counts["must_error"],
     counts["must_not_run"],
@@ -1917,9 +1954,14 @@ def _html_link(text: str, href: str) -> str:
 def _html_text(text: str) -> str:
   """Return text as HTML, keeping its code spans and bold."""
   escaped = html.escape(_plain(text), quote=False)
-  return _BOLD.sub(
-    r"<strong>\1</strong>", _CODE.sub(r"<code>\1</code>", escaped)
-  )
+
+  def _replace(match: re.Match[str]) -> str:
+    code, bold = match.groups()
+    if code is not None:
+      return f"<code>{code}</code>"
+    return f"<strong>{bold}</strong>"
+
+  return _INLINE.sub(_replace, escaped)
 
 
 def _html_table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> str:
@@ -2061,10 +2103,12 @@ def _results_card(report: Report) -> str:
     (*RULE_RESULTS, *(f"must_{result}" for result in RULE_RESULTS)), 0
   )
   not_applicable = counts["must_not_applicable"]
+  passed_in_part = counts["must_passed_in_part"]
   return _card(
     f"{counts['must_passed']} / {_must_applicable(report.total, counts)}",
-    "testable MUST and MUST NOT rules with a test passed: "
-    f"{counts['must_failed']} failed"
+    "testable MUST and MUST NOT rules with a test passed"
+    + (f" ({passed_in_part} more passed in part)" if passed_in_part else "")
+    + f": {counts['must_failed']} failed"
     + (f", {counts['must_error']} error" if counts["must_error"] else "")
     + f", {counts['must_not_run']} not run"
     + (f", {not_applicable} more not applicable" if not_applicable else ""),
@@ -2077,12 +2121,14 @@ def _html_results(report: Report) -> str:
     "Capability",
     "With a test",
     "Passed",
+    "Passed in part",
     "Failed",
     "Error",
     "Not run",
     "Not applicable",
     "MUST with a test",
     "MUST passed",
+    "MUST passed in part",
     "MUST failed",
     "MUST error",
     "MUST not run",
@@ -2132,12 +2178,14 @@ def _html_results_cells(
     for value in (
       tally.covered + tally.partial,
       counts[PASSED],
+      counts[PASSED_IN_PART],
       counts[FAILED],
       counts[ERROR],
       counts[NOT_RUN],
       counts[NOT_APPLICABLE],
       with_a_test,
       counts["must_passed"],
+      counts["must_passed_in_part"],
       counts["must_failed"],
       counts["must_error"],
       counts["must_not_run"],
@@ -2149,6 +2197,7 @@ def _html_results_cells(
     f'{round(100 * counts[key] / with_a_test)}%"></span>'
     for key, css in (
       ("must_passed", "pass"),
+      ("must_passed_in_part", "part"),
       ("must_failed", "fail"),
       ("must_error", "err"),
       ("must_not_run", "skip"),

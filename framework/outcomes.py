@@ -118,7 +118,8 @@ class Outcome:
   Attributes:
     status: One of `STATUSES`.
     detail: Why the test was skipped or didn't run, or its failure or error
-      message, on one line and shortened.
+      message, on one line (shortened to `MAX_DETAIL` except for
+      `NOT_APPLICABLE`, which keeps every rule ID intact).
     category: For a skipped test or one that didn't run, why, as one of
       `SKIP_CATEGORIES`; empty for other outcomes, and for a skip recorded
       without one, which counts as `OTHER`.
@@ -175,8 +176,8 @@ class RecordingResult(unittest.TextTestResult):
     """Record a skip with its category; a not-applicable one on its own."""
     super().addSkip(test, reason)
     if is_not_applicable(reason):
-      detail = reason.removeprefix(NOT_APPLICABLE_PREFIX)
-      self._record(test, Outcome(NOT_APPLICABLE, _shorten(detail)))
+      detail = " ".join(reason.removeprefix(NOT_APPLICABLE_PREFIX).split())
+      self._record(test, Outcome(NOT_APPLICABLE, detail))
     else:
       category, detail = skip_category(reason)
       self._record(test, Outcome(SKIPPED, _shorten(detail), category))
