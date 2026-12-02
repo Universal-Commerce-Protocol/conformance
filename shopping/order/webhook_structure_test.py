@@ -289,12 +289,12 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
       headers=headers,
     )
     if ship_response.status_code == 403:
-      self.skipTest(
+      self.skip_environment(
         "simulation secret rejected (/testing/simulate-shipping -> 403); "
         "configure --simulation_secret to match the server under test"
       )
     if ship_response.status_code in (404, 405):
-      self.skipTest(
+      self.skip_not_exercised(
         "server exposes no webhook simulation path "
         f"(/testing/simulate-shipping -> {ship_response.status_code}); "
         "cannot trigger an order update"
