@@ -26,8 +26,10 @@ the email alone. No server or fixture file is needed.
 
 import unittest
 
+from absl.testing import flagsaver
 from framework.discovery import UcpProfile
 from framework.outcomes import NO_TRIGGER, is_not_applicable, skip_category
+import httpx
 from shopping.fulfillment import fulfillment_test
 from tests.strict_store import StrictStore, failure, wired
 
@@ -261,6 +263,110 @@ class StoredStateWithoutCredentialsTest(unittest.TestCase):
         self.assertEqual(
           skip_category(str(skipped.exception)), (NO_TRIGGER, needed)
         )
+
+  def test_an_older_release_without_known_customer_is_not_applicable(self):
+    """Release check runs before require_trigger so older servers get N/A."""
+    test = fulfillment(self.METHOD, StrictStore(), {}, "2026-04-08")
+
+    with self.assertRaises(unittest.SkipTest) as skipped:
+      getattr(test, self.METHOD)()
+
+    reason = str(skipped.exception)
+    self.assertTrue(is_not_applicable(reason), reason)
+    self.assertIn("the server implements 2026-04-08", reason)
+
+  def test_unknown_profile_runs_the_test(self):
+    """When server_profile is None, version gating stands aside and it runs."""
+    compliant = StrictStore(customers=CUSTOMERS)
+    test = wired(
+      fulfillment_test.FulfillmentTest,
+      self.METHOD,
+      compliant,
+      fixtures(credentials=False),
+    )
+    test.server_profile = None
+    getattr(test, self.METHOD)()
+    self.assertGreaterEqual(len(compliant.requests), 2)
+
+    leaky = StrictStore(customers=CUSTOMERS, stored_state="email")
+    test = wired(
+      fulfillment_test.FulfillmentTest,
+      self.METHOD,
+      leaky,
+      fixtures(credentials=False),
+    )
+    test.server_profile = None
+    message = failure(getattr(test, self.METHOD))
+    self.assertIn("1 First St", message)
+
+  def test_version_gating_off_runs_on_an_older_release(self):
+    """With --version_gating=off, the test runs even on a 2026-04-08 server."""
+    leaky = StrictStore(customers=CUSTOMERS, stored_state="email")
+    test = fulfillment(
+      self.METHOD, leaky, fixtures(credentials=False), "2026-04-08"
+    )
+    with flagsaver.flagsaver(version_gating="off"):
+      message = failure(getattr(test, self.METHOD))
+    self.assertIn("1 First St", message)
+
+  def test_auth_gated_checkout_refusal_passes(self):
+    """A 2026-08-25 server refusing unauthenticated create/update passes."""
+    for status in (401, 403):
+      with self.subTest(phase="create", status=status):
+        store = StrictStore(customers=CUSTOMERS)
+        test = fulfillment(
+          self.METHOD, store, fixtures(credentials=True), "2026-08-25"
+        )
+        test.client = httpx.Client(
+          transport=httpx.MockTransport(
+            lambda _req, code=status: httpx.Response(
+              code, json={"detail": "user auth required"}
+            )
+          )
+        )
+        getattr(test, self.METHOD)()
+
+      with self.subTest(phase="update", status=status):
+        store = StrictStore(customers=CUSTOMERS)
+        test = fulfillment(
+          self.METHOD, store, fixtures(credentials=True), "2026-08-25"
+        )
+
+        def _handle_update_auth(req, s=store, code=status):
+          if req.method == "PUT":
+            return httpx.Response(code, json={"detail": "user auth required"})
+          return s.handle(req)
+
+        test.client = httpx.Client(
+          transport=httpx.MockTransport(_handle_update_auth)
+        )
+        getattr(test, self.METHOD)()
+
+    with self.subTest(phase="create_leak_then_update_401"):
+      leaky = StrictStore(customers=CUSTOMERS, stored_state="email")
+      test = fulfillment(
+        self.METHOD, leaky, fixtures(credentials=True), "2026-08-25"
+      )
+
+      def _leak_then_401(req, s=leaky):
+        if req.method == "PUT":
+          return httpx.Response(401, json={"detail": "user auth required"})
+        resp = s.handle(req)
+        body = resp.json()
+        body["fulfillment"] = {
+          "methods": [
+            {
+              "id": "method_1",
+              "type": "shipping",
+              "destinations": [ADDRESSES[0]],
+            }
+          ]
+        }
+        return httpx.Response(resp.status_code, json=body)
+
+      test.client = httpx.Client(transport=httpx.MockTransport(_leak_then_401))
+      message = failure(getattr(test, self.METHOD))
+      self.assertIn("1 First St", message)
 
 
 class ActAsTest(unittest.TestCase):

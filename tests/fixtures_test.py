@@ -102,6 +102,86 @@ class TriggerTest(unittest.TestCase):
       with self.subTest(key=key):
         self.assertIsNone(context.trigger(key))
 
+    for blank in ("", "   ", 123, True, []):
+      for key in (
+        "valid_discount_code_2",
+        "valid_fixed_discount_code",
+        "free_shipping_item_sku",
+      ):
+        with self.subTest(key=key, value=blank):
+          ctx = DynamicFixtureContext({"test_fixtures": {key: blank}})
+          self.assertIsNone(ctx.trigger(key))
+      for legacy_key, trigger_key in (
+        ("test_discount_code_2", "valid_discount_code_2"),
+        ("test_fixed_discount_code", "valid_fixed_discount_code"),
+      ):
+        with self.subTest(legacy_key=legacy_key, value=blank):
+          ctx = DynamicFixtureContext({legacy_key: blank})
+          self.assertIsNone(ctx.trigger(trigger_key))
+
+    for bad_email in ("", "   ", 123, ["a@example.com"]):
+      with self.subTest(email=bad_email):
+        ctx = DynamicFixtureContext(
+          {"test_fixtures": {"known_customer": {"email": bad_email}}}
+        )
+        self.assertIsNone(ctx.trigger("known_customer"))
+
+    for bad_option in ("", "   ", 42):
+      with self.subTest(expected_option_id=bad_option):
+        ctx = DynamicFixtureContext(
+          {
+            "test_fixtures": {
+              "dynamic_fulfillment": {
+                "domestic": {
+                  "destination": {"address_country": "US"},
+                  "expected_option_id": bad_option,
+                },
+                "international": {
+                  "destination": {"address_country": "CA"},
+                  "expected_option_id": "exp-ship-ca",
+                },
+              }
+            }
+          }
+        )
+        self.assertIsNone(ctx.trigger("dynamic_fulfillment"))
+
+  def test_free_shipping_min_subtotal_validation(self):
+    """Test valid numbers and malformed values for min subtotal."""
+    for raw, expected in (
+      (0, 0),
+      (100, 10000),
+      (49.99, 4999),
+      ("25.5", 2550),
+    ):
+      with self.subTest(valid=raw):
+        ctx = DynamicFixtureContext(
+          {"test_fixtures": {"free_shipping_min_subtotal": raw}}
+        )
+        self.assertEqual(ctx.trigger("free_shipping_min_subtotal"), expected)
+
+    for malformed in (
+      True,
+      False,
+      "",
+      "   ",
+      "not-a-number",
+      -1,
+      "-5.5",
+      float("inf"),
+      float("-inf"),
+      float("nan"),
+      "inf",
+      "nan",
+      [],
+      {},
+    ):
+      with self.subTest(malformed=malformed):
+        ctx = DynamicFixtureContext(
+          {"test_fixtures": {"free_shipping_min_subtotal": malformed}}
+        )
+        self.assertIsNone(ctx.trigger("free_shipping_min_subtotal"))
+
   def test_customer_headers(self):
     """Test that a customer's optional headers are read, or the key refused.
 
@@ -128,6 +208,7 @@ class TriggerTest(unittest.TestCase):
         {"Authorization": 123},
         {"Authorization": None},
         {"Authorization": ""},
+        {"Authorization": "   "},
         {" ": "Bearer token"},
       ):
         with self.subTest(key=key, headers=malformed):

@@ -702,46 +702,62 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     user credentials,
     Then none of the stored addresses is offered as a destination.
 
-    The rule is stated from 2026-08-25. The requests carry what every
-    request of the suite carries, the platform's own credentials among it;
-    the customer's `headers` are what would make them user-authenticated,
-    and they are left out.
+    The rule is stated from 2026-08-25, so the release is checked first: an
+    older server is not applicable whatever its fixtures declare. The
+    requests carry what every request of the suite carries, the platform's
+    own credentials among it; the customer's `headers` are what would make
+    them user-authenticated, and they are left out. A business that gates
+    checkout on user authentication may refuse an unauthenticated create or
+    update with 401 or 403, which also satisfies the rule.
     """
+    self.skip_unless_server_implements(
+      self.STORED_STATE_NEEDS_USER_AUTH_SINCE,
+      "dev.ucp.shopping.checkout",
+      what="that stored user state needs a user-authenticated request",
+    )
     customer = self.require_trigger("known_customer")
     stored_addresses = customer.get("addresses") or []
     if not stored_addresses:
       self.skip_no_trigger("known_customer with stored addresses")
-    since = self.STORED_STATE_NEEDS_USER_AUTH_SINCE
-    capability = "dev.ucp.shopping.checkout"
-    if not self.server_implements(since, capability):
-      implemented = self.advertised_release(capability) or "no known release"
-      self.skip_not_applicable(
-        f"the server implements {implemented}, which doesn't state that "
-        "stored user state needs a user-authenticated request (introduced "
-        f"in {since})"
-      )
 
-    response_json = self.create_checkout_session(
+    create_payload = self.create_checkout_payload(
       buyer=self._build_buyer_payload(customer),
-      select_fulfillment=False,
+      include_fulfillment=False,
     )
+    create_response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=create_payload.model_dump(
+        mode="json", by_alias=True, exclude_none=True
+      ),
+      headers=self.get_headers(),
+    )
+    if create_response.status_code in (401, 403):
+      return
+    self.assert_response_status(create_response, [200, 201])
+    response_json = create_response.json()
     offered = self._all_destinations(response_json)
     checkout_obj = checkout.Checkout(**response_json)
 
     # The update that makes a business fill in a buyer's addresses.
-    response_json = self.update_checkout_session(
-      checkout_obj,
-      fulfillment={
-        "methods": [
-          {
-            "id": "method_1",
-            "type": "shipping",
-            "line_item_ids": [checkout_obj.line_items[0].id],
-          }
-        ]
-      },
+    update_response = self.client.put(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_obj.id}"),
+      json=self.checkout_update_payload(
+        checkout_obj,
+        fulfillment={
+          "methods": [
+            {
+              "id": "method_1",
+              "type": "shipping",
+              "line_item_ids": [checkout_obj.line_items[0].id],
+            }
+          ]
+        },
+      ),
+      headers=self.get_headers(),
     )
-    offered += self._all_destinations(response_json)
+    if update_response.status_code not in (401, 403):
+      self.assert_response_status(update_response, 200)
+      offered += self._all_destinations(update_response.json())
 
     returned = [
       address

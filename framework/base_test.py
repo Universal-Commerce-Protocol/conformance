@@ -484,15 +484,23 @@ class BaseIntegrationTest(absltest.TestCase):
     version compared is the one the server advertises for the first of the
     capabilities it offers, else its profile's own. A server that advertises
     no version, or one that isn't a release date, is taken to implement the
-    current specification, as `framework.versions` takes it. When the
-    server's profile is not known no version check applies, here as there.
+    current specification, as `framework.versions` takes it.
+
+    When the server's profile is not known, nothing is known to be
+    implemented and the answer is False. That suits a caller that acts on
+    True, such as one that skips for a credential only the newer release
+    asks for. A test that doesn't apply to an older server must not skip on
+    a bare False: it calls `skip_unless_server_implements`, which stands
+    aside when the profile is not known or version gating is off, as the
+    version check of `spec_assert` tests does.
 
     Args:
       release: A release date, such as "2026-08-25".
       *capabilities: The capabilities the behavior belongs to.
 
     Returns:
-      True when the server's version is `release` or later.
+      True when the server's version is `release` or later; False when it
+      is earlier, or when the server's profile is not known.
 
     """
     if self.server_profile is None:
@@ -556,8 +564,8 @@ class BaseIntegrationTest(absltest.TestCase):
     A `spec_assert` test is skipped this way before it starts, from the
     rules it cites. This is for a test of a rule on a page the catalog
     doesn't cover, which has to decide for itself (see
-    `server_implements`). The runner records it as not applicable, an
-    outcome that never counts against the server.
+    `skip_unless_server_implements`). The runner records it as not
+    applicable, an outcome that never counts against the server.
 
     Args:
       why: The version the server implements and what it doesn't state,
@@ -566,6 +574,40 @@ class BaseIntegrationTest(absltest.TestCase):
 
     """
     self.skipTest(f"{NOT_APPLICABLE_PREFIX} {why}")
+
+  def skip_unless_server_implements(
+    self, release: str, *capabilities: str, what: str
+  ) -> None:
+    """Skip as not applicable if the server's version predates a release.
+
+    The version check of a test whose rule is on a page the catalog doesn't
+    cover: no rule carries the release that introduced it, so the test
+    names the release. Like the check `spec_assert` tests get before they
+    start (`_verify_rules_apply`), it stands aside when version gating is
+    off (`--version_gating=off` or `FLAGS_version_gating=off`) or the
+    server's profile is not known, and the test runs.
+
+    Call it before anything else that can skip the test, `require_trigger`
+    included, so that a server the rule doesn't bind is recorded as not
+    applicable whatever its fixtures declare.
+
+    Args:
+      release: The release that introduced the rule, such as "2026-08-25".
+      *capabilities: The capabilities the rule belongs to (see
+        `server_implements`).
+      what: What the release introduced, worded to follow "which doesn't
+        state", such as "that stored user state needs a user-authenticated
+        request".
+
+    """
+    if not _version_gating_enabled() or self.server_profile is None:
+      return
+    if self.server_implements(release, *capabilities):
+      return
+    self.skip_not_applicable(
+      f"the server implements {self.advertised_release(*capabilities)}, "
+      f"which doesn't state {what} (introduced in {release})"
+    )
 
   def skip_unless_webhooks_reachable(self) -> None:
     """Skip if the server can't reach the mock webhook server.

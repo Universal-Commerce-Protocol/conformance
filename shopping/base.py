@@ -23,6 +23,7 @@ checkout payload builders and the checkout/order helpers the tests call.
 import csv
 import json
 import logging
+import math
 from pathlib import Path
 import time
 from typing import Any, TypedDict
@@ -477,39 +478,50 @@ class DynamicFixtureContext:
       return str(val)
     return "SPRING20"
 
+  @staticmethod
+  def _non_blank_string(val: Any) -> str | None:
+    """Read a trigger that is a string; None when it is blank or isn't one.
+
+    A code or a SKU is a non-blank string, returned as declared. An empty
+    string, or a number in its place, is a malformed key and reads as an
+    absent one, so the test that needs it skips instead of sending the
+    server a value the fixtures never gave.
+    """
+    if isinstance(val, str) and val.strip():
+      return val
+    return None
+
   def get_test_discount_code_2(self) -> str | None:
-    """Get a second valid discount code for tests."""
+    """Get a second valid discount code for tests.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
     val = self._config.get("test_discount_code_2")
     if val is None:
       val = self._fallback_config.get("test_discount_code_2")
     if val is not None:
-      return str(val)
+      return self._non_blank_string(val)
 
-    val = self._config.get("test_fixtures", {}).get("valid_discount_code_2")
-    if val is None:
-      val = self._fallback_config.get("test_fixtures", {}).get(
-        "valid_discount_code_2"
-      )
-    if val is not None:
-      return str(val)
-    return None
+    return self._non_blank_string(
+      self._get_test_fixture("valid_discount_code_2")
+    )
 
   def get_test_fixed_discount_code(self) -> str | None:
-    """Get a valid fixed discount code for tests."""
+    """Get a valid fixed discount code for tests.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
     val = self._config.get("test_fixed_discount_code")
     if val is None:
       val = self._fallback_config.get("test_fixed_discount_code")
     if val is not None:
-      return str(val)
+      return self._non_blank_string(val)
 
-    val = self._config.get("test_fixtures", {}).get("valid_fixed_discount_code")
-    if val is None:
-      val = self._fallback_config.get("test_fixtures", {}).get(
-        "valid_fixed_discount_code"
-      )
-    if val is not None:
-      return str(val)
-    return None
+    return self._non_blank_string(
+      self._get_test_fixture("valid_fixed_discount_code")
+    )
 
   def get_expected_discount_percentage(self, default=0.0) -> float:
     """Get expected discount percentage (e.g. 10.0 for 10%)."""
@@ -552,19 +564,24 @@ class DynamicFixtureContext:
 
   def _get_test_fixture(self, key: str) -> Any:
     """Look up a key under test_fixtures in config, then fallback config."""
-    val = self._config.get("test_fixtures", {}).get(key)
+    fixtures = self._config.get("test_fixtures")
+    val = fixtures.get(key) if isinstance(fixtures, dict) else None
     if val is None:
-      val = self._fallback_config.get("test_fixtures", {}).get(key)
+      fallback = self._fallback_config.get("test_fixtures")
+      val = fallback.get(key) if isinstance(fallback, dict) else None
     return val
 
   @staticmethod
   def _customer_fixture(val: Any) -> CustomerFixture | None:
     """Read a customer fixture; None when it is absent or malformed.
 
-    A customer needs an `email`. Its optional `headers` must be an object
-    of header names and string values.
+    A customer needs an `email`, a non-blank string. Its optional `headers`
+    must be an object of header names and values, each a non-blank string.
     """
-    if not isinstance(val, dict) or not val.get("email"):
+    if not isinstance(val, dict):
+      return None
+    email = val.get("email")
+    if not (isinstance(email, str) and email.strip()):
       return None
     headers = val.get("headers")
     if headers is not None and not (
@@ -573,7 +590,7 @@ class DynamicFixtureContext:
         isinstance(name, str)
         and name.strip()
         and isinstance(value, str)
-        and value
+        and value.strip()
         for name, value in headers.items()
       )
     ):
@@ -598,19 +615,32 @@ class DynamicFixtureContext:
     """Get the subtotal threshold for free shipping in minor units.
 
     Returns None when the server under test declares no order-value
-    free-shipping promotion, in which case the threshold test skips.
+    free-shipping promotion, in which case the threshold test skips. A
+    threshold that isn't an amount skips it too: the key takes a number of
+    major units, zero or more (a numeric string is read as one). A boolean,
+    a value that is no number, a negative one and a non-finite one are all
+    malformed.
     """
     val = self._get_test_fixture("free_shipping_min_subtotal")
-    if val is None:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
       return None
-    return int(round(float(val) * 100))
+    try:
+      amount = float(val)
+    except (ValueError, OverflowError):
+      return None
+    if not math.isfinite(amount) or amount < 0:
+      return None
+    return int(round(amount * 100))
 
   def get_free_shipping_item_sku(self) -> str | None:
-    """Get the SKU of an item eligible for item-based free shipping."""
-    val = self._get_test_fixture("free_shipping_item_sku")
-    if val is None:
-      return None
-    return str(val)
+    """Get the SKU of an item eligible for item-based free shipping.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("free_shipping_item_sku")
+    )
 
   def get_dynamic_fulfillment(self) -> DynamicFulfillmentFixture | None:
     """Get destination/option pairs for dynamic fulfillment tests.
@@ -629,12 +659,14 @@ class DynamicFixtureContext:
       return None
     domestic = val["domestic"]
     international = val["international"]
-    if not isinstance(domestic.get("destination"), dict) or not isinstance(
-      domestic.get("expected_option_id"), str
+    if (
+      not isinstance(domestic.get("destination"), dict)
+      or self._non_blank_string(domestic.get("expected_option_id")) is None
     ):
       return None
-    if not isinstance(international.get("destination"), dict) or not isinstance(
-      international.get("expected_option_id"), str
+    if (
+      not isinstance(international.get("destination"), dict)
+      or self._non_blank_string(international.get("expected_option_id")) is None
     ):
       return None
     return DynamicFulfillmentFixture(
@@ -873,7 +905,8 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     only Get Order, and order changes reach the platform through the Order
     Event Webhook. Some sample servers expose PUT as their own endpoint, so
     tests that use it still run there, but a server that follows the spec
-    answers 404 or 405 and the test is skipped instead of failing.
+    answers 404 or 405 and the test is skipped, as not exercised, instead
+    of failing.
 
     Args:
       order_id: The order to update.
@@ -889,7 +922,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       headers=self.get_headers(),
     )
     if response.status_code in ORDER_UPDATE_UNSUPPORTED_STATUSES:
-      self.skipTest(
+      self.skip_not_exercised(
         f"PUT /orders/{{id}} returned {response.status_code}; the spec "
         "defines only GET /orders/{id}, so the server is not required to "
         "support order updates"
