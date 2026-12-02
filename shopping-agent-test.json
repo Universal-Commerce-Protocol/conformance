@@ -1,7 +1,16 @@
 {
   "ucp": {
     "version": "{ucp_version}",
+    "services": {},
     "capabilities": {
+      "dev.ucp.shopping.cart": [
+        {
+          "name": "dev.ucp.shopping.cart",
+          "version": "{ucp_version}",
+          "spec": "https://ucp.dev/{ucp_version}/specification/cart/",
+          "schema": "https://ucp.dev/{ucp_version}/schemas/shopping/cart.json"
+        }
+      ],
       "dev.ucp.shopping.checkout": [
         {
           "name": "dev.ucp.shopping.checkout",
@@ -48,6 +57,7 @@
           }
         }
       ]
-    }
+    },
+    "payment_handlers": {}
   }
 }

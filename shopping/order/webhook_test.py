@@ -19,7 +19,13 @@ from typing import Any
 
 from absl.testing import absltest
 from framework.base_test import FLAGS
-from framework.decorators import requires_capability
+from framework.decorators import (
+  no_rule,
+  partly,
+  requires_capability,
+  scenario,
+  spec_assert,
+)
 from framework.mock_webhook_server import MockWebhookServer
 from shopping.base import ShoppingIntegrationTestBase
 from ucp_sdk.models.schemas.shopping import checkout
@@ -78,6 +84,36 @@ class WebhookTest(ShoppingIntegrationTestBase):
       and e["payload"].get("id") == order_id
     ]
 
+  def _first_delivery_for(
+    self, order_id: str, polls: int = 20
+  ) -> dict[str, Any] | None:
+    """Wait (up to 2s) for a delivery about the order; return the first.
+
+    Only deliveries about this order count. A business that retries may
+    still be delivering an earlier test's order when this test starts;
+    waiting for any delivery let such a stray end the wait before the
+    test's own delivery arrived, and reading the order id off every
+    delivery stopped on one whose body had none.
+    """
+    for _ in range(polls):
+      deliveries = self._deliveries_for(order_id)
+      if deliveries:
+        return deliveries[0]
+      time.sleep(0.1)
+    return None
+
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-ORDER-0023",  # MUST send "Order created" with full entity
+      "that a delivery follows completion, not that the entity is fully "
+      "populated",
+    ),
+    partly(
+      "REQ-SHOPPING-ORDER-0024",  # MUST send the full entity on updates
+      "that an update delivery reflects the shipment, not that it carries "
+      "the full entity",
+    ),
+  )
   def test_webhook_event_stream(self) -> None:
     """Test that completing and then shipping an order each notify.
 
@@ -111,13 +147,27 @@ class WebhookTest(ShoppingIntegrationTestBase):
       "no order-event webhook delivered for the completed order",
     )
 
-    # 4. Trigger Shipping
+    # 4. Trigger Shipping. The hook is the sample server's; a business
+    # without it has not failed anything the "Order created" check above
+    # did not already cover, so the test skips the shipment part as
+    # test_update_event_is_full_order_entity does.
     headers = self.get_headers()
     headers["Simulation-Secret"] = FLAGS.simulation_secret
     ship_response = self.client.post(
       f"/testing/simulate-shipping/{order_id}",
       headers=headers,
     )
+    if ship_response.status_code == 403:
+      self.skipTest(
+        "simulation secret rejected (/testing/simulate-shipping -> 403); "
+        "configure --simulation_secret to match the server under test"
+      )
+    if ship_response.status_code in (404, 405):
+      self.skipTest(
+        "server exposes no webhook simulation path "
+        f"(/testing/simulate-shipping -> {ship_response.status_code}); "
+        "cannot trigger an order update"
+      )
     self.assert_response_status(ship_response, 200)
 
     # 5. Verify Webhook Events
@@ -157,6 +207,11 @@ class WebhookTest(ShoppingIntegrationTestBase):
       "no delivery reflected the shipped state in the order data",
     )
 
+  @scenario(
+    "the store offers its known customer's stored addresses (fixtures) as "
+    "destinations, and the order event's expectation carries the one "
+    "selected; no rule requires either"
+  )
   def test_webhook_order_address_known_customer(self) -> None:
     """Test that webhook contains correct address for known customer/address."""
     customer = self.fixture_ctx.get_known_customer()
@@ -255,16 +310,10 @@ class WebhookTest(ShoppingIntegrationTestBase):
     complete_response = self.complete_checkout_session(checkout_obj.id)
     order_id = complete_response["order"]["id"]
 
-    for _ in range(20):
-      if len(self.webhook_server.events) >= 1:
-        break
-      time.sleep(0.1)
-
-    event = next(
-      (e for e in self.webhook_server.events if e["payload"]["id"] == order_id),
-      None,
+    event = self._first_delivery_for(order_id)
+    self.assertIsNotNone(
+      event, "no order-event webhook delivered for the completed order"
     )
-    self.assertIsNotNone(event)
     expectations = event["payload"]["fulfillment"]["expectations"]
     self.assertTrue(expectations)
     destination = expectations[0]["destination"]
@@ -279,6 +328,11 @@ class WebhookTest(ShoppingIntegrationTestBase):
       if field in selected_destination:
         self.assertEqual(destination.get(field), selected_destination[field])
 
+  @no_rule(
+    "order/index.md, Expectations: an expectation records 'where they're "
+    "going (destination)'; no keyword says it is the destination selected "
+    "at checkout"
+  )
   def test_webhook_order_address_new_address(self) -> None:
     """Test that webhook contains correct address when a new one is provided."""
     customer = self.fixture_ctx.get_known_customer()
@@ -343,16 +397,10 @@ class WebhookTest(ShoppingIntegrationTestBase):
     complete_response = self.complete_checkout_session(checkout_obj.id)
     order_id = complete_response["order"]["id"]
 
-    for _ in range(20):
-      if len(self.webhook_server.events) >= 1:
-        break
-      time.sleep(0.1)
-
-    event = next(
-      (e for e in self.webhook_server.events if e["payload"]["id"] == order_id),
-      None,
+    event = self._first_delivery_for(order_id)
+    self.assertIsNotNone(
+      event, "no order-event webhook delivered for the completed order"
     )
-    self.assertIsNotNone(event)
     expectations = event["payload"]["fulfillment"]["expectations"]
     self.assertTrue(expectations)
     self.assertEqual(expectations[0]["destination"]["address_country"], "CA")

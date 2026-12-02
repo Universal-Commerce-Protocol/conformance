@@ -14,18 +14,21 @@
 
 """Checkout Lifecycle tests for the UCP SDK Server."""
 
+import contextlib
 from absl.testing import absltest
-from framework.decorators import requires_capability
-from shopping.base import ShoppingIntegrationTestBase, get_valid_payment_payload
-from ucp_sdk.models.schemas.shopping import (
-  checkout_update_request as checkout_update_req,
+from framework.decorators import (
+  no_rule,
+  requires_capability,
+  spec_assert,
+)
+from shopping.base import (
+  completion_problem,
+  error_messages,
+  get_valid_payment_payload,
+  placed_order,
+  ShoppingIntegrationTestBase,
 )
 from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping import payment_update_request
-except ImportError:
-  from ucp_sdk.models.schemas.common.types import payment_update_request
 
 try:
   from ucp_sdk.models.schemas.shopping.payment import (
@@ -62,11 +65,11 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
   - POST /checkout-sessions/{id}/cancel
   """
 
-  DEFAULT_BUYER = {
-    "email": "conformance-test-buyer@example.com",
-    "name": "Conformance Test Buyer",
-  }
-
+  @no_rule(
+    "checkout/index.md, Operations: Create Checkout 'Initiates a new "
+    "checkout session'; the response's id is schema-required, with no "
+    "keyword"
+  )
   def test_create_checkout(self):
     """Test successful checkout creation.
 
@@ -78,6 +81,10 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     created_checkout = checkout.Checkout(**response_json)
     self.assertTrue(created_checkout.id, "Created checkout missing ID")
 
+  @no_rule(
+    "checkout/index.md, Get Checkout: 'It provides the latest state of "
+    "the checkout resource', with no keyword"
+  )
   def test_get_checkout(self):
     """Test successful checkout retrieval.
 
@@ -101,6 +108,11 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       msg="Get checkout returned wrong ID",
     )
 
+  @no_rule(
+    "checkout/index.md, Update Checkout: the request 'will replace the "
+    "existing checkout session state on the business side', with no "
+    "keyword"
+  )
   def test_update_checkout(self):
     """Test successful checkout update.
 
@@ -121,14 +133,6 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       id=checkout_obj.line_items[0].id,
       item=item_update,
       quantity=2,
-    )
-
-    payment_update = payment_update_request.PaymentUpdateRequest(
-      instruments=checkout_obj.payment.instruments,
-      handlers=[
-        h.model_dump(mode="json", exclude_none=True)
-        for h in checkout_obj.payment.instruments
-      ],
     )
 
     buyer_update = buyer_update_request.BuyerUpdateRequest(
@@ -177,20 +181,16 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       ]
     }
 
-    update_payload = checkout_update_req.CheckoutUpdateRequest(
-      id=checkout_id,
-      currency=checkout_obj.currency,
+    update_payload = self.checkout_update_payload(
+      checkout_obj,
       line_items=[line_item_update],
-      payment=payment_update,
       buyer=buyer_update,
       fulfillment=fulfillment_update,
     )
 
     response = self.client.put(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
-      json=update_payload.model_dump(
-        mode="json", by_alias=True, exclude_none=True
-      ),
+      json=update_payload,
       headers=self.get_headers(),
     )
 
@@ -222,6 +222,9 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     self.assertEqual(selected_dest.get("address_locality"), "Beverly Hills")
     self.assertEqual(selected_dest.get("address_region"), "CA")
 
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0120",  # non-terminal checkouts SHOULD be cancelable
+  )
   def test_cancel_checkout(self):
     """Test successful checkout cancellation.
 
@@ -246,6 +249,10 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       msg=f"Checkout status not 'canceled', got '{canceled_checkout.status}'",
     )
 
+  @no_rule(
+    "checkout/index.md, Complete Checkout: on completion, status is "
+    "completed and order carries id and permalink_url, with no keyword"
+  )
   def test_complete_checkout(self):
     """Test successful checkout completion.
 
@@ -286,6 +293,11 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       "order.permalink_url missing",
     )
 
+  @no_rule(
+    "checkout/index.md, Status Values: 'ready_for_complete' means the session "
+    "'has all necessary information' and 'No Action remains outstanding', "
+    "with no keyword"
+  )
   def test_ready_for_complete_when_nothing_is_outstanding(self):
     """Test that a checkout with nothing outstanding reports readiness.
 
@@ -349,21 +361,104 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     )
 
   def _cancel_checkout(self, checkout_id):
-    """Cancel a checkout."""
+    """Cancel a checkout and check that it is canceled."""
     response = self.client.post(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}/cancel"),
       headers=self.get_headers(),
     )
     self.assert_response_status(response, 200)
+    status = response.json().get("status")
+    self.assertEqual(
+      status,
+      "canceled",
+      f"Cancel Checkout answered 200 with status {status!r}, not"
+      " 'canceled'; the test needs a canceled session",
+    )
     return response
 
+  # Words a refusal on a terminal session may use, in a message or a 4xx
+  # body, besides the codes a business may choose for it. Explicit phrases
+  # avoid bare "complete" (which would also match "incomplete" or "required
+  # to complete checkout") and generic terms like "state" or "status".
+  TERMINAL_WORDS = (
+    "completed",
+    "canceled",
+    "cancelled",
+    "cannot complete",
+    "cannot cancel",
+    "cannot update",
+    "closed",
+    "immutable",
+    "not allowed",
+    "not editable",
+    "not found",
+    "modifiable",
+    "modified",
+    "expired",
+  )
+  TERMINAL_CODES = frozenset(
+    {
+      "invalid_parameter",
+      "invalid_state",
+      "not_allowed",
+      "not_found",
+      "conflict",
+      "already_completed",
+      "already_canceled",
+      "checkout_completed",
+      "checkout_canceled",
+    }
+  )
+  # Narrower vocabulary for REQ-SHOPPING-CHECKOUT-0119 (cancel after
+  # completion SHOULD fail with an error indicating the operation is not
+  # allowed): omits generic/canceled-only terms and "not found", while still
+  # allowing free-form error codes and wording permitted by the spec.
+  CANCEL_COMPLETED_WORDS = (
+    "completed",
+    "cannot cancel",
+    "not allowed",
+    "immutable",
+    "closed",
+    "modifiable",
+    "modified",
+  )
+  CANCEL_COMPLETED_CODES = frozenset(
+    {
+      "not_allowed",
+      "invalid_state",
+      "invalid_parameter",
+      "conflict",
+      "already_completed",
+      "checkout_completed",
+    }
+  )
+
+  @staticmethod
+  def _json_object(response) -> dict | None:
+    """Return the parsed JSON object for a 200 response, else None."""
+    if response.status_code != 200:
+      return None
+    with contextlib.suppress(ValueError):
+      body = response.json()
+      if isinstance(body, dict):
+        return body
+    return None
+
+  @no_rule(
+    "accepts the error REQ-SHOPPING-CHECKOUT-0119 recommends or an "
+    "idempotent 200, so it cannot fail on that rule; it only rules out "
+    "server errors and answers that are neither"
+  )
   def test_repeated_cancel(self):
     """Test repeated cancellation behavior.
 
     Given a checkout session that has already been canceled,
     When another cancel request is sent,
-    Then the server should return a client error, as recommended by the spec,
-    or return the same canceled resource as an idempotent success.
+    Then the server returns the same canceled checkout as an idempotent
+    success, or refuses: with a 4xx, or in-band with an Error Response or
+    the canceled checkout carrying an error message (checkout/index.md,
+    Error Handling; the REST binding's "business outcomes" are HTTP 200
+    with messages).
     """
     response_json = self.create_checkout_session()
     checkout_id = checkout.Checkout(**response_json).id
@@ -375,8 +470,19 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
 
-    if response.status_code == 200:
-      repeated_checkout = checkout.Checkout(**response.json())
+    self.assertLess(
+      response.status_code,
+      500,
+      msg="Repeated cancellation must not produce a server error.",
+    )
+    body = self._json_object(response)
+    if (
+      body is not None
+      and body.get("id") is not None
+      and not error_messages(body)
+    ):
+      # Idempotent success: the same canceled checkout again.
+      repeated_checkout = checkout.Checkout(**body)
       self.assertEqual(
         repeated_checkout.id,
         checkout_id,
@@ -391,24 +497,26 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
         ),
       )
       return
-
-    self.assertGreaterEqual(
-      response.status_code,
-      400,
-      msg="Repeated cancellation must return 200 or a client error.",
-    )
-    self.assertLess(
-      response.status_code,
-      500,
-      msg="Repeated cancellation must not produce a server error.",
+    self.assert_business_error(
+      response,
+      about="cancelling a canceled session",
+      paths=("$.status",),
+      codes=self.TERMINAL_CODES,
+      words=self.TERMINAL_WORDS,
+      terminal="canceled",
     )
 
+  @no_rule(
+    "checkout/index.md, Status Values: a canceled session 'is invalid "
+    "or expired'; no keyword says updates to it must be refused"
+  )
   def test_cannot_update_canceled_checkout(self):
     """Test that a canceled checkout cannot be updated.
 
     Given a canceled checkout session,
     When an update request is sent,
-    Then the server should refuse it with a client error, commonly 409.
+    Then the server refuses it: with a 4xx, or in-band with an Error
+    Response or the unchanged canceled checkout carrying an error message.
     """
     response_json = self.create_checkout_session()
     checkout_obj = checkout.Checkout(**response_json)
@@ -417,52 +525,38 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     self._cancel_checkout(checkout_id)
 
     # Try Update
-    item_update = item_update_request.ItemUpdateRequest(
-      id=checkout_obj.line_items[0].item.id,
-    )
-    line_item_update = line_item_update_request.LineItemUpdateRequest(
-      id=checkout_obj.line_items[0].id,
-      item=item_update,
-      quantity=2,
-    )
-    payment_update = payment_update_request.PaymentUpdateRequest(
-      instruments=checkout_obj.payment.instruments,
-      handlers=[
-        h.model_dump(mode="json", exclude_none=True)
-        for h in checkout_obj.payment.instruments
-      ],
-    )
-    update_payload = checkout_update_req.CheckoutUpdateRequest(
-      id=checkout_id,
-      currency=checkout_obj.currency,
-      line_items=[line_item_update],
-      payment=payment_update,
-    )
-
     response = self.client.put(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
-      json=update_payload.model_dump(
-        mode="json", by_alias=True, exclude_none=True
+      json=self.checkout_update_payload(
+        checkout_obj,
+        line_items=[
+          {"id": li.id, "item": {"id": li.item.id}, "quantity": 2}
+          for li in checkout_obj.line_items
+        ],
       ),
       headers=self.get_headers(),
     )
-    self.assertGreaterEqual(
-      response.status_code,
-      400,
-      msg="Updating a canceled checkout must be refused with a client error.",
-    )
-    self.assertLess(
-      response.status_code,
-      500,
-      msg="Updating a canceled checkout must not produce a server error.",
+    self.assert_business_error(
+      response,
+      about="updating a canceled session",
+      paths=("$.status",),
+      codes=self.TERMINAL_CODES,
+      words=self.TERMINAL_WORDS,
+      terminal="canceled",
     )
 
+  @no_rule(
+    "checkout/index.md: Complete Checkout places the order 'from "
+    "ready_for_complete'; no keyword says completing a canceled "
+    "session must fail"
+  )
   def test_cannot_complete_canceled_checkout(self):
     """Test that a canceled checkout cannot be completed.
 
     Given a canceled checkout session,
     When a complete request is sent,
-    Then the server should refuse it with a client error.
+    Then the server refuses it: with a 4xx, or in-band with an Error
+    Response or the unchanged canceled checkout carrying an error message.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
     checkout_id = checkout.Checkout(**response_json).id
@@ -470,68 +564,76 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     self._cancel_checkout(checkout_id)
 
     # Try Complete
-    response = self.client.post(
-      self.get_shopping_url(f"/checkout-sessions/{checkout_id}/complete"),
-      json=get_valid_payment_payload(),
-      headers=self.get_headers(),
-    )
-    self.assertGreaterEqual(
-      response.status_code,
-      400,
-      msg="Completing a canceled checkout must be refused with a client error.",
-    )
-    self.assertLess(
-      response.status_code,
-      500,
-      msg="Completing a canceled checkout must not produce a server error.",
+    response = self.attempt_complete_checkout(checkout_id)
+    self.assert_business_error(
+      response,
+      about="completing a canceled session",
+      paths=("$.status",),
+      codes=self.TERMINAL_CODES,
+      words=self.TERMINAL_WORDS,
+      terminal="canceled",
     )
 
   def _complete_checkout(self, checkout_id):
-    """Complete a checkout."""
-    response = self.client.post(
-      self.get_shopping_url(f"/checkout-sessions/{checkout_id}/complete"),
-      json=get_valid_payment_payload(),
-      headers=self.get_headers(),
-    )
+    """Complete a checkout and verify the order was placed."""
+    response = self.attempt_complete_checkout(checkout_id)
     self.assert_response_status(response, 200)
-    return response
+    body = self.settle_completion(checkout_id, response.json())
+    problem = completion_problem(body)
+    if problem is not None:
+      self.fail(problem)
+    return body
 
+  @no_rule(
+    "checkout/index.md, Business guidelines: a completed session 'is "
+    "considered immutable', with no keyword"
+  )
   def test_complete_is_idempotent(self):
     """Tests that completing an already completed checkout behaves correctly.
 
-    # Note: checkout_service.py raises CheckoutNotModifiableError (409) if
-    # status is COMPLETED. Idempotency is handled by the idempotency key
-    # check BEFORE the status check. If we use a different key (which
-    # default get_headers does), it should fail.
+    A second Complete Checkout with a new idempotency key either returns
+    the same completed checkout and order again (the session is immutable,
+    nothing new is placed), or is refused: with a 4xx, or in-band with an
+    Error Response or the completed checkout carrying an error message.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
     checkout_id = checkout.Checkout(**response_json).id
 
-    self._complete_checkout(checkout_id)
+    completed = self._complete_checkout(checkout_id)
 
     # Try Complete again (new idempotency key)
-    response = self.client.post(
-      self.get_shopping_url(f"/checkout-sessions/{checkout_id}/complete"),
-      json=get_valid_payment_payload(),
-      headers=self.get_headers(),
-    )
-    self.assertGreaterEqual(
-      response.status_code,
-      400,
-      msg="Completing a completed checkout must be refused with a 4xx.",
-    )
-    self.assertLess(
-      response.status_code,
-      500,
-      msg="Completing a completed checkout must not be a server error.",
+    response = self.attempt_complete_checkout(checkout_id)
+    body = self._json_object(response)
+    again = placed_order(body) if body is not None else None
+    if again is not None:
+      self.assertEqual(
+        again["id"],
+        completed["order"]["id"],
+        "A second completion placed another order; a completed session is"
+        " immutable",
+      )
+      if not error_messages(body):
+        return
+    self.assert_business_error(
+      response,
+      about="completing a completed session again",
+      paths=("$.status",),
+      codes=self.TERMINAL_CODES,
+      words=self.TERMINAL_WORDS,
+      terminal="completed",
     )
 
+  @no_rule(
+    "checkout/index.md, Business guidelines: a completed session 'is "
+    "considered immutable', with no keyword"
+  )
   def test_cannot_update_completed_checkout(self):
     """Test that a completed checkout cannot be updated.
 
     Given a completed checkout session,
     When an update request is sent,
-    Then the server should refuse it with a client error.
+    Then the server refuses it: with a 4xx, or in-band with an Error
+    Response or the unchanged completed checkout carrying an error message.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
     checkout_obj = checkout.Checkout(**response_json)
@@ -540,52 +642,38 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     self._complete_checkout(checkout_id)
 
     # Try Update
-    item_update = item_update_request.ItemUpdateRequest(
-      id=checkout_obj.line_items[0].item.id,
-    )
-    line_item_update = line_item_update_request.LineItemUpdateRequest(
-      id=checkout_obj.line_items[0].id,
-      item=item_update,
-      quantity=2,
-    )
-    payment_update = payment_update_request.PaymentUpdateRequest(
-      instruments=checkout_obj.payment.instruments,
-      handlers=[
-        h.model_dump(mode="json", exclude_none=True)
-        for h in checkout_obj.payment.instruments
-      ],
-    )
-    update_payload = checkout_update_req.CheckoutUpdateRequest(
-      id=checkout_id,
-      currency=checkout_obj.currency,
-      line_items=[line_item_update],
-      payment=payment_update,
-    )
-
     response = self.client.put(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
-      json=update_payload.model_dump(
-        mode="json", by_alias=True, exclude_none=True
+      json=self.checkout_update_payload(
+        checkout_obj,
+        line_items=[
+          {"id": li.id, "item": {"id": li.item.id}, "quantity": 2}
+          for li in checkout_obj.line_items
+        ],
       ),
       headers=self.get_headers(),
     )
-    self.assertGreaterEqual(
-      response.status_code,
-      400,
-      msg="Updating a completed checkout must be refused with a client error.",
-    )
-    self.assertLess(
-      response.status_code,
-      500,
-      msg="Updating a completed checkout must not produce a server error.",
+    self.assert_business_error(
+      response,
+      about="updating a completed session",
+      paths=("$.status",),
+      codes=self.TERMINAL_CODES,
+      words=self.TERMINAL_WORDS,
+      terminal="completed",
     )
 
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0119",  # cancel after completion SHOULD fail
+  )
   def test_cannot_cancel_completed_checkout(self):
     """Test that a completed checkout cannot be canceled.
 
     Given a completed checkout session,
     When a cancel request is sent,
-    Then the server should refuse it with a client error.
+    Then the server fails it with an error indicating the operation is
+    not allowed (checkout/index.md, Cancel Checkout): a 4xx, or in-band an
+    Error Response or the unchanged completed checkout carrying the error
+    message. The spec names no status code for it.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
     checkout_id = checkout.Checkout(**response_json).id
@@ -597,15 +685,13 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}/cancel"),
       headers=self.get_headers(),
     )
-    self.assertGreaterEqual(
-      response.status_code,
-      400,
-      msg="Canceling a completed checkout must be refused with a client error.",
-    )
-    self.assertLess(
-      response.status_code,
-      500,
-      msg="Canceling a completed checkout must not produce a server error.",
+    self.assert_business_error(
+      response,
+      about="cancelling a completed session",
+      paths=("$.status",),
+      codes=self.CANCEL_COMPLETED_CODES,
+      words=self.CANCEL_COMPLETED_WORDS,
+      terminal="completed",
     )
 
 

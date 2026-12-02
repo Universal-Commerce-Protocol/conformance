@@ -1,0 +1,540 @@
+#   Copyright 2026 UCP Authors
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+
+"""A scripted checkout server with the postures the sample server lacks.
+
+The sample server completes a checkout without a buyer, answers business
+outcomes with a 4xx and always returns a ``payment`` member, so it cannot
+show whether the suite copes with a business that does otherwise, within
+what the spec allows. This store does otherwise:
+
+* it needs a buyer email to place an order, and answers a completion
+  without one the way the spec's own Create Checkout example answers a
+  create without one: HTTP 200, ``status: incomplete`` and a recoverable
+  error at ``$.buyer.email``;
+* it returns no ``payment`` member (the schema leaves it optional);
+* it refuses calls on a terminal session in-band: HTTP 200, an Error
+  Response with ``ucp.status: "error"`` and no resource;
+* it builds the fulfillment options itself from the destination the
+  platform sends, and reports an unknown ``selected_option_id`` as an error;
+* it takes discount codes when given some, allocates each discount to the
+  line items and so reports it as an ``items_discount`` total, as
+  discount.md has it, where the sample server reports ``discount``.
+
+It serves ``httpx`` through a ``MockTransport``, so a test drives the suite's
+own helpers against it without a socket. ``StrictStore.requests`` keeps
+every request, for assertions on what the suite sent.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import copy
+import json
+from typing import Any
+import unittest
+
+import httpx
+from shopping import base
+
+ENDPOINT = "https://store.example/ucp"
+
+_OPTIONS = [
+  {
+    "id": "ground",
+    "title": "Ground",
+    "totals": [{"type": "total", "amount": 599}],
+  },
+  {
+    "id": "express",
+    "title": "Express",
+    "totals": [{"type": "total", "amount": 1599}],
+  },
+]
+
+
+def _error(code: str, path: str, content: str) -> dict[str, Any]:
+  return {
+    "type": "error",
+    "code": code,
+    "path": path,
+    "content": content,
+    "severity": "recoverable",
+  }
+
+
+def wired(
+  case: type[base.ShoppingIntegrationTestBase],
+  method: str,
+  store: StrictStore,
+  fixtures: dict[str, Any] | None = None,
+) -> base.ShoppingIntegrationTestBase:
+  """Return a suite test whose requests land in `store`.
+
+  The test's `setUp` is not run: it would look for a server. The caller
+  calls the test method itself.
+
+  Args:
+    case: The suite's test class.
+    method: The name of the test method the instance is for.
+    store: The scripted store that answers its requests.
+    fixtures: What `test_fixtures` declares, such as `valid_discount_code`.
+
+  """
+  test = case(method)
+  test.client = store.client()
+  test._shopping_service_endpoint = ENDPOINT
+  test.conformance_config = {}
+  test.fixture_ctx = base.DynamicFixtureContext(
+    {"test_fixtures": fixtures or {}}
+  )
+  # The poll for async completion waits for real time otherwise.
+  test.COMPLETION_POLL_SECONDS = 0
+  return test
+
+
+def failure(
+  function: Callable[..., Any], *arguments: Any, **options: Any
+) -> str:
+  """Call what must fail the test; return the failure's message.
+
+  A skip is not a failure. `assertRaises(AssertionError)` lets a
+  `SkipTest` through, which then skips the unit test instead of failing it;
+  here it is an error of its own.
+  """
+  try:
+    function(*arguments, **options)
+  except unittest.SkipTest as skip:
+    raise RuntimeError(f"the call skipped the test: {skip}") from skip
+  except AssertionError as failed:
+    return str(failed)
+  raise AssertionError("the call did not fail the test")
+
+
+class StrictStore:
+  """The scripted store; see the module docstring for its postures."""
+
+  def __init__(
+    self,
+    *,
+    needs_buyer: bool = True,
+    tax: int = 0,
+    async_completion: bool = False,
+    discount_codes: dict[str, int] | None = None,
+    discount_total: str = "items_discount",
+    automatic_discount: int = 0,
+    discount_fault: str | None = None,
+  ) -> None:
+    """Configure the store.
+
+    Args:
+      needs_buyer: Refuse to place an order until the checkout has a buyer
+        email, with a recoverable error at `$.buyer.email`.
+      tax: A tax amount (minor units) added to the totals when non-zero.
+      async_completion: Answer Complete Checkout with
+        `complete_in_progress` and place the order on the next Get.
+      discount_codes: The codes the store takes, each with the amount it
+        takes off, in minor units; they match in any case. Without any the
+        store keeps the submitted codes and prices no discount.
+      discount_total: The `totals[]` type a code's discount is reported
+        under. "items_discount": the discount is allocated to the line
+        items. "discount": it has no allocations.
+      automatic_discount: An amount the store takes off every checkout on
+        its own account, with no code, reported as `items_discount`.
+      discount_fault: A way the store gets discounts wrong. "sticky": a
+        code's discount stays when the codes are cleared. "any_code": a
+        code it doesn't know is taken for one it does. "positive": a
+        code's discount total carries a positive amount. "case_sensitive":
+        a code in another case isn't matched. "unpriced": a code is listed
+        as applied and takes nothing off the totals.
+
+    """
+    self.needs_buyer = needs_buyer
+    self.tax = tax
+    self.async_completion = async_completion
+    self.discount_codes = discount_codes
+    self.discount_total = discount_total
+    self.automatic_discount = automatic_discount
+    self.discount_fault = discount_fault
+    self.checkouts: dict[str, dict[str, Any]] = {}
+    self.requests: list[httpx.Request] = []
+    self._pending: set[str] = set()
+    self._counter = 0
+
+  # -- httpx plumbing -------------------------------------------------------
+
+  def client(self) -> httpx.Client:
+    """Return a client whose every request lands in this store."""
+    return httpx.Client(transport=httpx.MockTransport(self.handle))
+
+  def handle(self, request: httpx.Request) -> httpx.Response:
+    """Route one request."""
+    self.requests.append(request)
+    path = request.url.path
+    body = json.loads(request.content) if request.content else {}
+    prefix = httpx.URL(ENDPOINT).path
+    assert path.startswith(prefix), path
+    route = path[len(prefix) :].strip("/").split("/")
+
+    if route == ["checkout-sessions"] and request.method == "POST":
+      return self._create(body)
+    if len(route) == 2 and route[0] == "checkout-sessions":
+      checkout = self.checkouts.get(route[1])
+      if checkout is None:
+        return self._not_found(route[1])
+      if request.method == "GET":
+        return self._get(checkout)
+      if request.method == "PUT":
+        return self._update(checkout, body)
+    if len(route) == 3 and route[0] == "checkout-sessions":
+      checkout = self.checkouts.get(route[1])
+      if checkout is None:
+        return self._not_found(route[1])
+      if route[2] == "complete" and request.method == "POST":
+        return self._complete(checkout, body)
+      if route[2] == "cancel" and request.method == "POST":
+        return self._cancel(checkout)
+    return httpx.Response(404, json={"detail": f"no route {path}"})
+
+    # -- what the store does ------------------------------------------------
+
+  def _new_id(self, prefix: str) -> str:
+    self._counter += 1
+    return f"{prefix}_{self._counter}"
+
+  def _create(self, body: dict[str, Any]) -> httpx.Response:
+    checkout: dict[str, Any] = {
+      "ucp": {"version": "2026-08-25"},
+      "id": self._new_id("chk"),
+      "status": "incomplete",
+      "currency": "USD",
+      "line_items": [
+        {
+          "id": self._new_id("li"),
+          "item": {"id": li["item"]["id"], "title": "Thing", "price": 105000},
+          "quantity": li["quantity"],
+          "totals": [
+            {"type": "subtotal", "amount": 105000 * li["quantity"]},
+            {"type": "total", "amount": 105000 * li["quantity"]},
+          ],
+        }
+        for li in body.get("line_items", [])
+      ],
+      "links": [{"type": "privacy_policy", "url": "https://store.example/p"}],
+      "messages": [],
+    }
+    if body.get("buyer"):
+      checkout["buyer"] = dict(body["buyer"])
+    self._apply_fulfillment(checkout, body.get("fulfillment"))
+    self._settle(checkout)
+    self.checkouts[checkout["id"]] = checkout
+    return httpx.Response(201, json=self._view(checkout))
+
+  def _get(self, checkout: dict[str, Any]) -> httpx.Response:
+    if checkout["id"] in self._pending:
+      self._pending.discard(checkout["id"])
+      self._place(checkout)
+    return httpx.Response(200, json=self._view(checkout))
+
+  def _update(
+    self, checkout: dict[str, Any], body: dict[str, Any]
+  ) -> httpx.Response:
+    if checkout["status"] in ("completed", "canceled"):
+      return self._error_response(
+        "invalid_parameter",
+        "$.status",
+        f"Cannot update {checkout['status']} checkout: {checkout['id']}",
+      )
+    if "buyer" in body:
+      checkout["buyer"] = dict(body["buyer"]) if body["buyer"] else None
+    if body.get("line_items"):
+      for li in checkout["line_items"]:
+        for wanted in body["line_items"]:
+          if wanted.get("id") == li["id"]:
+            li["quantity"] = wanted.get("quantity", li["quantity"])
+            li["totals"] = [
+              {"type": "subtotal", "amount": 105000 * li["quantity"]},
+              {"type": "total", "amount": 105000 * li["quantity"]},
+            ]
+    if "fulfillment" in body:
+      self._apply_fulfillment(checkout, body["fulfillment"])
+    if body.get("discounts"):
+      codes = body["discounts"].get("codes", [])
+      if codes or self.discount_fault != "sticky":
+        checkout["discounts"] = {"codes": codes}
+    self._settle(checkout)
+    return httpx.Response(200, json=self._view(checkout))
+
+  def _complete(
+    self, checkout: dict[str, Any], body: dict[str, Any]
+  ) -> httpx.Response:
+    if checkout["status"] in ("completed", "canceled"):
+      return self._error_response(
+        "invalid_parameter",
+        "$.status",
+        f"Cannot complete already {checkout['status']} checkout:"
+        f" {checkout['id']}",
+      )
+    self._settle(checkout)
+    if checkout["status"] != "ready_for_complete":
+      # The spec's posture for a blocked completion: the current checkout,
+      # still incomplete, with the recoverable errors that block it.
+      return httpx.Response(200, json=self._view(checkout))
+    token = (
+      ((body.get("payment") or {}).get("instruments") or [{}])[0]
+      .get("credential", {})
+      .get("token")
+    )
+    if token == "fail_token":
+      checkout["status"] = "incomplete"
+      checkout["messages"] = [
+        _error("payment_declined", "$.payment", "The card was declined.")
+      ]
+      return httpx.Response(200, json=self._view(checkout))
+    if self.async_completion:
+      checkout["status"] = "complete_in_progress"
+      self._pending.add(checkout["id"])
+      return httpx.Response(200, json=self._view(checkout))
+    self._place(checkout)
+    return httpx.Response(200, json=self._view(checkout))
+
+  def _cancel(self, checkout: dict[str, Any]) -> httpx.Response:
+    if checkout["status"] == "completed":
+      return self._error_response(
+        "invalid_parameter",
+        "$.status",
+        f"Cannot cancel completed checkout: {checkout['id']}",
+      )
+    if checkout["status"] == "canceled":
+      return self._not_found(checkout["id"])
+    checkout["status"] = "canceled"
+    return httpx.Response(200, json=self._view(checkout))
+
+  def _place(self, checkout: dict[str, Any]) -> None:
+    checkout["status"] = "completed"
+    checkout["messages"] = []
+    checkout["order"] = {
+      "id": self._new_id("ord"),
+      "permalink_url": f"https://store.example/orders/{checkout['id']}",
+    }
+
+  def _apply_fulfillment(
+    self, checkout: dict[str, Any], fulfillment: dict[str, Any] | None
+  ) -> None:
+    """Build the method, its groups and options from what the platform sent."""
+    if not fulfillment or not fulfillment.get("methods"):
+      checkout.pop("fulfillment", None)
+      return
+    sent = fulfillment["methods"][0]
+    destinations = [
+      {**d, "id": d.get("id") or self._new_id("dest")}
+      for d in sent.get("destinations", [])
+    ]
+    selected_destination = sent.get("selected_destination_id")
+    if selected_destination not in {d["id"] for d in destinations}:
+      selected_destination = None
+    sent_groups = sent.get("groups") or [{}]
+    selected_option = sent_groups[0].get("selected_option_id")
+    problems = []
+    if selected_option and selected_option not in {o["id"] for o in _OPTIONS}:
+      problems.append(
+        _error(
+          "option_unavailable",
+          "$.fulfillment.methods[0].groups[0].selected_option_id",
+          f"The shipping option {selected_option!r} is not available.",
+        )
+      )
+      selected_option = None
+    for d in destinations:
+      if not d.get("address_locality"):
+        problems.append(
+          _error(
+            "missing",
+            "$.fulfillment.methods[0].destinations[0].address_locality",
+            "The city is required.",
+          )
+        )
+    checkout["fulfillment"] = {
+      "methods": [
+        {
+          "id": "method_1",
+          "type": "shipping",
+          "line_item_ids": [li["id"] for li in checkout["line_items"]],
+          "destinations": destinations,
+          "selected_destination_id": selected_destination,
+          "groups": [
+            {
+              "id": "group_1",
+              "line_item_ids": [li["id"] for li in checkout["line_items"]],
+              "options": copy.deepcopy(_OPTIONS),
+              "selected_option_id": selected_option,
+            }
+          ],
+        }
+      ]
+    }
+    checkout["_fulfillment_problems"] = problems
+
+  def _settle(self, checkout: dict[str, Any]) -> None:
+    """Recompute messages, totals and status from the checkout's state."""
+    if checkout["status"] in ("completed", "canceled", "complete_in_progress"):
+      return
+    problems: list[dict[str, Any]] = list(
+      checkout.get("_fulfillment_problems") or []
+    )
+    method = (checkout.get("fulfillment") or {}).get("methods", [None])[0]
+    option = None
+    if method is None or not method.get("selected_destination_id"):
+      problems.append(
+        _error(
+          "address_unverifiable",
+          "$.fulfillment",
+          "Shipping address is required to complete checkout.",
+        )
+      )
+    else:
+      selected = method["groups"][0].get("selected_option_id")
+      option = next((o for o in _OPTIONS if o["id"] == selected), None)
+      if option is None:
+        problems.append(
+          _error(
+            "missing",
+            "$.fulfillment.methods[0].groups[0].selected_option_id",
+            "Choose a shipping option.",
+          )
+        )
+    if self.needs_buyer and not (checkout.get("buyer") or {}).get("email"):
+      problems.append(
+        _error(
+          "missing_buyer_info",
+          "$.buyer.email",
+          "Buyer email is required to complete checkout.",
+        )
+      )
+    subtotal = sum(li["totals"][0]["amount"] for li in checkout["line_items"])
+    shipping = option["totals"][0]["amount"] if option else 0
+    totals = [{"type": "subtotal", "amount": subtotal}]
+    discounts = self._discounts(checkout)
+    priced = [
+      (of, entry)
+      for of, entry in discounts
+      if "code" not in entry or self.discount_fault != "unpriced"
+    ]
+    for kind in ("items_discount", "discount"):
+      # The amount is negative; the faulty store gets a code's wrong.
+      amount = sum(
+        entry["amount"]
+        if "code" in entry and self.discount_fault == "positive"
+        else -entry["amount"]
+        for of, entry in priced
+        if of == kind
+      )
+      if amount:
+        totals.append({"type": kind, "amount": amount})
+    discounted = sum(entry["amount"] for _, entry in priced)
+    if self.discount_codes is not None or self.automatic_discount:
+      checkout["discounts"] = {
+        "codes": list((checkout.get("discounts") or {}).get("codes", [])),
+        "applied": [entry for _, entry in discounts],
+      }
+    totals.append({"type": "fulfillment", "amount": shipping})
+    tax = self.tax or 0
+    if tax:
+      totals.append({"type": "tax", "amount": tax})
+    totals.append(
+      {"type": "total", "amount": subtotal - discounted + shipping + tax}
+    )
+    checkout["totals"] = totals
+    checkout["messages"] = problems
+    checkout["status"] = "incomplete" if problems else "ready_for_complete"
+
+  def _discounts(
+    self, checkout: dict[str, Any]
+  ) -> list[tuple[str, dict[str, Any]]]:
+    """Return a checkout's discounts: the totals type and applied entry of each.
+
+    The store's own discount comes first, then one for each submitted code
+    it takes. A discount reported as `items_discount` carries the
+    allocation to the line that makes it one.
+    """
+    line = "$.line_items[0]"
+    found: list[tuple[str, dict[str, Any]]] = []
+    if self.automatic_discount:
+      found.append(
+        (
+          "items_discount",
+          {
+            "title": "Sale",
+            "amount": self.automatic_discount,
+            "automatic": True,
+            "allocations": [{"path": line, "amount": self.automatic_discount}],
+          },
+        )
+      )
+    known = self.discount_codes or {}
+    if self.discount_fault != "case_sensitive":
+      known = {code.upper(): amount for code, amount in known.items()}
+    for code in (checkout.get("discounts") or {}).get("codes", []):
+      amount = known.get(
+        code if self.discount_fault == "case_sensitive" else code.upper()
+      )
+      if amount is None and self.discount_fault == "any_code" and known:
+        amount = next(iter(known.values()))
+      if amount is None:
+        continue
+      entry: dict[str, Any] = {
+        "code": code,
+        "title": f"Code {code}",
+        "amount": amount,
+      }
+      if self.discount_total == "items_discount":
+        entry["allocations"] = [{"path": line, "amount": amount}]
+      found.append((self.discount_total, entry))
+    return found
+
+  # -- response shapes ------------------------------------------------------
+
+  @staticmethod
+  def _view(checkout: dict[str, Any]) -> dict[str, Any]:
+    view = {k: v for k, v in checkout.items() if not k.startswith("_")}
+    if view.get("buyer") is None:
+      view.pop("buyer", None)
+    return view
+
+  @staticmethod
+  def _error_response(code: str, path: str, content: str) -> httpx.Response:
+    return httpx.Response(
+      200,
+      json={
+        "ucp": {"version": "2026-08-25", "status": "error"},
+        "messages": [_error(code, path, content)],
+      },
+    )
+
+  @staticmethod
+  def _not_found(checkout_id: str) -> httpx.Response:
+    return httpx.Response(
+      200,
+      json={
+        "ucp": {"version": "2026-08-25", "status": "error"},
+        "messages": [
+          {
+            "type": "error",
+            "code": "not_found",
+            "content": f"Checkout '{checkout_id}' not found.",
+            "severity": "unrecoverable",
+          }
+        ],
+      },
+    )
