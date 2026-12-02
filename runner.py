@@ -15,6 +15,7 @@
 """Dynamic CLI test runner and capability orchestrator for UCP."""
 
 import argparse
+import collections
 from collections.abc import Iterator
 import importlib
 import json
@@ -25,13 +26,26 @@ import sys
 import unittest
 from absl import flags
 from framework import marker_check
+from framework import report as requirements_report
+from framework import versions
 from framework.base_test import BaseIntegrationTest, is_local_url
 from framework.discovery import (
   UcpProfile,
   fetch_server_profile,
   resolve_discovery_url,
 )
+from framework.outcomes import (
+  ERROR,
+  FAILED,
+  NOT_APPLICABLE,
+  PASSED,
+  SKIP_CATEGORIES,
+  SKIP_LABELS,
+  SKIPPED,
+  RecordingResult,
+)
 from framework.platform import PlatformProfile
+from framework.requirements import CatalogError
 
 SUITE_REGISTRY: dict[str, list[str]] = {
   "core": [
@@ -218,6 +232,7 @@ def _sync_absl_flags(args: argparse.Namespace) -> None:
     f"--server_url={args.server_url}",
     f"--mock_webhook_port={args.mock_webhook_port}",
     f"--mock_agent_port={args.mock_agent_port}",
+    f"--version_gating={args.version_gating}",
   ]
   if args.simulation_secret:
     flag_args.append(f"--simulation_secret={args.simulation_secret}")
@@ -405,7 +420,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   parser.add_argument(
     "--verbose_http",
     action="store_true",
-    help="Log every HTTP request the tests send.",
+    help="Log every HTTP request and response, with headers and bodies.",
   )
   parser.add_argument(
     "--dry-run",
@@ -421,6 +436,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     help="Check the shopping tests' spec markers against the requirements "
     "catalog before running: strict stops on problems, warn only reports "
     "them, off skips the check (default: strict).",
+  )
+  parser.add_argument(
+    "--requirements_report",
+    "--requirements-report",
+    dest="requirements_report",
+    metavar="DIR",
+    default=None,
+    help="Write the requirements coverage report for the selected shopping "
+    "tests to DIR. With --dry-run it needs no server and says which rules "
+    "have a test; after a run it also gives each test's outcome and each "
+    "rule's result.",
+  )
+  parser.add_argument(
+    "--version_gating",
+    "--version-gating",
+    dest="version_gating",
+    choices=versions.MODES,
+    default="on",
+    help="Skip spec_assert tests whose rules are not stated in the server's "
+    "advertised release: on skips them as not applicable, off runs every "
+    "test regardless of advertised release (default: on).",
   )
   args = parser.parse_args(argv)
   target = {}
@@ -509,12 +545,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     return 1
 
+  if args.requirements_report:
+    try:
+      if args.dry_run:
+        text = requirements_report.generate(loaded, args.requirements_report)
+        sys.stdout.write("\n" + text)
+      else:
+        requirements_report.prepare(args.requirements_report)
+    except (CatalogError, OSError) as error:
+      return _report_failed(error)
+
   if args.dry_run:
     sys.stdout.write("\nDry Run - Selected Tests:\n")
     for test in _iter_tests(test_suite):
       sys.stdout.write(f"  - {test.id()}\n")
     return 0
 
+  BaseIntegrationTest.server_profile = None
   server_profile: UcpProfile | None = None
   try:
     server_profile = fetch_server_profile(
@@ -559,27 +606,67 @@ def main(argv: list[str] | None = None) -> int:
 
   sys.stdout.write("-" * 70 + "\n")
   runner = unittest.TextTestRunner(
-    verbosity=2 if args.verbose else 1, stream=sys.stdout
+    verbosity=2 if args.verbose else 1,
+    stream=sys.stdout,
+    resultclass=RecordingResult,
   )
   result = runner.run(test_suite)
 
-  # testsRun counts skipped tests too, so take them out of the passes.
-  passed = (
-    result.testsRun
-    - len(result.failures)
-    - len(result.errors)
-    - len(result.skipped)
+  # One outcome per test (a test with two failing subtests is one failure),
+  # matching the requirements report, plus any class- or module-level fixture
+  # errors (`setUpClass` / `tearDownClass`). A skip that says the test doesn't
+  # apply to the server's version is reported apart from other skips, which are
+  # broken down by category.
+  outcomes = list(result.outcomes.values())
+  counts = collections.Counter(outcome.status for outcome in outcomes)
+  categories = collections.Counter(
+    outcome.category for outcome in outcomes if outcome.status == SKIPPED
   )
   sys.stdout.write("\n" + "=" * 70 + "\n")
   sys.stdout.write("CONFORMANCE TEST SUMMARY\n")
   sys.stdout.write(f"Total Executed: {result.testsRun}\n")
-  sys.stdout.write(f"Passed: {passed}\n")
-  sys.stdout.write(f"Skipped: {len(result.skipped)}\n")
-  sys.stdout.write(f"Failures: {len(result.failures)}\n")
-  sys.stdout.write(f"Errors: {len(result.errors)}\n")
+  sys.stdout.write(f"Passed: {counts[PASSED]}\n")
+  sys.stdout.write(f"Skipped: {counts[SKIPPED]}\n")
+  if categories:
+    by_reason = ", ".join(
+      f"{SKIP_LABELS[category]} {categories[category]}"
+      for category in SKIP_CATEGORIES
+      if categories[category]
+    )
+    sys.stdout.write(f"  by reason: {by_reason}\n")
+  if counts[NOT_APPLICABLE]:
+    sys.stdout.write(f"Not applicable: {counts[NOT_APPLICABLE]}\n")
+  sys.stdout.write(f"Failures: {counts[FAILED]}\n")
+  sys.stdout.write(f"Errors: {counts[ERROR] + result.fixture_errors}\n")
   sys.stdout.write("=" * 70 + "\n")
 
+  if args.requirements_report:
+    report_outcomes = result.outcomes_for(test.test_id for test in loaded)
+    effective_profile = (
+      None
+      if args.version_gating == "off"
+      else (server_profile or BaseIntegrationTest.server_profile)
+    )
+    try:
+      text = requirements_report.generate(
+        loaded,
+        args.requirements_report,
+        outcomes=report_outcomes,
+        target=args.server_url,
+        profile=effective_profile,
+      )
+    except (CatalogError, OSError) as error:
+      return _report_failed(error)
+    sys.stdout.write("\n" + text)
+
   return 0 if result.wasSuccessful() else 1
+
+
+def _report_failed(error: Exception) -> int:
+  """Say that the requirements report failed; return the exit code."""
+  sys.stdout.flush()
+  sys.stderr.write(f"\nRequirements report failed: {error}\n")
+  return 1
 
 
 if __name__ == "__main__":
