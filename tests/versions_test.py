@@ -202,6 +202,18 @@ class AdvertisedVersionTest(unittest.TestCase):
     server = profile("2026-04-08", dev_ucp_shopping_checkout="2026-01-11")
     self.assertEqual(advertised_version(server, (CHECKOUT,)), "2026-01-11")
 
+  def test_extension_versions_are_independent_of_entry_order(self):
+    """An older entry must not hide a newer advertised extension version."""
+    name = "com.example.loyalty"
+    older = {"version": "2026-01-11", "schema": "https://example.com/v1"}
+    newer = {"version": "2026-04-08", "schema": "https://example.com/v2"}
+    for entries in ([newer, older], [older, newer]):
+      with self.subTest(entries=entries):
+        server = UcpProfile({"ucp": {"capabilities": {name: entries}}})
+        self.assertTrue(server.supports_capability(name, newer["version"]))
+        self.assertEqual(advertised_version(server, (name,)), newer["version"])
+        self.assertEqual(server.capabilities[name].schema_url, newer["schema"])
+
   def test_falls_back_to_the_profile_version(self):
     """Test the root version when the capability isn't advertised."""
     server = profile("2026-04-08")

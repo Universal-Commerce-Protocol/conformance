@@ -84,6 +84,10 @@ class UcpProfile:
           if isinstance(cap, dict):
             ver = cap.get("version", "")
             ver_str = ver.get("root", "") if isinstance(ver, dict) else str(ver)
+            # Extensions may advertise several dated versions in any order.
+            current = self.capabilities.get(name)
+            if current is not None and current.version > ver_str:
+              continue
             self.capabilities[name] = Capability(
               name=name,
               version=ver_str,
