@@ -136,11 +136,13 @@ class CheckoutEscalationTest(ShoppingIntegrationTestBase):
         )
         parts = urlsplit(continue_url)
         self.assertTrue(
-          parts.scheme == "https" and parts.netloc,
+          parts.scheme == "https" and parts.hostname,
           f"{step} returned continue_url {continue_url!r}, which is not an "
           "absolute HTTPS URL",
         )
-        messages = body.get("messages") or []
+        messages = body.get("messages")
+        if messages is None:
+          messages = []
         self.assertIsInstance(
           messages,
           list,
