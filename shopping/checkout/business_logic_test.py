@@ -274,17 +274,22 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     confirm[purpose]["source"] = "platform"
 
     # checkout.json marks `id` and `currency` as `ucp_request: "omit"`, so
-    # the update carries only fields a platform may send.
+    # the update carries only fields a platform may send. A line that names
+    # a parent keeps it, so a business that expands bundles sees the same
+    # lines it returned.
     checkout_id = created["id"]
+    line_items = []
+    for line_item in created["line_items"]:
+      entry = {
+        "id": line_item["id"],
+        "item": {"id": line_item["item"]["id"]},
+        "quantity": line_item["quantity"],
+      }
+      if line_item.get("parent_id"):
+        entry["parent_id"] = line_item["parent_id"]
+      line_items.append(entry)
     update_payload = {
-      "line_items": [
-        {
-          "id": line_item["id"],
-          "item": {"id": line_item["item"]["id"]},
-          "quantity": line_item["quantity"],
-        }
-        for line_item in created["line_items"]
-      ],
+      "line_items": line_items,
       "buyer": {**buyer, "consent": confirm},
     }
     if created.get("payment"):
@@ -297,6 +302,11 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
     self.assert_response_status(response, 200)
+    updated = (response.json().get("buyer") or {}).get("consent")
+    self.assertTrue(
+      updated, "buyer.consent is missing from the response to the confirm"
+    )
+    self._assert_consent_advertised(updated, "update response")
 
     response = self.client.get(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
