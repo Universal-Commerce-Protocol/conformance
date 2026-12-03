@@ -29,7 +29,9 @@ Warnings never stop it:
 - a cited rule that only older releases state, which the catalog keeps as a
   removed rule;
 - a cited rule that this suite cannot test;
-- a cited rule outside the capabilities the test requires.
+- a cited rule outside the capabilities the test requires;
+- a `spec_assert` marker that mixes rules from different releases (version
+  gating runs the test whenever any cited rule applies).
 """
 
 import collections
@@ -38,7 +40,7 @@ import dataclasses
 import unittest
 
 from framework.decorators import MARKER_KINDS, SpecMarker, spec_marker
-from framework.requirements import Catalog, CatalogError, load_catalog
+from framework.requirements import Catalog, CatalogError, Rule, load_catalog
 
 # strict: problems stop the run; warn: report only; off: no check.
 MODES = ("strict", "warn", "off")
@@ -161,6 +163,13 @@ def from_pytest_item(item: object) -> LoadedTest:
   )
 
 
+def _rule_span(rule: Rule) -> str:
+  """Return a short label for the releases that state a rule."""
+  if rule.until is not None:
+    return f"{rule.since}..<{rule.until}"
+  return f"since {rule.since}"
+
+
 def check(tests: Iterable[LoadedTest], catalog: Catalog) -> CheckResult:
   """Check the marker of every shopping test against the catalog.
 
@@ -185,6 +194,7 @@ def check(tests: Iterable[LoadedTest], catalog: Catalog) -> CheckResult:
       continue
     result.kinds[test.marker.kind] += 1
     covered = catalog.with_parents(test.capabilities)
+    cited_rules: dict[str, Rule] = {}
     for rule_id in test.marker.rule_ids:
       status = catalog.status(rule_id)
       if status not in CITABLE:
@@ -194,6 +204,7 @@ def check(tests: Iterable[LoadedTest], catalog: Catalog) -> CheckResult:
         continue
       result.rules.add(rule_id)
       rule = catalog.rule(rule_id)
+      cited_rules.setdefault(rule_id, rule)
       if status == "removed":
         result.warnings.append(
           f"{test.test_id}: {rule_id} was removed in {rule.until}; only "
@@ -209,6 +220,17 @@ def check(tests: Iterable[LoadedTest], catalog: Catalog) -> CheckResult:
           f"{test.test_id}: {rule_id} belongs to "
           f"{', '.join(rule.capabilities)}, which the test does not require"
         )
+    if (
+      test.marker.kind == "spec_assert"
+      and len({r.versions for r in cited_rules.values()}) > 1
+    ):
+      spans = ", ".join(
+        f"{rule.id} ({_rule_span(rule)})" for rule in cited_rules.values()
+      )
+      result.warnings.append(
+        f"{test.test_id}: cites rules from different releases ({spans}); "
+        "version gating runs the test whenever any cited rule applies"
+      )
   return result
 
 
