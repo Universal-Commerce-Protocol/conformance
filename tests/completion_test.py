@@ -458,5 +458,412 @@ class CompletionAgainstStrictStoreTest(unittest.TestCase):
     self.assertNotIn("handlers", last_put["payment"])
 
 
+class ExplainsTest(unittest.TestCase):
+  """`explains` matches a message by path, code or wording."""
+
+  def test_path_prefix(self):
+    """A path under one of `paths` matches at a segment boundary only."""
+    for matching in ("$.payment", "$.payment.instruments[0]", "$.payment[0]"):
+      with self.subTest(path=matching):
+        self.assertTrue(
+          base.explains(
+            {"code": "x", "path": matching, "content": ""},
+            paths=("$.payment",),
+          )
+        )
+    for non_matching in ("$.fulfillment", "$.payment_handlers"):
+      with self.subTest(path=non_matching):
+        self.assertFalse(
+          base.explains(
+            {"code": "x", "path": non_matching, "content": ""},
+            paths=("$.payment",),
+          )
+        )
+
+  def test_code_and_words(self):
+    """A listed code or a mentioned word matches, case-insensitively."""
+    message = {"code": "payment_declined", "content": "The CARD was declined."}
+    self.assertTrue(base.explains(message, codes={"payment_declined"}))
+    self.assertTrue(base.explains(message, words=("card",)))
+    self.assertFalse(base.explains(message, codes={"other"}, words=("x",)))
+
+  def test_rich_content(self):
+    """`{plain: ...}` content is searched as text."""
+    message = {"code": "x", "content": {"plain": "Choose a shipping option"}}
+    self.assertTrue(base.explains(message, words=("shipping",)))
+
+
+def _response(status: int, body) -> "base.httpx.Response":
+  """Return an httpx response with a JSON (or text) body and a request."""
+  request = base.httpx.Request("POST", "https://store.example/ucp/x")
+  if isinstance(body, str):
+    return base.httpx.Response(status, text=body, request=request)
+  return base.httpx.Response(status, json=body, request=request)
+
+
+class AssertBusinessErrorTest(unittest.TestCase):
+  """`assert_business_error` accepts every posture the spec permits."""
+
+  def setUp(self):
+    """Make a probe to call the assertion on; it needs no server here."""
+    self.probe = make_probe(strict_store.StrictStore())
+    self.kwargs = {
+      "about": "the failed payment",
+      "paths": ("$.payment",),
+      "codes": {"payment_failed"},
+      "words": ("payment", "card"),
+    }
+
+  def test_4xx_with_ucp_error_response(self):
+    """A 4xx Error Response whose message explains the problem passes."""
+    body = {
+      "ucp": {"status": "error"},
+      "messages": [
+        {
+          "type": "error",
+          "code": "whatever",
+          "path": "$.payment",
+          "content": "No.",
+          "severity": "recoverable",
+        }
+      ],
+    }
+    self.probe.assert_business_error(_response(422, body), **self.kwargs)
+
+  def test_4xx_with_detail_or_text(self):
+    """A legacy 4xx body passes when its text mentions the problem."""
+    self.probe.assert_business_error(
+      _response(400, {"detail": "Payment was declined"}), **self.kwargs
+    )
+    self.probe.assert_business_error(
+      _response(402, "card declined"), **self.kwargs
+    )
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(
+        _response(400, {"detail": "nope"}), **self.kwargs
+      )
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(_response(400, {}), **self.kwargs)
+
+  def test_4xx_with_protocol_error_json(self):
+    """A 4xx REST protocol error ({code, content}) matches codes or words."""
+    self.probe.assert_business_error(
+      _response(400, {"code": "payment_failed", "content": "Rejected."}),
+      **self.kwargs,
+    )
+    self.probe.assert_business_error(
+      _response(
+        409, {"code": "not_allowed", "content": "Checkout is already completed"}
+      ),
+      about="cancelling a completed session",
+      codes={"not_allowed"},
+      words=("completed",),
+    )
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(
+        _response(400, {"code": "other", "content": "Unrelated failure."}),
+        **self.kwargs,
+      )
+
+  def test_4xx_messages_requires_full_envelope(self):
+    """A 4xx with messages[] enforces the same message envelope as 200."""
+    body = {
+      "ucp": {"status": "error"},
+      "messages": [
+        {"type": "error", "code": "payment_failed", "content": "No."}
+      ],
+    }
+    with self.assertRaises(AssertionError) as caught:
+      self.probe.assert_business_error(_response(422, body), **self.kwargs)
+    self.assertIn("severity", str(caught.exception))
+
+  def test_200_non_object_json_fails_cleanly(self):
+    """Non-object 200 JSON fails with AssertionError, not AttributeError."""
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(_response(200, ["oops"]), **self.kwargs)
+
+  def test_in_band_error_response(self):
+    """HTTP 200 with ucp.status error and an explaining message passes."""
+    body = {
+      "ucp": {"status": "error"},
+      "messages": [
+        {
+          "type": "error",
+          "code": "payment_declined",
+          "path": "$.payment",
+          "content": "Declined.",
+          "severity": "recoverable",
+        }
+      ],
+    }
+    self.probe.assert_business_error(_response(200, body), **self.kwargs)
+    body["ucp"]["status"] = "success"  # resourceless but not an error
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(_response(200, body), **self.kwargs)
+
+  def test_resource_with_message(self):
+    """The checkout with the error on it passes while not completed."""
+    body = {
+      "id": "chk_1",
+      "status": "incomplete",
+      "messages": [
+        {
+          "type": "error",
+          "code": "any_code",
+          "path": "$.payment.instruments[0]",
+          "content": "Declined.",
+          "severity": "recoverable",
+        }
+      ],
+    }
+    self.probe.assert_business_error(_response(200, body), **self.kwargs)
+    body["status"] = "completed"
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(_response(200, body), **self.kwargs)
+
+  def test_terminal_session_returned_unchanged(self):
+    """With `terminal`, the completed checkout, order and all, passes."""
+    body = {
+      "id": "chk_1",
+      "status": "completed",
+      "order": {"id": "ord_1"},
+      "messages": [
+        {
+          "type": "error",
+          "code": "invalid_parameter",
+          "path": "$.status",
+          "content": "Cannot cancel completed checkout",
+          "severity": "recoverable",
+        }
+      ],
+    }
+    self.probe.assert_business_error(
+      _response(200, body),
+      about="cancelling a completed session",
+      codes={"invalid_parameter"},
+      terminal="completed",
+    )
+    body["status"] = "canceled"  # changed by the refused call: wrong
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(
+        _response(200, body),
+        about="cancelling a completed session",
+        codes={"invalid_parameter"},
+        terminal="completed",
+      )
+    # A canceled session carrying an order must fail even with status canceled.
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(
+        _response(200, body),
+        about="updating a canceled session",
+        codes={"invalid_parameter"},
+        terminal="canceled",
+      )
+
+  def test_silent_acceptance_and_unrelated_errors_fail(self):
+    """A 200 without an error message, or with an unrelated one, fails."""
+    with self.assertRaises(AssertionError):
+      self.probe.assert_business_error(
+        _response(200, {"id": "chk_1", "status": "incomplete"}),
+        **self.kwargs,
+      )
+    unrelated = {
+      "id": "chk_1",
+      "status": "incomplete",
+      "messages": [
+        {
+          "type": "error",
+          "code": "missing",
+          "path": "$.buyer.email",
+          "content": "Buyer email is required",
+          "severity": "recoverable",
+        }
+      ],
+    }
+    with self.assertRaises(AssertionError) as caught:
+      self.probe.assert_business_error(_response(200, unrelated), **self.kwargs)
+    self.assertIn("about the failed payment", str(caught.exception))
+    self.assertIn("missing at $.buyer.email", str(caught.exception))
+
+  def test_message_envelope_is_required(self):
+    """An error message without severity fails (message_error.json)."""
+    body = {
+      "ucp": {"status": "error"},
+      "messages": [
+        {"type": "error", "code": "payment_failed", "content": "No."}
+      ],
+    }
+    with self.assertRaises(AssertionError) as caught:
+      self.probe.assert_business_error(_response(200, body), **self.kwargs)
+    self.assertIn("severity", str(caught.exception))
+
+
+class TerminalSessionsAgainstStrictStoreTest(unittest.TestCase):
+  """The store's in-band refusals on completed and canceled sessions pass."""
+
+  def test_refusals_on_a_completed_session(self):
+    """Cancel, update and complete-again are refused in-band and accepted."""
+    from shopping.checkout import lifecycle_test
+
+    store = strict_store.StrictStore()
+    probe = make_probe(store)
+    created = probe.create_checkout_session(buyer=probe.DEFAULT_BUYER)
+    completed = probe.complete_checkout_session(created["id"])
+    cancel_vocab = {
+      "paths": ("$.status",),
+      "codes": lifecycle_test.CheckoutLifecycleTest.CANCEL_COMPLETED_CODES,
+      "words": lifecycle_test.CheckoutLifecycleTest.CANCEL_COMPLETED_WORDS,
+    }
+    terminal_vocab = {
+      "paths": ("$.status",),
+      "codes": lifecycle_test.CheckoutLifecycleTest.TERMINAL_CODES,
+      "words": lifecycle_test.CheckoutLifecycleTest.TERMINAL_WORDS,
+    }
+
+    cancel = probe.client.post(
+      f"{strict_store.ENDPOINT}/checkout-sessions/{created['id']}/cancel"
+    )
+    probe.assert_business_error(
+      cancel, about="cancelling", terminal="completed", **cancel_vocab
+    )
+    update = probe.client.put(
+      f"{strict_store.ENDPOINT}/checkout-sessions/{created['id']}",
+      json={"buyer": {"email": "other@example.com"}},
+    )
+    probe.assert_business_error(
+      update, about="updating", terminal="completed", **terminal_vocab
+    )
+    again = probe.attempt_complete_checkout(created["id"])
+    probe.assert_business_error(
+      again, about="completing again", terminal="completed", **terminal_vocab
+    )
+    self.assertEqual(
+      store.checkouts[created["id"]]["order"]["id"], completed["order"]["id"]
+    )
+
+  def test_refusals_on_a_canceled_session(self):
+    """Update, complete, and cancel after cancel are refused in-band."""
+    from shopping.checkout import lifecycle_test
+
+    store = strict_store.StrictStore()
+    probe = make_probe(store)
+    created = probe.create_checkout_session(buyer=probe.DEFAULT_BUYER)
+    probe.client.post(
+      f"{strict_store.ENDPOINT}/checkout-sessions/{created['id']}/cancel"
+    )
+    vocabulary = {
+      "paths": ("$.status",),
+      "codes": lifecycle_test.CheckoutLifecycleTest.TERMINAL_CODES,
+      "words": lifecycle_test.CheckoutLifecycleTest.TERMINAL_WORDS,
+    }
+
+    update = probe.client.put(
+      f"{strict_store.ENDPOINT}/checkout-sessions/{created['id']}",
+      json={"buyer": {"email": "other@example.com"}},
+    )
+    probe.assert_business_error(
+      update, about="updating", terminal="canceled", **vocabulary
+    )
+    complete = probe.attempt_complete_checkout(created["id"])
+    probe.assert_business_error(
+      complete, about="completing", terminal="canceled", **vocabulary
+    )
+    repeated = probe.client.post(
+      f"{strict_store.ENDPOINT}/checkout-sessions/{created['id']}/cancel"
+    )
+    probe.assert_business_error(
+      repeated, about="cancelling again", terminal="canceled", **vocabulary
+    )
+    self.assertEqual(store.checkouts[created["id"]]["status"], "canceled")
+
+  def test_terminal_words_reject_incomplete_and_missing_buyer(self):
+    """Unrelated validation errors do not pass terminal-session checks."""
+    from shopping.checkout import lifecycle_test
+
+    cls = lifecycle_test.CheckoutLifecycleTest
+    for content in (
+      "Checkout is incomplete.",
+      "Buyer email is required to complete checkout.",
+      "Invalid state field.",
+    ):
+      message = {"code": "missing_buyer_info", "content": content}
+      with self.subTest(content=content):
+        self.assertFalse(
+          base.explains(
+            message,
+            paths=("$.status",),
+            codes=cls.TERMINAL_CODES,
+            words=cls.TERMINAL_WORDS,
+          )
+        )
+        self.assertFalse(
+          base.explains(
+            message,
+            paths=("$.status",),
+            codes=cls.CANCEL_COMPLETED_CODES,
+            words=cls.CANCEL_COMPLETED_WORDS,
+          )
+        )
+
+  def test_complete_is_idempotent_checks_order_id_with_error_and_non_dict(self):
+    """Second completion catches a new order with an error, and bad JSON."""
+    from shopping.checkout import lifecycle_test
+
+    # 1. Completed checkout with an error message but a *different* order ID.
+    store = strict_store.StrictStore()
+    orig_complete = store._complete
+
+    def complete_with_duplicate_order(chk, body):
+      if chk["status"] == "completed":
+        payload = dict(store._view(chk))
+        payload["order"] = {"id": "ord_duplicate"}
+        payload["messages"] = [
+          {
+            "type": "error",
+            "code": "already_completed",
+            "path": "$.status",
+            "content": "Checkout is already completed.",
+            "severity": "recoverable",
+          }
+        ]
+        return base.httpx.Response(200, json=payload)
+      return orig_complete(chk, body)
+
+    store._complete = complete_with_duplicate_order  # type: ignore[method-assign]
+    case = lifecycle_test.CheckoutLifecycleTest("test_complete_is_idempotent")
+    case.client = store.client()
+    case._shopping_service_endpoint = strict_store.ENDPOINT
+    case.conformance_config = {}
+    case.fixture_ctx = base.DynamicFixtureContext({})
+    case.COMPLETION_POLL_SECONDS = 0
+    with self.assertRaises(AssertionError) as caught:
+      case.test_complete_is_idempotent()
+    self.assertIn("another order", str(caught.exception))
+
+    # 2. Non-object 200 JSON on repeated cancel / complete fails cleanly.
+    for method_name, hook_attr in (
+      ("test_repeated_cancel", "_cancel"),
+      ("test_complete_is_idempotent", "_complete"),
+    ):
+      with self.subTest(method=method_name):
+        bad_store = strict_store.StrictStore()
+        orig = getattr(bad_store, hook_attr)
+
+        def return_list_on_terminal(chk, *args, _orig=orig):
+          if chk["status"] in ("completed", "canceled"):
+            return base.httpx.Response(200, json=["not-an-object"])
+          return _orig(chk, *args)
+
+        setattr(bad_store, hook_attr, return_list_on_terminal)
+        bad_case = lifecycle_test.CheckoutLifecycleTest(method_name)
+        bad_case.client = bad_store.client()
+        bad_case._shopping_service_endpoint = strict_store.ENDPOINT
+        bad_case.conformance_config = {}
+        bad_case.fixture_ctx = base.DynamicFixtureContext({})
+        bad_case.COMPLETION_POLL_SECONDS = 0
+        with self.assertRaises(AssertionError):
+          getattr(bad_case, method_name)()
+
+
 if __name__ == "__main__":
   unittest.main()

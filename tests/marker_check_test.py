@@ -230,6 +230,59 @@ class CheckTest(unittest.TestCase):
     self.assertEqual(len(result.problems), 1)
     self.assertIn("REQ-SHOPPING-CHECKOUT-0004 is retired", result.problems[0])
 
+  def test_mixed_release_warning(self):
+    """Test that citing rules from different releases emits a warning."""
+    older = dataclasses.replace(
+      rule("REQ-SHOPPING-CHECKOUT-0010", CHECKOUT),
+      since="2026-04-08",
+      statements=(
+        Statement("2026-04-08", "MUST", "The business MUST do it.", "a.md", 1),
+        Statement("2026-08-25", "MUST", "The business MUST do it.", "a.md", 1),
+      ),
+    )
+    newer = dataclasses.replace(
+      rule("REQ-SHOPPING-CHECKOUT-0011", CHECKOUT),
+      since="2026-08-25",
+      statements=(
+        Statement("2026-08-25", "MUST", "The business MUST do it.", "a.md", 2),
+      ),
+    )
+    same_as_newer = dataclasses.replace(
+      rule("REQ-SHOPPING-CHECKOUT-0012", CHECKOUT),
+      since="2026-08-25",
+      statements=(
+        Statement("2026-08-25", "MUST", "The business MUST do it.", "a.md", 3),
+      ),
+    )
+    catalog = dataclasses.replace(
+      CATALOG,
+      rules=MappingProxyType(
+        {
+          **CATALOG.rules,
+          older.id: older,
+          newer.id: newer,
+          same_as_newer.id: same_as_newer,
+        }
+      ),
+    )
+    result = marker_check.check(
+      [
+        loaded("test_mixed", cites(older.id, newer.id)),
+        loaded("test_same_release", cites(newer.id, same_as_newer.id)),
+      ],
+      catalog,
+    )
+    self.assertEqual(result.problems, [])
+    self.assertEqual(
+      result.warnings,
+      [
+        f"{loaded('test_mixed', None).test_id}: cites rules from different "
+        "releases (REQ-SHOPPING-CHECKOUT-0010 (since 2026-04-08), "
+        "REQ-SHOPPING-CHECKOUT-0011 (since 2026-08-25)); version gating runs "
+        "the test whenever any cited rule applies"
+      ],
+    )
+
 
 class EvaluateTest(unittest.TestCase):
   """Tests for evaluate, against this repository's catalog."""
