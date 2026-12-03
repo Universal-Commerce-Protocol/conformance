@@ -277,8 +277,8 @@ class ProtocolTest(BaseIntegrationTest):
       )
 
   # Version negotiation can only be observed on a request the server
-  # validates; discovery is a public GET that returns 200 whatever UCP-Agent
-  # version is sent. The check lives with the shopping checkout suite
+  # validates; discovery is a public GET that returns 200 regardless of the
+  # UCP-Agent profile version. The check lives with the shopping checkout suite
   # (ShoppingProtocolTest.test_version_negotiation), which asserts the 422.
 
 

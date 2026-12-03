@@ -21,7 +21,7 @@ import logging
 import os
 from pathlib import Path
 from typing import NoReturn
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 from absl import flags
 from absl.testing import absltest
@@ -204,18 +204,23 @@ def unsupported_version_profile_url() -> str | None:
 
   It is the agent profile URL with the profile's path swapped, so it stays
   reachable through whatever address `--agent_profile_url` gave for the
-  suite's profile server. None when that URL does not end in the suite's
-  profile path, that is, when the profile comes from somewhere else.
+  suite's profile server. None when that URL has a query or fragment, or
+  when its path does not end in the suite's profile path (that is, when the
+  profile comes from somewhere else).
   """
-  url = agent_profile_url()
+  parsed = urlsplit(agent_profile_url())
+  if parsed.query or parsed.fragment:
+    return None
   for path in (
     AgentProfileServer.PROFILE_PATH,
     AgentProfileServer.LEGACY_PROFILE_PATH,
   ):
-    if url.endswith(path):
-      return (
-        url[: -len(path)] + AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH
+    if parsed.path.endswith(path):
+      new_path = (
+        parsed.path[: -len(path)]
+        + AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH
       )
+      return urlunsplit(parsed._replace(path=new_path))
   return None
 
 
