@@ -518,6 +518,61 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     )
 
   @no_rule(
+    "checkout/index.md, Complete Checkout: a Business MUST NOT place an "
+    "order unless the Checkout is ready_for_complete when the request is "
+    "received; proposed in Universal-Commerce-Protocol/ucp#1181, not yet in "
+    "the catalog"
+  )
+  def test_cannot_complete_before_ready_for_complete(self):
+    """Test that Complete Checkout places no order before readiness.
+
+    Given a checkout session with a buyer but no fulfillment selection,
+    which is not 'ready_for_complete',
+    When a complete request is sent,
+    Then no order is placed, the refusal is reported in any posture the
+    spec permits, and a later read shows the session still not completed.
+    """
+    created = self.create_checkout_session(
+      buyer=self.DEFAULT_BUYER, select_fulfillment=False
+    )
+    checkout_id = checkout.Checkout(**created).id
+    if created.get("status") == "ready_for_complete":
+      self.skipTest(
+        "the business reports ready_for_complete without a fulfillment "
+        "selection, so this path has no unready checkout to complete"
+      )
+
+    response = self.attempt_complete_checkout(checkout_id)
+    body = self._json_object(response)
+    self.assertIsNone(
+      placed_order(body) if body is not None else None,
+      "Complete Checkout placed an order from status "
+      f"{created.get('status')!r}",
+    )
+    self.assert_business_error(
+      response,
+      about="completing a checkout that is not ready_for_complete",
+      paths=("$.status", "$.fulfillment"),
+      codes=self.TERMINAL_CODES | {"fulfillment_required", "missing"},
+      words=("fulfillment", "not ready", "ready_for_complete", "required"),
+    )
+
+    after = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(after, 200)
+    self.assertNotEqual(
+      after.json().get("status"),
+      "completed",
+      "A refused Complete Checkout left the session completed",
+    )
+    self.assertIsNone(
+      placed_order(after.json()),
+      "A refused Complete Checkout left an order on the session",
+    )
+
+  @no_rule(
     "checkout/index.md: Complete Checkout places the order 'from "
     "ready_for_complete'; no keyword says completing a canceled "
     "session must fail"
