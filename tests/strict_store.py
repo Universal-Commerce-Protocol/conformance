@@ -27,7 +27,10 @@ what the spec allows. This store does otherwise:
 * it refuses calls on a terminal session in-band: HTTP 200, an Error
   Response with ``ucp.status: "error"`` and no resource;
 * it builds the fulfillment options itself from the destination the
-  platform sends, and reports an unknown ``selected_option_id`` as an error.
+  platform sends, and reports an unknown ``selected_option_id`` as an error;
+* it takes discount codes when given some, allocates each discount to the
+  line items and so reports it as an ``items_discount`` total, as
+  discount.md has it, where the sample server reports ``discount``.
 
 It serves ``httpx`` through a ``MockTransport``, so a test drives the suite's
 own helpers against it without a socket. ``StrictStore.requests`` keeps
@@ -36,11 +39,14 @@ every request, for assertions on what the suite sent.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import copy
 import json
 from typing import Any
+import unittest
 
 import httpx
+from shopping import base
 
 ENDPOINT = "https://store.example/ucp"
 
@@ -68,6 +74,54 @@ def _error(code: str, path: str, content: str) -> dict[str, Any]:
   }
 
 
+def wired(
+  case: type[base.ShoppingIntegrationTestBase],
+  method: str,
+  store: StrictStore,
+  fixtures: dict[str, Any] | None = None,
+) -> base.ShoppingIntegrationTestBase:
+  """Return a suite test whose requests land in `store`.
+
+  The test's `setUp` is not run: it would look for a server. The caller
+  calls the test method itself.
+
+  Args:
+    case: The suite's test class.
+    method: The name of the test method the instance is for.
+    store: The scripted store that answers its requests.
+    fixtures: What `test_fixtures` declares, such as `valid_discount_code`.
+
+  """
+  test = case(method)
+  test.client = store.client()
+  test._shopping_service_endpoint = ENDPOINT
+  test.conformance_config = {}
+  test.fixture_ctx = base.DynamicFixtureContext(
+    {"test_fixtures": fixtures or {}}
+  )
+  # The poll for async completion waits for real time otherwise.
+  test.COMPLETION_POLL_SECONDS = 0
+  return test
+
+
+def failure(
+  function: Callable[..., Any], *arguments: Any, **options: Any
+) -> str:
+  """Call what must fail the test; return the failure's message.
+
+  A skip is not a failure. `assertRaises(AssertionError)` lets a
+  `SkipTest` through, which then skips the unit test instead of failing it;
+  here it is an error of its own.
+  """
+  try:
+    function(*arguments, **options)
+  except unittest.SkipTest as skip:
+    raise RuntimeError(f"the call skipped the test: {skip}") from skip
+  except AssertionError as failed:
+    return str(failed)
+  raise AssertionError("the call did not fail the test")
+
+
 class StrictStore:
   """The scripted store; see the module docstring for its postures."""
 
@@ -77,6 +131,10 @@ class StrictStore:
     needs_buyer: bool = True,
     tax: int = 0,
     async_completion: bool = False,
+    discount_codes: dict[str, int] | None = None,
+    discount_total: str = "items_discount",
+    automatic_discount: int = 0,
+    discount_fault: str | None = None,
   ) -> None:
     """Configure the store.
 
@@ -86,11 +144,29 @@ class StrictStore:
       tax: A tax amount (minor units) added to the totals when non-zero.
       async_completion: Answer Complete Checkout with
         `complete_in_progress` and place the order on the next Get.
+      discount_codes: The codes the store takes, each with the amount it
+        takes off, in minor units; they match in any case. Without any the
+        store keeps the submitted codes and prices no discount.
+      discount_total: The `totals[]` type a code's discount is reported
+        under. "items_discount": the discount is allocated to the line
+        items. "discount": it has no allocations.
+      automatic_discount: An amount the store takes off every checkout on
+        its own account, with no code, reported as `items_discount`.
+      discount_fault: A way the store gets discounts wrong. "sticky": a
+        code's discount stays when the codes are cleared. "any_code": a
+        code it doesn't know is taken for one it does. "positive": a
+        code's discount total carries a positive amount. "case_sensitive":
+        a code in another case isn't matched. "unpriced": a code is listed
+        as applied and takes nothing off the totals.
 
     """
     self.needs_buyer = needs_buyer
     self.tax = tax
     self.async_completion = async_completion
+    self.discount_codes = discount_codes
+    self.discount_total = discount_total
+    self.automatic_discount = automatic_discount
+    self.discount_fault = discount_fault
     self.checkouts: dict[str, dict[str, Any]] = {}
     self.requests: list[httpx.Request] = []
     self._pending: set[str] = set()
@@ -194,7 +270,9 @@ class StrictStore:
     if "fulfillment" in body:
       self._apply_fulfillment(checkout, body["fulfillment"])
     if body.get("discounts"):
-      checkout["discounts"] = {"codes": body["discounts"].get("codes", [])}
+      codes = body["discounts"].get("codes", [])
+      if codes or self.discount_fault != "sticky":
+        checkout["discounts"] = {"codes": codes}
     self._settle(checkout)
     return httpx.Response(200, json=self._view(checkout))
 
@@ -346,18 +424,84 @@ class StrictStore:
       )
     subtotal = sum(li["totals"][0]["amount"] for li in checkout["line_items"])
     shipping = option["totals"][0]["amount"] if option else 0
-    totals = [
-      {"type": "subtotal", "amount": subtotal},
-      {"type": "fulfillment", "amount": shipping},
+    totals = [{"type": "subtotal", "amount": subtotal}]
+    discounts = self._discounts(checkout)
+    priced = [
+      (of, entry)
+      for of, entry in discounts
+      if "code" not in entry or self.discount_fault != "unpriced"
     ]
-    if self.tax:
-      totals.append({"type": "tax", "amount": self.tax})
+    for kind in ("items_discount", "discount"):
+      # The amount is negative; the faulty store gets a code's wrong.
+      amount = sum(
+        entry["amount"]
+        if "code" in entry and self.discount_fault == "positive"
+        else -entry["amount"]
+        for of, entry in priced
+        if of == kind
+      )
+      if amount:
+        totals.append({"type": kind, "amount": amount})
+    discounted = sum(entry["amount"] for _, entry in priced)
+    if self.discount_codes is not None or self.automatic_discount:
+      checkout["discounts"] = {
+        "codes": list((checkout.get("discounts") or {}).get("codes", [])),
+        "applied": [entry for _, entry in discounts],
+      }
+    totals.append({"type": "fulfillment", "amount": shipping})
+    tax = self.tax or 0
+    if tax:
+      totals.append({"type": "tax", "amount": tax})
     totals.append(
-      {"type": "total", "amount": subtotal + shipping + (self.tax or 0)}
+      {"type": "total", "amount": subtotal - discounted + shipping + tax}
     )
     checkout["totals"] = totals
     checkout["messages"] = problems
     checkout["status"] = "incomplete" if problems else "ready_for_complete"
+
+  def _discounts(
+    self, checkout: dict[str, Any]
+  ) -> list[tuple[str, dict[str, Any]]]:
+    """Return a checkout's discounts: the totals type and applied entry of each.
+
+    The store's own discount comes first, then one for each submitted code
+    it takes. A discount reported as `items_discount` carries the
+    allocation to the line that makes it one.
+    """
+    line = "$.line_items[0]"
+    found: list[tuple[str, dict[str, Any]]] = []
+    if self.automatic_discount:
+      found.append(
+        (
+          "items_discount",
+          {
+            "title": "Sale",
+            "amount": self.automatic_discount,
+            "automatic": True,
+            "allocations": [{"path": line, "amount": self.automatic_discount}],
+          },
+        )
+      )
+    known = self.discount_codes or {}
+    if self.discount_fault != "case_sensitive":
+      known = {code.upper(): amount for code, amount in known.items()}
+    for code in (checkout.get("discounts") or {}).get("codes", []):
+      amount = known.get(
+        code if self.discount_fault == "case_sensitive" else code.upper()
+      )
+      if amount is None and self.discount_fault == "any_code" and known:
+        amount = next(iter(known.values()))
+      if amount is None:
+        continue
+      entry: dict[str, Any] = {
+        "code": code,
+        "title": f"Code {code}",
+        "amount": amount,
+      }
+      if self.discount_total == "items_discount":
+        entry["allocations"] = [{"path": line, "amount": amount}]
+      found.append((self.discount_total, entry))
+    return found
 
   # -- response shapes ------------------------------------------------------
 
@@ -389,6 +533,7 @@ class StrictStore:
             "type": "error",
             "code": "not_found",
             "content": f"Checkout '{checkout_id}' not found.",
+            "severity": "unrecoverable",
           }
         ],
       },
