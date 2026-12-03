@@ -20,6 +20,7 @@ This module adds everything specific to the shopping vertical: fixtures,
 checkout payload builders and the checkout/order helpers the tests call.
 """
 
+from collections.abc import Callable
 import csv
 import json
 import logging
@@ -1281,27 +1282,26 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
     if not has_destinations:
+      destination = self.fixture_ctx.get_test_destination()
       address = {
         "id": "dest_default",
-        "street_address": "123 Default St",
-        "address_locality": "City",
-        "address_region": "State",
-        "postal_code": "12345",
-        "address_country": "US",
+        "type": "shipping_address",
+        "street_address": destination["street_address"],
+        "address_locality": destination["address_locality"],
+        "address_region": destination["address_region"],
+        "postal_code": destination["postal_code"],
+        "address_country": destination["address_country"],
       }
-      method_id = None
-      if checkout_data.get("fulfillment") and checkout_data["fulfillment"].get(
-        "methods"
-      ):
-        method_id = checkout_data["fulfillment"]["methods"][0].get("id")
-
+      methods = (checkout_data.get("fulfillment") or {}).get("methods") or [{}]
+      method = methods[0]
       method_payload = {
+        "id": method.get("id") or "method_1",
         "type": "shipping",
+        "line_item_ids": method.get("line_item_ids")
+        or [item.id for item in checkout_obj.line_items],
         "destinations": [address],
         "selected_destination_id": "dest_default",
       }
-      if method_id:
-        method_payload["id"] = method_id
 
       checkout_data = self.update_checkout_session(
         checkout_obj,
@@ -1388,7 +1388,11 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
   COMPLETION_POLL_SECONDS = 0.5
 
   def settle_completion(
-    self, checkout_id: str, body: dict[str, Any]
+    self,
+    checkout_id: str,
+    body: dict[str, Any],
+    *,
+    read_response: Callable[[httpx.Response], dict[str, Any]] | None = None,
   ) -> dict[str, Any]:
     """Follow an accepted completion with Get Checkout until it settles.
 
@@ -1396,6 +1400,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     still processing it; the platform polls Get Checkout, never Complete
     Checkout again (checkout/index.md, Accepted completion). Any other
     status is returned as is.
+
+    A caller can supply a reader to validate each raw polling response before
+    returning its checkout body.
     """
     for _ in range(self.COMPLETION_POLLS):
       if body.get("status") != "complete_in_progress":
@@ -1405,8 +1412,11 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
         headers=self.get_headers(),
       )
-      self.assert_response_status(response, 200)
-      body = response.json()
+      if read_response is None:
+        self.assert_response_status(response, 200)
+        body = response.json()
+      else:
+        body = read_response(response)
     return body
 
   def complete_checkout_session(

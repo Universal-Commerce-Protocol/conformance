@@ -14,39 +14,45 @@
 
 """REST checkout checks for payment credential data in Business responses."""
 
+from typing import Any
+
+from framework.decorators import outside_catalog
 import httpx
-from framework.decorators import outside_catalog, requires_capability
 from shopping.base import (
   get_valid_payment_payload,
+  placed_order,
   ShoppingIntegrationTestBase,
+  shopping_test_data,
 )
 
 
-@requires_capability("dev.ucp.shopping.checkout")
 class CheckoutCredentialResponseTest(ShoppingIntegrationTestBase):
-  """Check credential non-disclosure without response-model filtering.
+  """Check raw REST Complete Checkout and subsequent Get Checkout responses.
 
   Validated Paths:
   - POST /checkout-sessions/{id}/complete
   - GET /checkout-sessions/{id}
 
-  This checks credential data, not schema omission: an absent or null
-  credential carries no data. Embedded credential-transfer messages and
-  request constraints describing credential fields are outside this check.
+  An omitted credential or JSON null carries no credential data. The base
+  credential schema separately requires an object when the field is present.
   """
 
-  def _assert_no_credentials(self, response: httpx.Response) -> None:
-    """Inspect raw JSON and report only the offending path, never its value."""
+  # The request carries the fixture token and a defective response can echo it.
+  include_http_bodies = False
+
+  def _read_checkout(self, response: httpx.Response) -> dict[str, Any]:
+    """Read raw JSON and report a credential's path without its value."""
     operation = (
       "Complete Checkout"
       if response.request.method == "POST"
       else "Get Checkout"
     )
-    response.read()
     try:
       body = response.json()
     except ValueError:
-      self.fail(f"{operation} returned a non-JSON response")
+      raise self.failureException(
+        f"{operation} returned HTTP {response.status_code} with a non-JSON body"
+      ) from None
     if not isinstance(body, dict):
       self.fail(f"{operation} returned a non-object response")
     payment = body.get("payment")
@@ -67,50 +73,52 @@ class CheckoutCredentialResponseTest(ShoppingIntegrationTestBase):
       self.fail(
         f"{operation} returned HTTP {response.status_code}; expected 200"
       )
+    return body
 
   @outside_catalog(
-    "overview/index.md, Credential Flow & PCI Scope: Businesses MUST NOT "
-    "echo credentials back in responses. The shopping-only catalog does "
-    "not include the overview. Checks REST Complete and Get Checkout only."
+    "Overview, Credential Flow & PCI Scope: Businesses MUST NOT echo "
+    "credentials back in responses. The overview is outside the shopping "
+    "catalog. This case covers REST Complete and subsequent Get Checkout."
   )
   def test_checkout_responses_do_not_echo_credentials(self) -> None:
     """Reject credential data on Complete, polling reads and the final read."""
-    if self.ucp_version < "2026-08-25":
-      self.skipTest(
-        "not applicable: credential non-echo rule verified for 2026-08-25 "
-        "and later"
+    if not any(
+      row.get("id") == "instr_1" and row.get("handler_id") and row.get("token")
+      for row in shopping_test_data.payment_instruments
+    ):
+      self.skip_no_trigger(
+        "payment_instruments.csv needs an instr_1 row with a handler and token"
       )
 
-    created = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
-    checkout_id = created["id"]
-    checkout_url = httpx.URL(
-      self.get_shopping_url(f"/checkout-sessions/{checkout_id}")
+    created = self.create_checkout_session(
+      buyer=self.DEFAULT_BUYER, select_fulfillment=False
     )
-    complete_url = httpx.URL(f"{checkout_url}/complete")
-
-    def inspect_response(response: httpx.Response) -> None:
-      """Limit inspection to this checkout's REST completion and reads."""
-      request = response.request
-      if (request.method == "POST" and request.url == complete_url) or (
-        request.method == "GET" and request.url == checkout_url
-      ):
-        self._assert_no_credentials(response)
-
-    # The completion helper polls asynchronous responses. Inspect each raw
-    # response before model parsing or later polls can discard a credential.
-    hooks = self.client.event_hooks["response"]
-    hooks.append(inspect_response)
-    try:
-      self.complete_checkout_session(
-        checkout_id, payment_payload=get_valid_payment_payload()
+    checkout_id = created["id"]
+    if self.server_profile is None or self.server_profile.supports_capability(
+      "dev.ucp.shopping.fulfillment"
+    ):
+      created = self.ensure_fulfillment_ready(checkout_id)
+    self.ensure_buyer(created)
+    complete = self.attempt_complete_checkout(
+      checkout_id, payment_payload=get_valid_payment_payload()
+    )
+    settled = self.settle_completion(
+      checkout_id,
+      self._read_checkout(complete),
+      read_response=self._read_checkout,
+    )
+    if settled.get("status") == "complete_in_progress":
+      self.skip_not_exercised("checkout was still processing after polling")
+    read = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
+      headers=self.get_headers(),
+    )
+    checkout = self._read_checkout(read)
+    self.assertTrue(
+      checkout.get("id") == checkout_id,
+      msg="Get Checkout returned a different checkout",
+    )
+    if not (placed_order(settled) or placed_order(checkout)):
+      self.skip_not_exercised(
+        "the fixture payment did not produce a completed checkout with an order"
       )
-      response = self.client.get(
-        checkout_url,
-        headers=self.get_headers(),
-      )
-      self.assertTrue(
-        response.json().get("id") == checkout_id,
-        msg="Get Checkout returned a different checkout",
-      )
-    finally:
-      hooks.remove(inspect_response)
