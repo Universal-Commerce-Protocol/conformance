@@ -32,7 +32,10 @@ import re
 import uuid
 from absl.testing import absltest
 from framework.base_test import BaseIntegrationTest
+from framework.decorators import no_rule
+from framework.decorators import partly
 from framework.decorators import requires_capability
+from framework.decorators import spec_assert
 from framework.services import gated_scopes, rest_endpoint
 import httpx
 
@@ -156,6 +159,11 @@ class CatalogTestBase(BaseIntegrationTest):
 class CatalogSearchTest(CatalogTestBase):
   """POST /catalog/search."""
 
+  @no_rule(
+    "rest.md Conformance item 1: implement an endpoint for each advertised "
+    "catalog capability; its MUST is on the list's lead-in, which the "
+    "catalog records as no rule"
+  )
   def test_search_returns_products_in_ucp_envelope(self) -> None:
     """A search answers 200 with `ucp` and a `products` array.
 
@@ -166,6 +174,11 @@ class CatalogSearchTest(CatalogTestBase):
     self.assert_ucp_envelope(body, SEARCH)
     self.products_of(body)
 
+  @no_rule(
+    "rest.md Conformance item 3 and search.md Pagination: support cursor "
+    "pagination; the cursor-when-has_next_page rule is in the pagination "
+    "schema, and the item has no keyword of its own"
+  )
   def test_search_cursor_returns_next_page(self) -> None:
     """A page with more results names a cursor, and the cursor is accepted.
 
@@ -185,6 +198,10 @@ class CatalogSearchTest(CatalogTestBase):
     self.assert_ucp_envelope(second, SEARCH)
     self.products_of(second)
 
+  @no_rule(
+    "rest.md Conformance item 2: return products with valid Price objects "
+    "(amount + currency); the item has no keyword of its own"
+  )
   def test_search_variants_carry_valid_prices(self) -> None:
     """Every returned product has variants, and each has a valid Price.
 
@@ -222,6 +239,9 @@ class CatalogSearchTest(CatalogTestBase):
 class CatalogLookupTest(CatalogTestBase):
   """POST /catalog/lookup and POST /catalog/product."""
 
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-0046",  # 200, fewer products for unknown ids
+  )
   def test_lookup_unknown_id_returns_no_product(self) -> None:
     """An identifier that resolves to nothing still answers 200.
 
@@ -236,6 +256,18 @@ class CatalogLookupTest(CatalogTestBase):
     self.assertEqual(self.products_of(body), [], msg="`products`")
 
   @requires_capability(SEARCH)
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-LOOKUP-0004",  # duplicate ids deduplicated
+    "REQ-SHOPPING-CATALOG-LOOKUP-0007",  # every variant has `inputs`
+    partly(
+      "REQ-SHOPPING-CATALOG-LOOKUP-0002",  # lookup by product and variant id
+      "variant id only when the product has a variant id of its own",
+    ),
+    partly(
+      "REQ-SHOPPING-CATALOG-LOOKUP-0006",  # several ids, product returned once
+      "distinct ids only when the product has a variant id of its own",
+    ),
+  )
   def test_lookup_dedupes_ids_and_correlates_inputs(self) -> None:
     """Each product comes back once, and each variant names its inputs.
 
@@ -299,6 +331,12 @@ class CatalogLookupTest(CatalogTestBase):
         msg="The variant id did not resolve to that variant",
       )
 
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-CATALOG-LOOKUP-0010",  # over the limit is rejected
+      "REST only; the MCP -32602 error is not checked",
+    ),
+  )
   def test_lookup_over_batch_limit_returns_request_too_large(self) -> None:
     """A batch over the server's limit answers 400 `request_too_large`.
 
@@ -321,6 +359,12 @@ class CatalogLookupTest(CatalogTestBase):
     self.assertIn("request_too_large", codes, msg="No `request_too_large`")
 
   @requires_capability(SEARCH)
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-CATALOG-0045",  # both lookup endpoints are available
+      "/catalog/product only; the other lookup tests call /catalog/lookup",
+    ),
+  )
   def test_get_product_endpoint_is_available(self) -> None:
     """Get product answers 200 with a `product` for a known product ID.
 
@@ -336,6 +380,9 @@ class CatalogLookupTest(CatalogTestBase):
     self.assertIsInstance(body.get("product"), dict, msg="`product`")
 
   @requires_capability(SEARCH)
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-LOOKUP-0012",  # requested variant comes first
+  )
   def test_get_product_by_variant_id_features_that_variant(self) -> None:
     """Get product by a variant ID returns that variant first.
 
