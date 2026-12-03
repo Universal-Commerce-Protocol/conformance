@@ -41,6 +41,7 @@ _SPEC_OUTCOMES = {
   "receipt_totals_mismatch",
   "receipt_exceeds_mandate",
   "receipt_capture_exceeds_authorization",
+  "receipt_authorization_after_mandate_expiry",
   "receipt_refund_exceeds_capture",
   "receipt_exceeds_seller_total",
   "receipt_mandate_unknown",
@@ -59,7 +60,12 @@ def _verify(fixture: dict[str, Any]) -> v.VerificationResult:
     inputs["order"],
     {iss: issuer["keys"] for iss, issuer in inputs["issuers"].items()},
     [
-      v.Mandate(m["credential_token"], m["business"], m["payment_amount"])
+      v.Mandate(
+        m["credential_token"],
+        m["business"],
+        m["payment_amount"],
+        m.get("exp"),
+      )
       for m in inputs["mandates"]
     ],
   )
@@ -204,6 +210,52 @@ class Ap2ReceiptNewRulesTest(absltest.TestCase):
     self.assertEmpty(result.outcomes)
     self.assertEqual(
       result.verified[-1].derived_totals, v.Totals(3000, 3000, 0)
+    )
+
+  def test_reauthorization_after_mandate_expiry(self) -> None:
+    """Only the re-authorization dated after the verified exp is reported."""
+    fixture = _load(
+      fixtures.FIXTURE_DIR / "reauthorization_after_mandate_expiry.json"
+    )
+    exp = fixture["inputs"]["mandates"][0]["exp"]
+    result = _verify(fixture)
+    self.assertEqual(
+      [(f.receipt_index, f.code) for f in result.outcomes],
+      [(3, v.RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY)],
+    )
+    self.assertEmpty(result.malformed)
+    # The totals are fine: only the date is the problem.
+    self.assertEqual(
+      result.verified[-1].derived_totals, v.Totals(5400, 3000, 0)
+    )
+    occurred = [
+      fixtures._timestamp(r["payload"]["event"]["occurred_at"])
+      for r in fixture["decoded_receipts"]
+    ]
+    self.assertEqual([t > exp for t in occurred], [False, False, False, True])
+
+  def test_reauthorization_without_mandate_exp_reports_nothing(self) -> None:
+    """The same chain with no `exp` is not established, so nothing."""
+    fixture = _load(
+      fixtures.FIXTURE_DIR / "reauthorization_no_mandate_exp.json"
+    )
+    self.assertNotIn("exp", fixture["inputs"]["mandates"][0])
+    twin = _load(
+      fixtures.FIXTURE_DIR / "reauthorization_after_mandate_expiry.json"
+    )
+    # Same events as the chain that reports the outcome.
+    self.assertEqual(
+      [r["payload"]["event"] for r in fixture["decoded_receipts"]],
+      [r["payload"]["event"] for r in twin["decoded_receipts"]],
+    )
+    self.assertEmpty(_verify(fixture).outcomes)
+
+  def test_adjustment_after_expiry_but_not_capture(self) -> None:
+    """A capture dated after exp is not checked; an adjustment is."""
+    result = self._result("authorization_adjustment_after_mandate_expiry")
+    self.assertEqual(
+      [(f.receipt_index, f.code) for f in result.outcomes],
+      [(2, v.RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY)],
     )
 
   def test_mandated_mismatch_case(self) -> None:
@@ -811,6 +863,100 @@ class Ap2ReceiptMalformedInputTest(parameterized.TestCase):
       [v.Mandate("token", _MALFORMED_ISS, 100)],
     )
     self.assertEqual((result.malformed, result.outcomes), ([], []))
+
+
+class Ap2ReceiptMandateExpiryTest(parameterized.TestCase):
+  """Platform Verification 6: new authorizations against the mandate `exp`."""
+
+  _EXP = 1794268800  # 2026-11-10T00:00:00Z
+
+  def _verify(
+    self,
+    event_type: str = "authorization",
+    status: str = "succeeded",
+    occurred_at: str = "2026-11-10T00:00:01Z",
+    exp: int | None = _EXP,
+  ) -> v.VerificationResult:
+    payload = _valid_payload()
+    payload["event"].update(
+      type=event_type, status=status, occurred_at=occurred_at
+    )
+    if status != "succeeded":
+      payload["totals"]["authorized"] = 0
+    signer = fixtures.FixtureSigner(_MALFORMED_ISS, "test_only_2026")
+    return v.verify_order_receipts(
+      {"ap2": {"receipts": [signer.sign(payload)]}},
+      {_MALFORMED_ISS: [signer.jwk]},
+      [v.Mandate("token", _MALFORMED_ISS, 100, exp)],
+    )
+
+  def _codes(self, result: v.VerificationResult) -> list[str]:
+    return [f.code for f in result.outcomes]
+
+  def test_epoch_matches_the_date(self) -> None:
+    """The constant above is 2026-11-10T00:00:00Z."""
+    self.assertEqual(fixtures._timestamp("2026-11-10T00:00:00Z"), self._EXP)
+
+  @parameterized.named_parameters(
+    ("authorization", "authorization"),
+    ("authorization_adjustment", "authorization_adjustment"),
+  )
+  def test_succeeded_authorization_after_exp_is_reported(
+    self, event_type: str
+  ) -> None:
+    """Both event types that make a new authorization are checked."""
+    result = self._verify(event_type)
+    self.assertEqual(
+      self._codes(result), [v.RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY]
+    )
+
+  def test_occurred_at_equal_to_exp_is_not_later(self) -> None:
+    """The check is "not later than", so equal passes."""
+    self.assertEmpty(self._verify(occurred_at="2026-11-10T00:00:00Z").outcomes)
+
+  def test_offset_time_is_compared_as_an_instant(self) -> None:
+    """01:00:00+02:00 is 23:00:00Z the day before, so before exp."""
+    self.assertEmpty(
+      self._verify(occurred_at="2026-11-10T01:00:00+02:00").outcomes
+    )
+
+  @parameterized.named_parameters(
+    ("pending", "pending"),
+    ("failed", "failed"),
+  )
+  def test_authorization_that_did_not_succeed_is_not_checked(
+    self, status: str
+  ) -> None:
+    """Only a `succeeded` event is checked."""
+    self.assertEmpty(self._verify(status=status).outcomes)
+
+  def test_no_exp_is_not_checked(self) -> None:
+    """A mandate without a verified `exp` reports nothing."""
+    self.assertEmpty(self._verify(exp=None).outcomes)
+
+  def test_unreadable_occurred_at_is_not_established(self) -> None:
+    """An `occurred_at` that is not a date-time cannot be compared."""
+    self.assertEmpty(self._verify(occurred_at="yesterday").outcomes)
+    self.assertEmpty(self._verify(occurred_at="2026-11-12T10:00:00").outcomes)
+
+  @parameterized.named_parameters(
+    ("capture", "capture"),
+    ("release", "release"),
+    ("refund", "refund"),
+    ("capture_reversal", "capture_reversal"),
+    ("refund_reversal", "refund_reversal"),
+  )
+  def test_other_events_are_not_checked(self, event_type: str) -> None:
+    """Captures, releases and refunds are not checked against `exp`."""
+    self.assertNotIn(
+      v.RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY,
+      self._codes(self._verify(event_type)),
+    )
+
+  def test_mandate_exp_defaults_to_none(self) -> None:
+    """Existing callers that build a Mandate without `exp` are unaffected."""
+    self.assertIsNone(v.Mandate("token", _MALFORMED_ISS, 100).exp)
+    self.assertIsNone(v.Mandate("token", _MALFORMED_ISS).exp)
 
 
 if __name__ == "__main__":

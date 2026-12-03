@@ -92,7 +92,7 @@ _SELLER_A = "https://seller-a.example/.well-known/ucp"
 _SELLER_B = "https://seller-b.example/.well-known/ucp"
 _HOTEL = "https://hotel.example/.well-known/ucp"
 
-# ucp#1109 rule text at 0110eac (docs; schema 89600e5), quoted without
+# ucp#1109 rule text at c40b662 (docs; schema 1b14e10), quoted without
 # Markdown emphasis.
 _RULES = {
   "verify_1": (
@@ -144,7 +144,15 @@ _RULES = {
     "which recomputation stopped and every receipt after it. An outcome is "
     "reported on every receipt for which the totals are over, not only the "
     "first. These outcomes are independent of `receipt_totals_mismatch`: a "
-    "receipt can report both."
+    "receipt can report both. For each `succeeded` `authorization` or "
+    "`authorization_adjustment`, when the platform holds the verified `exp` "
+    "of the Payment Mandate that `mandate_ref` covers, it also checks that "
+    "`event.occurred_at` is not later than that `exp` "
+    "(`receipt_authorization_after_mandate_expiry`). When the mandate "
+    "carries no `exp`, or the platform does not hold it verified, this "
+    "check is not established and no outcome is reported. Captures, "
+    "releases and refunds against an existing authorization are not "
+    "checked against `exp`."
   ),
   "verify_7": (
     "Platform Verification 7: SHOULD, when `event.seller_id` is present, "
@@ -195,7 +203,9 @@ _RULES = {
     "or a re-authorization above the original amount) MUST be covered by a "
     "new closed Payment Mandate from the platform. Movements that spend "
     "against the new mandate form their own chain, keyed by its "
-    "`mandate_ref`."
+    "`mandate_ref`. A new authorization also needs the Payment Mandate to "
+    "be unexpired: once its `exp` has passed, a new `authorization` or "
+    "`authorization_adjustment` needs a new mandate."
   ),
   "business_7": (
     "Business Requirements 7: MUST, on a follow-up receipt that only adds "
@@ -231,7 +241,13 @@ _RULES = {
     "expired, uncaptured amount, then a new `authorization` receipt with "
     "the same `mandate_ref`. Without a new mandate, the new authorization "
     "is limited to `mandated` minus `captured`, so `authorized` never "
-    "exceeds `mandated`."
+    "exceeds `mandated`, and is allowed only while the Payment Mandate "
+    "itself is unexpired. A new authorization whose `occurred_at` is after "
+    "the mandate's verified `exp` is "
+    "`receipt_authorization_after_mandate_expiry`. Because `occurred_at` is "
+    "stated by the business, this check catches an authorization the "
+    "business itself dates after expiry; it cannot detect a false earlier "
+    "date."
   ),
   "partial_capture_release": (
     "Edge Cases, Partial capture, remainder released: a 3000 capture "
@@ -529,6 +545,20 @@ def _usd_totals(subtotal: int, tax: int, *extra: dict) -> list[dict]:
   ]
 
 
+def _mandate_input(
+  token: str, business: str, amount: int, exp: int | None = None
+) -> dict[str, Any]:
+  """Mandate input; `exp` (verified, epoch seconds) only when given."""
+  mandate: dict[str, Any] = {
+    "credential_token": token,
+    "business": business,
+    "payment_amount": amount,
+  }
+  if exp is not None:
+    mandate["exp"] = exp
+  return mandate
+
+
 def _fixture(
   vector_id: str,
   title: str,
@@ -536,7 +566,7 @@ def _fixture(
   rules: list[str],
   signing: str,
   issuers: dict[str, list[dict]],
-  mandates: list[tuple[str, str, int]],
+  mandates: list[tuple[str, str, int] | tuple[str, str, int, int | None]],
   order: dict[str, Any],
   outcomes: list[tuple[int, str]] = (),
   warnings: list[tuple[int, str]] = (),
@@ -555,14 +585,7 @@ def _fixture(
     fixture["notes"] = notes
   fixture["inputs"] = {
     "issuers": {iss: {"keys": keys} for iss, keys in issuers.items()},
-    "mandates": [
-      {
-        "credential_token": token,
-        "business": business,
-        "payment_amount": amount,
-      }
-      for token, business, amount in mandates
-    ],
+    "mandates": [_mandate_input(*m) for m in mandates],
     "order": order,
   }
   decoded = []
@@ -1213,11 +1236,13 @@ def _extra(
   steps: list[tuple],
   mandated: int = 5400,
   mandate_amount: int = 5400,
+  mandate_exp: str | None = None,
   **kwargs: Any,
 ) -> dict:
   """Single-merchant USD vector, receipts issued from `steps`.
 
   Each step is (event_type, amount, occurred_at, status, issue_kwargs).
+  `mandate_exp` is the verified `exp` of the mandate, as an RFC 3339 time.
   """
   chain = _simple_chain(vector)
   chain.totals["mandated"] = mandated
@@ -1232,7 +1257,14 @@ def _extra(
     test_plan=None,
     rules=rules,
     receipts=receipts,
-    mandates=[(chain.token, chain.iss, mandate_amount)],
+    mandates=[
+      (
+        chain.token,
+        chain.iss,
+        mandate_amount,
+        None if mandate_exp is None else _timestamp(mandate_exp),
+      )
+    ],
     **kwargs,
   )
 
@@ -1241,6 +1273,7 @@ _AUTH_AT = "2026-11-09T14:53:20Z"
 _CAPTURE_AT = "2026-11-10T02:00:00Z"
 _RELEASE_AT = "2026-11-10T02:05:00Z"
 _LATER_AT = "2026-11-12T10:00:00Z"
+_EXPIRED_AT = "2026-11-11T00:00:00Z"
 _OK = "succeeded"
 
 
@@ -1348,6 +1381,74 @@ def _reauthorization_within_mandate() -> dict:
       ("authorization", 2400, _LATER_AT, _OK, {}),
     ],
     notes="authorized returns to 5400, which equals mandated.",
+  )
+
+
+def _reauthorization_after_mandate_expiry() -> dict:
+  return _extra(
+    "reauthorization_after_mandate_expiry",
+    "A re-authorization dated after the mandate's verified exp",
+    ["verify_6", "running_totals", "auth_expiry", "business_3"],
+    [
+      ("authorization", 5400, _AUTH_AT, _OK, {}),
+      ("capture", 3000, _CAPTURE_AT, _OK, {}),
+      ("release", 2400, _RELEASE_AT, _OK, {}),
+      ("authorization", 2400, _LATER_AT, _OK, {}),
+    ],
+    mandate_exp=_EXPIRED_AT,
+    outcomes=[(3, v.RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY)],
+    notes=(
+      "The same chain as reauthorization_within_mandate, but the platform "
+      "holds the Payment Mandate's verified exp, 2026-11-11T00:00:00Z. The "
+      "re-authorization of 2400 is within mandated minus captured, and the "
+      "totals are stated honestly, but its occurred_at, "
+      "2026-11-12T10:00:00Z, is later than exp, so only "
+      "receipt_authorization_after_mandate_expiry applies. Receipts 0 to 2 "
+      "are dated before exp and report nothing."
+    ),
+  )
+
+
+def _reauthorization_no_mandate_exp() -> dict:
+  return _extra(
+    "reauthorization_no_mandate_exp",
+    "The same re-authorization with no mandate exp reports nothing",
+    ["verify_6", "running_totals", "auth_expiry"],
+    [
+      ("authorization", 5400, _AUTH_AT, _OK, {}),
+      ("capture", 3000, _CAPTURE_AT, _OK, {}),
+      ("release", 2400, _RELEASE_AT, _OK, {}),
+      ("authorization", 2400, _LATER_AT, _OK, {}),
+    ],
+    notes=(
+      "The chain of reauthorization_after_mandate_expiry, but the Payment "
+      "Mandate carries no exp, or the platform does not hold it verified. "
+      "The expiry check is not established, so nothing is reported."
+    ),
+  )
+
+
+def _authorization_adjustment_after_mandate_expiry() -> dict:
+  return _extra(
+    "authorization_adjustment_after_mandate_expiry",
+    "Only the authorization_adjustment after exp is reported, not a capture",
+    ["verify_6", "running_totals", "business_3"],
+    [
+      ("authorization", 3000, _AUTH_AT, _OK, {}),
+      ("capture", 3000, _LATER_AT, _OK, {}),
+      ("authorization_adjustment", 2400, _LATER_AT, _OK, {}),
+    ],
+    mandate_exp=_EXPIRED_AT,
+    outcomes=[(2, v.RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY)],
+    notes=(
+      "The verified exp is 2026-11-11T00:00:00Z. The authorization is "
+      "dated before it. The capture of 3000 against it is dated after exp "
+      "and is not checked: captures, releases and refunds against an "
+      "existing authorization are not checked against exp. The "
+      "authorization_adjustment of 2400 is dated after exp, so it is "
+      "receipt_authorization_after_mandate_expiry. Totals stay within "
+      "mandated 5400."
+    ),
   )
 
 
@@ -1958,6 +2059,9 @@ _BUILDERS = (
   _totals_mismatch_mandated,
   _authorized_after_capture_and_release,
   _reauthorization_within_mandate,
+  _reauthorization_after_mandate_expiry,
+  _reauthorization_no_mandate_exp,
+  _authorization_adjustment_after_mandate_expiry,
   _reauthorization_exceeds_mandate,
   _authorization_adjustment,
   _capture_reversal,

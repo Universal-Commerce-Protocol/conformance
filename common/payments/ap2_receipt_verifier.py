@@ -59,9 +59,19 @@ Where the specification leaves a choice open, this verifier:
   treats the gapped receipt itself as the point where recomputation
   stopped;
 * reports `receipt_exceeds_mandate`, `receipt_capture_exceeds_authorization`,
+  `receipt_authorization_after_mandate_expiry`,
   `receipt_refund_exceeds_capture` and
   `receipt_totals_mismatch` independently of each other: a receipt can
   report any combination;
+* checks `receipt_authorization_after_mandate_expiry` only for a
+  `succeeded` `authorization` or `authorization_adjustment`, and only when
+  the caller gives the mandate's verified `exp` ("Platform Verification"
+  6). `Mandate.exp` is None when the mandate carries no `exp` or the
+  platform does not hold it verified; no outcome is then reported. It
+  compares `event.occurred_at` as stated, not as observed, and does not
+  check captures, releases or refunds. An `occurred_at` that is not an
+  RFC 3339 date-time with an offset cannot be compared, so the check is not
+  established for it and no outcome is reported;
 * recomputes totals cumulatively, receipt by receipt, over the chain's
   succeeded events, so each receipt's stated `totals` are compared with the
   state right after that receipt;
@@ -94,6 +104,7 @@ Where the specification leaves a choice open, this verifier:
 import base64
 from collections.abc import Iterable, Mapping
 import dataclasses
+import datetime
 import hashlib
 import json
 from typing import Any
@@ -111,6 +122,9 @@ RECEIPT_SEQUENCE_GAP = "receipt_sequence_gap"
 RECEIPT_TOTALS_MISMATCH = "receipt_totals_mismatch"
 RECEIPT_EXCEEDS_MANDATE = "receipt_exceeds_mandate"
 RECEIPT_CAPTURE_EXCEEDS_AUTHORIZATION = "receipt_capture_exceeds_authorization"
+RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY = (
+  "receipt_authorization_after_mandate_expiry"
+)
 RECEIPT_REFUND_EXCEEDS_CAPTURE = "receipt_refund_exceeds_capture"
 RECEIPT_EXCEEDS_SELLER_TOTAL = "receipt_exceeds_seller_total"
 RECEIPT_MANDATE_UNKNOWN = "receipt_mandate_unknown"
@@ -242,12 +256,17 @@ class Mandate:
     payment_amount: The mandate's `payment_amount` in minor units, which
       `totals.mandated` must equal. None if the caller cannot read it; the
       stated `mandated` is then not checked.
+    exp: The mandate's `exp` as seconds since the epoch, only when the
+      platform holds it verified. None if the mandate carries no `exp` or
+      the platform does not hold it verified; "Platform Verification" 6
+      then reports no `receipt_authorization_after_mandate_expiry`.
 
   """
 
   credential_token: str
   business: str
   payment_amount: int | None = None
+  exp: int | None = None
 
   @property
   def mandate_ref(self) -> str:
@@ -519,6 +538,41 @@ def _exceed_findings(
   return findings
 
 
+def _expiry_findings(
+  index: int, event: Mapping[str, Any], mandate: Mandate
+) -> list[Finding]:
+  """Platform Verification 6: a new authorization after the mandate's `exp`.
+
+  Only a `succeeded` `authorization` or `authorization_adjustment` is
+  checked, and only when the platform holds the mandate's verified `exp`.
+  `occurred_at` is compared as the business stated it.
+  """
+  if (
+    mandate.exp is None
+    or event["status"] != "succeeded"
+    or event["type"] not in ("authorization", "authorization_adjustment")
+  ):
+    return []
+  stated = event["occurred_at"]
+  # fromisoformat accepts a trailing `Z` only from Python 3.11.
+  try:
+    occurred = datetime.datetime.fromisoformat(
+      stated[:-1] + "+00:00" if stated.endswith(("Z", "z")) else stated
+    )
+  except ValueError:
+    return []
+  if occurred.tzinfo is None or occurred.timestamp() <= mandate.exp:
+    return []
+  return [
+    Finding(
+      index,
+      RECEIPT_AUTHORIZATION_AFTER_MANDATE_EXPIRY,
+      f"{event['type']} occurred_at {stated} is after the mandate's exp "
+      f"{mandate.exp}",
+    )
+  ]
+
+
 def _stop_chain(stopped: set[ChainKey], payload: Mapping[str, Any]) -> None:
   """Stop recomputing the chain an excluded receipt names, if it names one.
 
@@ -643,6 +697,9 @@ def verify_order_receipts(
             _mandated_for(mandate, payload["totals"]),
           )
         )
+        result.outcomes.extend(
+          _expiry_findings(index, payload["event"], mandate)
+        )
         # A receipt whose `prev` is this one's hash continues from it.
         forks.setdefault(chain, {})[sha256_ref(compact)] = seq
       continue
@@ -730,6 +787,7 @@ def verify_order_receipts(
     result.outcomes.extend(
       _exceed_findings(index, checked, _mandated_for(mandate, stated))
     )
+    result.outcomes.extend(_expiry_findings(index, event, mandate))
 
     verified = VerifiedReceipt(
       index, compact, header, payload, recomputed, counts
