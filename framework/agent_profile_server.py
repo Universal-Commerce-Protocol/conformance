@@ -106,7 +106,9 @@ class AgentProfileServer:
         "http://localhost:{webhook_port}", self.webhook_base_url.rstrip("/")
       )
     content = content.replace("{webhook_port}", str(self.webhook_port))
-    content = content.replace("{ucp_version}", version or self.ucp_version)
+    content = content.replace(
+      "{ucp_version}", self.ucp_version if version is None else version
+    )
     return json.loads(content)
 
   def _setup_routes(self) -> None:

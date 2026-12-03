@@ -29,8 +29,10 @@ from framework.decorators import (
   outside_catalog,
   requires_capability,
 )
+import httpx
 from shopping.base import (
   ShoppingIntegrationTestBase,
+  describe_messages,
   error_messages,
   rest_entry,
 )
@@ -123,6 +125,97 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
     )
     self.assertIsNotNone(shopping_service.get("endpoint"))
 
+  def _assert_version_unsupported(self, response: httpx.Response) -> None:
+    """Assert that a response is a spec-conformant `version_unsupported` error.
+
+    overview/index.md (Error Codes and Request-Time Validation) defines
+    `version_unsupported` with REST status 422 and specifies that no resource
+    is created. Two resourceless JSON shapes are accepted:
+
+    * HTTP 422 carrying the REST protocol-error shape
+      (`{"code": "version_unsupported", "content": "..."}`);
+    * HTTP 422 or HTTP 200 carrying a resourceless UCP Error Response
+      (`ucp.status == "error"`, `messages[]` containing a valid error
+      envelope with `code == "version_unsupported"`).
+
+    Other 4xx codes (such as `400 invalid_profile_url` or `424
+    profile_unreachable`), 5xx responses, and resource-bearing checkouts are
+    rejected even if the body mentions the word "version".
+    """
+    self.assertIn(
+      response.status_code,
+      (422, 200),
+      "A request whose profile declares an unsupported version"
+      f" ({AgentProfileServer.UNSUPPORTED_VERSION}) must receive HTTP 422"
+      " (or a resourceless HTTP 200 UCP Error Response) with code"
+      " 'version_unsupported' (overview/index.md, Request-Time Validation);"
+      f" got HTTP {response.status_code}: {response.text[:500]}",
+    )
+    try:
+      data = response.json()
+    except ValueError:
+      data = None
+    self.assertIsInstance(
+      data,
+      dict,
+      "A version_unsupported refusal must return a JSON object;"
+      f" got HTTP {response.status_code}: {response.text[:500]}",
+    )
+    self.assertIsNone(
+      data.get("id"),
+      "A version_unsupported refusal must not create or return a checkout"
+      " resource (overview/index.md, Request-Time Validation);"
+      f" got id={data.get('id')!r}: {response.text[:500]}",
+    )
+
+    if isinstance(data.get("messages"), list):
+      errors = error_messages(data)
+      self.assertTrue(
+        errors,
+        "A UCP Error Response for version_unsupported must carry at least one"
+        f" messages[] entry of type 'error'; got: {response.text[:500]}",
+      )
+      self._assert_error_envelope(errors)
+      ucp_envelope = data.get("ucp")
+      self.assertIsInstance(
+        ucp_envelope,
+        dict,
+        "A UCP Error Response for version_unsupported must carry a ucp"
+        f" envelope with status 'error'; got: {response.text[:500]}",
+      )
+      self.assertEqual(
+        ucp_envelope.get("status"),
+        "error",
+        "Expected ucp.status 'error' on a resourceless version_unsupported"
+        f" response; got: {response.text[:500]}",
+      )
+      self.assertTrue(
+        any(m.get("code") == "version_unsupported" for m in errors),
+        "Expected a messages[] error with code 'version_unsupported'"
+        " (overview/index.md, Error Codes); got:\n"
+        f"{describe_messages(errors)}",
+      )
+      return
+
+    self.assertEqual(
+      response.status_code,
+      422,
+      "An HTTP 200 refusal for version_unsupported must be a resourceless UCP"
+      " Error Response carrying ucp.status 'error' and messages[];"
+      f" got: {response.text[:500]}",
+    )
+    self.assertEqual(
+      data.get("code"),
+      "version_unsupported",
+      "Expected REST protocol error code 'version_unsupported' on HTTP 422"
+      f" (overview/index.md, Error Codes); got: {response.text[:500]}",
+    )
+    self.assertTrue(
+      isinstance(data.get("content"), str) and data["content"].strip(),
+      "Expected a non-empty 'content' description on a 422"
+      f" version_unsupported error; got: {response.text[:500]}",
+    )
+
   @outside_catalog(
     "overview/index.md, Request-Time Validation: the platform declares its "
     "protocol version through the `version` field of the profile the request "
@@ -134,16 +227,25 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
 
     Given a checkout creation request,
     When the UCP-Agent header references the suite's profile, which declares
-    the version the server advertises, then the request succeeds (200/201).
+    the version the server advertises, then the request succeeds (200/201)
+    and echoes the negotiated version in `ucp.version`.
     When it references a profile that declares a version no business
     implements (2099-01-01), then the business refuses the request with a
-    `version_unsupported` error (overview/index.md, Error Codes: 422 over
-    REST; an in-band Error Response carrying the code is accepted too).
+    resourceless `version_unsupported` error (overview/index.md, Error Codes:
+    422 over REST; a resourceless HTTP 200 UCP Error Response carrying the
+    code is accepted too).
 
     The UCP-Agent header carries only `profile="<uri>"` (checkout/rest.md,
     Specific Header Requirements, RFC 8941 dictionary); the spec defines no
     `version` parameter on it.
     """
+    future_profile = unsupported_version_profile_url()
+    if future_profile is None:
+      self.skip_environment(
+        "the incompatible-version check needs the suite's profile server;"
+        " --agent_profile_url names a profile served elsewhere"
+      )
+
     ucp_data = self._discovery_profile()
     shopping_service = self._shopping_service(ucp_data)
     self.assertEqual(
@@ -168,43 +270,37 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
       checkout_sessions_url, json=body, headers=self.get_headers()
     )
     self.assert_response_status(response, [200, 201])
+    answered = response.json()
+    self.assertIsInstance(
+      answered,
+      dict,
+      "Expected a JSON checkout object for a compatible version request;"
+      f" got: {response.text[:500]}",
+    )
+    ucp_envelope = answered.get("ucp") or {}
+    self.assertNotEqual(
+      ucp_envelope.get("status", "success"),
+      "error",
+      "A request whose profile declares a compatible version"
+      f" ({self.ucp_version}) must not return ucp.status 'error';"
+      f" got: {response.text[:500]}",
+    )
+    self.assertEqual(
+      ucp_envelope.get("version"),
+      self.ucp_version,
+      "The business MUST include the negotiated protocol version in every"
+      " response (overview/index.md, Request-Time Validation step 4);"
+      f" expected {self.ucp_version!r}, got {ucp_envelope.get('version')!r}",
+    )
 
     # 2. Incompatible version: a profile the suite serves that declares a
     # version no business implements yet.
-    future_profile = unsupported_version_profile_url()
-    if future_profile is None:
-      self.skip_environment(
-        "the incompatible-version check needs the suite's profile server;"
-        " --agent_profile_url names a profile served elsewhere"
-      )
     response = self.client.post(
       checkout_sessions_url,
       json=body,
       headers=self.get_headers(custom_profile_url=future_profile),
     )
-    if response.status_code < 400:
-      try:
-        answered = response.json()
-      except ValueError:
-        answered = {}
-    else:
-      answered = {}
-    self.assertTrue(
-      response.status_code >= 400 or error_messages(answered),
-      "A request whose profile declares an unsupported version"
-      f" ({AgentProfileServer.UNSUPPORTED_VERSION}) was accepted with"
-      f" {response.status_code}; overview/index.md, Request-Time Validation:"
-      " the business MUST return a version_unsupported error (422 over"
-      " REST). The version comes from the profile the UCP-Agent header"
-      " references, not from a header parameter.",
-    )
-    self.assert_business_error(
-      response,
-      about="the platform's unsupported protocol version"
-      f" ({AgentProfileServer.UNSUPPORTED_VERSION})",
-      codes={"version_unsupported"},
-      words=("version",),
-    )
+    self._assert_version_unsupported(response)
 
 
 if __name__ == "__main__":
