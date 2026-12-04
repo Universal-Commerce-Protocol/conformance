@@ -21,7 +21,7 @@ import logging
 import os
 from pathlib import Path
 from typing import NoReturn
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 from absl import flags
 from absl.testing import absltest
@@ -55,6 +55,7 @@ __all__ = [
   "agent_profile_url",
   "flag_value",
   "is_local_url",
+  "unsupported_version_profile_url",
 ]
 
 FLAGS = flags.FLAGS
@@ -195,6 +196,31 @@ def agent_profile_url() -> str:
     flag_value("agent_profile_url")
     or f"http://localhost:{agent_port}{AgentProfileServer.PROFILE_PATH}"
   )
+
+
+def unsupported_version_profile_url() -> str | None:
+  """Return the URL of the suite's profile declaring an unsupported version.
+
+  It is the agent profile URL with the profile's path swapped, so it stays
+  reachable through whatever address `--agent_profile_url` gave for the
+  suite's profile server. None when that URL has a query or fragment, or
+  when its path does not end in the suite's profile path (that is, when the
+  profile comes from somewhere else).
+  """
+  parsed = urlsplit(agent_profile_url())
+  if parsed.query or parsed.fragment:
+    return None
+  for path in (
+    AgentProfileServer.PROFILE_PATH,
+    AgentProfileServer.LEGACY_PROFILE_PATH,
+  ):
+    if parsed.path.endswith(path):
+      new_path = (
+        parsed.path[: -len(path)]
+        + AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH
+      )
+      return urlunsplit(parsed._replace(path=new_path))
+  return None
 
 
 # How much of a body a log line or a failure report shows.
