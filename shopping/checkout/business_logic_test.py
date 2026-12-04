@@ -257,9 +257,9 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     )
     advertised = (created.get("buyer") or {}).get("consent")
     if not advertised:
-      self.skipTest(
-        "The business advertises dev.ucp.shopping.buyer_consent but the"
-        " checkout response carries no buyer.consent options to confirm."
+      self.skip_not_exercised(
+        "the business advertises dev.ucp.shopping.buyer_consent but the"
+        " checkout response carries no buyer.consent options to confirm"
       )
     self._assert_consent_advertised(advertised, "create response")
 
