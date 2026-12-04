@@ -171,6 +171,8 @@ class TriggerTest(unittest.TestCase):
       float("inf"),
       float("-inf"),
       float("nan"),
+      1e308,
+      "1e308",
       "inf",
       "nan",
       [],
@@ -181,6 +183,45 @@ class TriggerTest(unittest.TestCase):
           {"test_fixtures": {"free_shipping_min_subtotal": malformed}}
         )
         self.assertIsNone(ctx.trigger("free_shipping_min_subtotal"))
+
+  def test_customer_addresses_validation(self):
+    """Malformed addresses make a customer fixture read as absent."""
+    valid_addr = {"street_address": "1 First St", "address_country": "US"}
+    for valid in ([], [valid_addr], [{"id": "a1", "postal_code": "12345"}]):
+      with self.subTest(valid=valid):
+        ctx = DynamicFixtureContext(
+          {
+            "test_fixtures": {
+              "known_customer": {
+                "email": "known@example.com",
+                "addresses": valid,
+              }
+            }
+          }
+        )
+        self.assertEqual(ctx.trigger("known_customer")["addresses"], valid)
+
+    for malformed in (
+      "1 First St",
+      {"street_address": "1 First St"},
+      ["1 First St"],
+      [{}],
+      [{"id": "a1"}],
+      [{"street_address": None}],
+      [valid_addr, {}],
+    ):
+      with self.subTest(malformed=malformed):
+        ctx = DynamicFixtureContext(
+          {
+            "test_fixtures": {
+              "known_customer": {
+                "email": "known@example.com",
+                "addresses": malformed,
+              }
+            }
+          }
+        )
+        self.assertIsNone(ctx.trigger("known_customer"))
 
   def test_customer_headers(self):
     """Test that a customer's optional headers are read, or the key refused.

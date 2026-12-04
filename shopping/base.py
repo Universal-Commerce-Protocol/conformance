@@ -577,6 +577,8 @@ class DynamicFixtureContext:
 
     A customer needs an `email`, a non-blank string. Its optional `headers`
     must be an object of header names and values, each a non-blank string.
+    Its optional `addresses` must be a list of address objects, each carrying
+    at least one non-`id`, non-null field so it cannot match vacuously.
     """
     if not isinstance(val, dict):
       return None
@@ -592,6 +594,18 @@ class DynamicFixtureContext:
         and isinstance(value, str)
         and value.strip()
         for name, value in headers.items()
+      )
+    ):
+      return None
+    addresses = val.get("addresses")
+    if addresses is not None and not (
+      isinstance(addresses, list)
+      and all(
+        isinstance(addr, dict)
+        and any(
+          field != "id" and value is not None for field, value in addr.items()
+        )
+        for addr in addresses
       )
     ):
       return None
@@ -628,7 +642,9 @@ class DynamicFixtureContext:
       amount = float(val)
     except (ValueError, OverflowError):
       return None
-    if not math.isfinite(amount) or amount < 0:
+    if (
+      not math.isfinite(amount) or not math.isfinite(amount * 100) or amount < 0
+    ):
       return None
     return int(round(amount * 100))
 
