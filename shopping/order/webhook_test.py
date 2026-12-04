@@ -158,12 +158,12 @@ class WebhookTest(ShoppingIntegrationTestBase):
       headers=headers,
     )
     if ship_response.status_code == 403:
-      self.skipTest(
+      self.skip_environment(
         "simulation secret rejected (/testing/simulate-shipping -> 403); "
         "configure --simulation_secret to match the server under test"
       )
     if ship_response.status_code in (404, 405):
-      self.skipTest(
+      self.skip_not_exercised(
         "server exposes no webhook simulation path "
         f"(/testing/simulate-shipping -> {ship_response.status_code}); "
         "cannot trigger an order update"
@@ -208,17 +208,16 @@ class WebhookTest(ShoppingIntegrationTestBase):
     )
 
   @scenario(
-    "the store offers its known customer's stored addresses (fixtures) as "
-    "destinations, and the order event's expectation carries the one "
-    "selected; no rule requires either"
+    "the store offers its known, user-authenticated customer's stored "
+    "addresses (fixtures) as destinations, and the order event's "
+    "expectation carries the one selected; no rule requires either"
   )
   def test_webhook_order_address_known_customer(self) -> None:
     """Test that webhook contains correct address for known customer/address."""
-    customer = self.fixture_ctx.get_known_customer()
-    if not customer or not customer.get("addresses"):
-      self.skipTest(
-        "No known customer with stored addresses configured in fixtures."
-      )
+    customer = self.require_trigger("known_customer")
+    self.act_as(customer)
+    if not customer.get("addresses"):
+      self.skip_no_trigger("known_customer with stored addresses")
     buyer_info = {
       "fullName": customer.get("full_name", ""),
       "email": customer["email"],
@@ -335,9 +334,9 @@ class WebhookTest(ShoppingIntegrationTestBase):
   )
   def test_webhook_order_address_new_address(self) -> None:
     """Test that webhook contains correct address when a new one is provided."""
-    customer = self.fixture_ctx.get_known_customer()
-    if not customer:
-      self.skipTest("No known customer configured in fixtures.")
+    customer = self.require_trigger("known_customer")
+    # The address is the platform's own, so nothing stored is expected back.
+    self.act_as(customer, expects_stored_state=False)
     buyer_info = {
       "fullName": customer.get("full_name", ""),
       "email": customer["email"],

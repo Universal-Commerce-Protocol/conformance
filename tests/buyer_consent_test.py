@@ -22,6 +22,7 @@ import json
 import unittest
 from unittest import mock
 
+from framework.outcomes import NOT_EXERCISED, skip_category
 import httpx
 from shopping.base import DynamicFixtureContext
 
@@ -177,8 +178,10 @@ class BuyerConsentTest(unittest.TestCase):
     """A checkout with no consent options skips the check."""
     business = MockBusiness()
     business.consent = {}
-    with self.assertRaises(unittest.SkipTest):
+    with self.assertRaises(unittest.SkipTest) as raised:
       self.run_check(business)
+    category, _ = skip_category(str(raised.exception))
+    self.assertEqual(category, NOT_EXERCISED)
 
   def test_fails_for_segments_that_are_not_an_object(self):
     """Segments that are present but not an object fail."""

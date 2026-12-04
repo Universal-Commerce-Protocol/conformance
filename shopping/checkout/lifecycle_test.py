@@ -15,12 +15,15 @@
 """Checkout Lifecycle tests for the UCP SDK Server."""
 
 import contextlib
+from unittest import mock
+
 from absl.testing import absltest
 from framework.decorators import (
   no_rule,
   requires_capability,
   spec_assert,
 )
+import httpx
 from shopping.base import (
   completion_problem,
   error_messages,
@@ -291,6 +294,62 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     self.assertTrue(
       completed_checkout.order.permalink_url,
       "order.permalink_url missing",
+    )
+
+  @no_rule(
+    "checkout/index.md, Get Checkout and Complete Checkout: the Business "
+    "exposes the latest checkout state and a synchronously completed "
+    "checkout includes the placed order. Both are described without an "
+    "RFC 2119 keyword."
+  )
+  def test_get_checkout_after_lost_complete_response(self) -> None:
+    """Verify the Business exposes the placed order through Get Checkout."""
+    if self.ucp_version < "2026-08-25":
+      self.skipTest("Lost-response fixture requires UCP 2026-08-25 or later")
+
+    checkout_data = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
+    checkout_id = checkout_data["id"]
+    checkout_url = self.get_shopping_url(f"/checkout-sessions/{checkout_id}")
+    discarded: list[httpx.Response] = []
+
+    def discard_complete_response(response: httpx.Response) -> None:
+      # Simulate response loss at the test-client boundary. The test keeps
+      # the Business's response to compare its order ID with the later Get.
+      response.read()
+      discarded.append(response)
+      raise httpx.ReadError(
+        "simulated loss of Complete response", request=response.request
+      )
+
+    hooks = self.client.event_hooks
+    with (
+      mock.patch.dict(
+        hooks, response=[*hooks["response"], discard_complete_response]
+      ),
+      self.assertRaisesRegex(httpx.ReadError, "simulated loss of Complete"),
+    ):
+      self.attempt_complete_checkout(checkout_id)
+
+    recovered = self.client.get(checkout_url, headers=self.get_headers())
+
+    self.assertLen(discarded, 1)
+    original_response = discarded[0]
+    self.assert_response_status(original_response, 200)
+    original = original_response.json()
+    if original.get("status") == "complete_in_progress":
+      self.skipTest("This fixture requires synchronous Complete Checkout")
+    self.assertEqual(original.get("status"), "completed")
+    original_order_id = (original.get("order") or {}).get("id")
+    self.assertTrue(original_order_id, "Complete response is missing order.id")
+
+    self.assert_response_status(recovered, 200)
+    checkout_data = recovered.json()
+    self.assertEqual(checkout_data.get("id"), checkout_id)
+    self.assertEqual(checkout_data.get("status"), "completed")
+    self.assertEqual(
+      (checkout_data.get("order") or {}).get("id"),
+      original_order_id,
+      "Get Checkout did not recover the original order ID",
     )
 
   @no_rule(

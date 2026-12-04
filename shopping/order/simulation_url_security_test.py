@@ -60,13 +60,13 @@ class SecurityTest(ShoppingIntegrationTestBase):
       order_id, self._with_secret(FLAGS.simulation_secret)
     )
     if probe.status_code in (404, 405):
-      self.skipTest(
+      self.skip_not_exercised(
         "server exposes no webhook simulation path "
         f"(/testing/simulate-shipping -> {probe.status_code}); "
         "cannot exercise simulation security controls"
       )
     if probe.status_code == 403:
-      self.skipTest(
+      self.skip_environment(
         "simulation secret rejected (/testing/simulate-shipping -> 403); "
         "configure --simulation_secret to match the server under test"
       )
