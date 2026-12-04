@@ -15,8 +15,10 @@
 """Offline coverage for the lost Complete Checkout response scenario."""
 
 import unittest
+from unittest import mock
 
 import httpx
+from shopping import base
 from shopping.checkout import lifecycle_test
 from tests import strict_store
 
@@ -56,6 +58,20 @@ class CheckoutRecoveryTest(unittest.TestCase):
       unittest.SkipTest, "requires synchronous Complete Checkout"
     ):
       self._run_recovery(strict_store.StrictStore(async_completion=True))
+
+  def test_reports_business_error_from_incomplete_completion(self) -> None:
+    """An incomplete Complete response explains the business refusal."""
+    payment = base.get_valid_payment_payload()
+    payment["payment"]["instruments"][0]["credential"]["token"] = "fail_token"
+    with mock.patch.object(
+      base, "get_valid_payment_payload", return_value=payment
+    ):
+      failure = strict_store.failure(
+        self._run_recovery, strict_store.StrictStore()
+      )
+    self.assertIn(
+      "payment_declined at $.payment: The card was declined.", failure
+    )
 
   def test_rejects_mismatched_order_id(self) -> None:
     """Changing only the Get Checkout order ID fails the lifecycle case."""

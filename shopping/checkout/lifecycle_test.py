@@ -338,7 +338,9 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     original = original_response.json()
     if original.get("status") == "complete_in_progress":
       self.skipTest("This fixture requires synchronous Complete Checkout")
-    self.assertEqual(original.get("status"), "completed")
+    self.assertEqual(
+      original.get("status"), "completed", msg=completion_problem(original)
+    )
     original_order_id = (original.get("order") or {}).get("id")
     self.assertTrue(original_order_id, "Complete response is missing order.id")
 
