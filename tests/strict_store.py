@@ -34,7 +34,10 @@ what the spec allows. This store does otherwise:
 * it offers a buyer it knows their saved addresses as destinations only on
   a request that carries that buyer's bearer token, as identity linking
   requires of a business from 2026-08-25 (the sample server goes by the
-  buyer's email alone, which ``stored_state="email"`` reproduces).
+  buyer's email alone, which ``stored_state="email"`` reproduces);
+* it updates an order through an admin route of its own,
+  ``POST /admin/orders/{id}/update`` with an ``X-Admin-Secret`` header, and
+  keeps the order events it would deliver in ``StrictStore.deliveries``.
 
 It serves ``httpx`` through a ``MockTransport``, so a test drives the suite's
 own helpers against it without a socket. ``StrictStore.requests`` keeps
@@ -49,10 +52,17 @@ import json
 from typing import Any
 import unittest
 
+from framework.outcomes import skip_category
 import httpx
 from shopping import base
 
-ENDPOINT = "https://store.example/ucp"
+ORIGIN = "https://store.example"
+ENDPOINT = f"{ORIGIN}/ucp"
+# The request that updates an order, as a fixture file would declare it.
+ORDER_UPDATE_REQUEST = {
+  "url": "/admin/orders/{order_id}/update",
+  "headers": {"X-Admin-Secret": "{simulation_secret}"},
+}
 
 _OPTIONS = [
   {
@@ -103,9 +113,22 @@ def wired(
   test.fixture_ctx = base.DynamicFixtureContext(
     {"test_fixtures": fixtures or {}}
   )
-  # The poll for async completion waits for real time otherwise.
+  # The polls for a completion and for an order update wait for real time
+  # otherwise.
   test.COMPLETION_POLL_SECONDS = 0
+  test.ORDER_UPDATE_POLL_SECONDS = 0
   return test
+
+
+def skipped(
+  function: Callable[..., Any], *arguments: Any, **options: Any
+) -> tuple[str, str]:
+  """Call what must skip the test; return the skip's category and detail."""
+  try:
+    function(*arguments, **options)
+  except unittest.SkipTest as skip:
+    return skip_category(str(skip))
+  raise AssertionError("the call did not skip the test")
 
 
 def failure(
@@ -141,6 +164,10 @@ class StrictStore:
     discount_fault: str | None = None,
     customers: dict[str, dict[str, Any]] | None = None,
     stored_state: str = "authenticated",
+    order_update: str | None = None,
+    update_secret: str | None = "admin-secret",
+    update_refusal: int = 403,
+    update_delivery: str = "full",
   ) -> None:
     """Configure the store.
 
@@ -171,6 +198,19 @@ class StrictStore:
         "authenticated": only on a request with `Authorization: Bearer`
         and the buyer's token. "email": on any request that names the
         buyer's email, as the sample server does.
+      order_update: What `POST /admin/orders/{id}/update` does to an order.
+        None: the store has no such route (404). "ship": a `shipped`
+        fulfillment event is added. "refund": an adjustment is added, and
+        nothing ships. "nothing": the request is accepted and the order
+        stays as it was.
+      update_secret: The `X-Admin-Secret` the route takes. None for a
+        store that takes any caller.
+      update_refusal: The status it answers without that secret: 403, 401,
+        or 404 for a store that reveals nothing to other callers.
+      update_delivery: The order event the store delivers after an update.
+        "full": the order as it now is. "stale": the order as it was.
+        "delta": the order's id and the member that changed. "none": no
+        delivery at all.
 
     """
     self.needs_buyer = needs_buyer
@@ -182,8 +222,15 @@ class StrictStore:
     self.discount_fault = discount_fault
     self.customers = customers or {}
     self.stored_state = stored_state
+    self.order_update = order_update
+    self.update_secret = update_secret
+    self.update_refusal = update_refusal
+    self.update_delivery = update_delivery
     self.checkouts: dict[str, dict[str, Any]] = {}
+    self.orders: dict[str, dict[str, Any]] = {}
     self.requests: list[httpx.Request] = []
+    # The order events the store delivers, as a webhook receiver holds them.
+    self.deliveries: list[dict[str, Any]] = []
     self._pending: set[str] = set()
     self._counter = 0
     # The Authorization header of the request being answered.
@@ -192,8 +239,14 @@ class StrictStore:
   # -- httpx plumbing -------------------------------------------------------
 
   def client(self) -> httpx.Client:
-    """Return a client whose every request lands in this store."""
-    return httpx.Client(transport=httpx.MockTransport(self.handle))
+    """Return a client whose every request lands in this store.
+
+    A path without a host is on the store's own address, as a path is on
+    --server_url in a run.
+    """
+    return httpx.Client(
+      base_url=ORIGIN, transport=httpx.MockTransport(self.handle)
+    )
 
   def handle(self, request: httpx.Request) -> httpx.Response:
     """Route one request."""
@@ -201,6 +254,13 @@ class StrictStore:
     self._authorization = request.headers.get("authorization")
     path = request.url.path
     body = json.loads(request.content) if request.content else {}
+    admin = path.strip("/").split("/")
+    if len(admin) == 4 and admin[:2] == ["admin", "orders"]:
+      if admin[3] != "update" or self.order_update is None:
+        return httpx.Response(404, json={"detail": f"no route {path}"})
+      if request.method != "POST":
+        return httpx.Response(405, json={"detail": "Method Not Allowed"})
+      return self._update_order(admin[2], request.headers)
     prefix = httpx.URL(ENDPOINT).path
     assert path.startswith(prefix), path
     route = path[len(prefix) :].strip("/").split("/")
@@ -223,6 +283,8 @@ class StrictStore:
         return self._complete(checkout, body)
       if route[2] == "cancel" and request.method == "POST":
         return self._cancel(checkout)
+    if len(route) == 2 and route[0] == "orders":
+      return self._order(request.method, route[1])
     return httpx.Response(404, json={"detail": f"no route {path}"})
 
     # -- what the store does ------------------------------------------------
@@ -230,6 +292,69 @@ class StrictStore:
   def _new_id(self, prefix: str) -> str:
     self._counter += 1
     return f"{prefix}_{self._counter}"
+
+  def _order(self, method: str, order_id: str) -> httpx.Response:
+    """Answer Get Order; reject other methods on the order resource."""
+    if method != "GET":
+      return httpx.Response(405, json={"detail": "Method Not Allowed"})
+    if order_id not in self.orders:
+      return httpx.Response(404, json={"detail": "Order not found"})
+    return httpx.Response(200, json=copy.deepcopy(self.orders[order_id]))
+
+  def _update_order(
+    self, order_id: str, headers: httpx.Headers
+  ) -> httpx.Response:
+    """Answer the admin route: update the order, then deliver the event."""
+    if (
+      self.update_secret is not None
+      and headers.get("x-admin-secret") != self.update_secret
+    ):
+      return httpx.Response(self.update_refusal, json={"detail": "Refused"})
+    order = self.orders.get(order_id)
+    if order is None:
+      return httpx.Response(404, json={"detail": "Order not found"})
+    before = copy.deepcopy(order)
+    changed = None
+    if self.order_update == "ship":
+      changed = "fulfillment"
+      order["fulfillment"]["events"].append(
+        {
+          "id": self._new_id("evt"),
+          "occurred_at": "2026-11-18T10:00:00Z",
+          "type": "shipped",
+          "line_items": [
+            {"id": li["id"], "quantity": li["quantity"]["total"]}
+            for li in order["line_items"]
+          ],
+        }
+      )
+      for li in order["line_items"]:
+        li["quantity"]["fulfilled"] = li["quantity"]["total"]
+        li["status"] = "fulfilled"
+    elif self.order_update == "refund":
+      changed = "adjustments"
+      order["adjustments"] = [
+        {
+          "id": self._new_id("adj"),
+          "type": "refund",
+          "occurred_at": "2026-11-18T10:00:00Z",
+          "status": "completed",
+          "totals": [{"type": "total", "amount": -100}],
+        }
+      ]
+    if self.update_delivery == "full":
+      self._deliver(order)
+    elif self.update_delivery == "stale":
+      self._deliver(before)
+    elif self.update_delivery == "delta" and changed:
+      self._deliver({"id": order_id, changed: order[changed]})
+    return httpx.Response(200, json={"status": "accepted"})
+
+  def _deliver(self, order: dict[str, Any]) -> None:
+    """Keep an order event the way the suite's webhook receiver does."""
+    self.deliveries.append(
+      {"payload": copy.deepcopy(order), "headers": {}, "response_status": 200}
+    )
 
   def _create(self, body: dict[str, Any]) -> httpx.Response:
     checkout: dict[str, Any] = {
@@ -342,10 +467,29 @@ class StrictStore:
   def _place(self, checkout: dict[str, Any]) -> None:
     checkout["status"] = "completed"
     checkout["messages"] = []
-    checkout["order"] = {
-      "id": self._new_id("ord"),
-      "permalink_url": f"https://store.example/orders/{checkout['id']}",
+    order_id = self._new_id("ord")
+    permalink_url = f"https://store.example/orders/{checkout['id']}"
+    checkout["order"] = {"id": order_id, "permalink_url": permalink_url}
+    self.orders[order_id] = {
+      "ucp": {"version": "2026-08-25"},
+      "id": order_id,
+      "checkout_id": checkout["id"],
+      "permalink_url": permalink_url,
+      "line_items": [
+        {
+          "id": li["id"],
+          "item": dict(li["item"]),
+          "quantity": {"total": li["quantity"], "fulfilled": 0},
+          "totals": copy.deepcopy(li["totals"]),
+          "status": "processing",
+        }
+        for li in checkout["line_items"]
+      ],
+      "fulfillment": {"expectations": [], "events": []},
+      "currency": checkout["currency"],
+      "totals": copy.deepcopy(checkout["totals"]),
     }
+    self._deliver(self.orders[order_id])
 
   def _apply_fulfillment(
     self, checkout: dict[str, Any], fulfillment: dict[str, Any] | None

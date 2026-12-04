@@ -14,6 +14,7 @@
 
 """Base integration test class decoupled from specific business verticals."""
 
+from collections.abc import Mapping
 import contextlib
 import functools
 import json
@@ -56,6 +57,7 @@ __all__ = [
   "agent_profile_url",
   "flag_value",
   "is_local_url",
+  "merged_headers",
 ]
 
 FLAGS = flags.FLAGS
@@ -83,7 +85,9 @@ _define_flag(
   flags.DEFINE_string,
   "simulation_secret",
   os.getenv("SIMULATION_SECRET", str(uuid.uuid4())),
-  "Secret for simulation endpoints",
+  "Secret that replaces {simulation_secret} in the request the fixtures "
+  "declare for updating an order (order_update_request), such as the "
+  "sample server's simulation secret",
 )
 _define_flag(
   flags.DEFINE_integer,
@@ -178,6 +182,24 @@ def _version_gating_enabled() -> bool:
   """Return whether version gating is enabled via flag or environment."""
   value = flag_value("version_gating")
   return value is None or str(value).strip().lower() != "off"
+
+
+def merged_headers(
+  headers: Mapping[str, str], extra: Mapping[str, str]
+) -> dict[str, str]:
+  """Return headers with more added, each replacing one of the same name.
+
+  Header names are case-insensitive, so `authorization` in `extra` takes
+  the place of an `Authorization` already there instead of riding beside it.
+  """
+  replaced = {name.lower() for name in extra}
+  merged = {
+    name: value
+    for name, value in headers.items()
+    if name.lower() not in replaced
+  }
+  merged.update(extra)
+  return merged
 
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
@@ -656,14 +678,7 @@ class BaseIntegrationTest(absltest.TestCase):
       custom_profile_url=custom_profile_url,
     )
     if self.user_headers:
-      # Header names are case-insensitive: drop what the user's replace.
-      replaced = {name.lower() for name in self.user_headers}
-      headers = {
-        name: value
-        for name, value in headers.items()
-        if name.lower() not in replaced
-      }
-      headers.update(self.user_headers)
+      headers = merged_headers(headers, self.user_headers)
     return headers
 
   def credential_free_headers(self) -> dict[str, str]:
