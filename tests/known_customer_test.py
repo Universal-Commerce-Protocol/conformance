@@ -470,6 +470,25 @@ class ActAsTest(unittest.TestCase):
 
     self.assertEqual(headers["content-type"], "application/vnd.ucp+json")
     self.assertNotIn("Content-Type", headers)
+    # credential_free_headers() restores the default Content-Type instead of
+    # dropping it because user_headers overrode it.
+    bare = probe.credential_free_headers()
+    self.assertEqual(bare["Content-Type"], "application/json")
+    self.assertNotIn("content-type", bare)
+
+  def test_all_destinations_handles_null_root(self):
+    """_all_destinations tolerates explicit null root and null fulfillment."""
+    dest = {"street_address": "1 First St"}
+    self.assertEqual(
+      fulfillment_test.FulfillmentTest._all_destinations({"fulfillment": None}),
+      [],
+    )
+    self.assertEqual(
+      fulfillment_test.FulfillmentTest._all_destinations(
+        {"fulfillment": {"root": None, "methods": [{"destinations": [dest]}]}}
+      ),
+      [dest],
+    )
 
 
 class ServerImplementsTest(unittest.TestCase):

@@ -116,7 +116,7 @@ class CheckoutEscalationTest(ShoppingIntegrationTestBase):
       if body.get("status") == "requires_escalation"
     ]
     if not escalated:
-      self.skipTest(
+      self.skip_not_exercised(
         "the business did not return requires_escalation on this path "
         f"(statuses seen: {[(s, b.get('status')) for s, b in observed]})"
       )

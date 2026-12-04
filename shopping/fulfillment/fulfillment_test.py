@@ -678,8 +678,12 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
   @staticmethod
   def _all_destinations(checkout_json: dict) -> list[dict]:
     """Return every destination of every fulfillment method in a response."""
-    fulfillment = checkout_json.get("fulfillment") or {}
-    methods = fulfillment.get("root", fulfillment).get("methods") or []
+    fulfillment = checkout_json.get("fulfillment")
+    if not isinstance(fulfillment, dict):
+      return []
+    root = fulfillment.get("root")
+    container = root if isinstance(root, dict) else fulfillment
+    methods = container.get("methods") or []
     return [
       destination
       for method in methods

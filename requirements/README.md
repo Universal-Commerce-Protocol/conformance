@@ -170,8 +170,9 @@ pytest:
 
 - **Problems** stop the run: a test with no marker, or an ID that isn't in the
   catalog, was retired, or the review found isn't a rule.
-- **Warnings** don't: a rule this suite can't test, or one outside the
-  capabilities the test requires.
+- **Warnings** don't: a rule this suite can't test, one outside the
+  capabilities the test requires, or a `@spec_assert` marker that mixes rules
+  from different releases.
 
 `--dry-run` runs the check without a server. `--requirements_check=warn`
 (or `--requirements-check=warn`, also accepted by pytest) reports problems

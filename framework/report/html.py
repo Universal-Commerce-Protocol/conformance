@@ -515,7 +515,7 @@ def _html_rules(report: Report, rules: Sequence[Rule], extra: str) -> str:
   Args:
     report: The report.
     rules: The rules.
-    extra: As for `_md_rules`.
+    extra: As for `framework.report.markdown._md_rules`.
 
   Returns:
     The table.
