@@ -1,0 +1,238 @@
+{
+  "id": "pr2_phantom_capture",
+  "title": "A receipted capture with no processor record is a phantom",
+  "test_plan_vector": null,
+  "spec": [
+    "Limits, Movements the Order never reports are invisible to the platform: a refund made at the processor and never reported on the Order cannot be detected from receipts. A business SHOULD compare its receipt chains against its processor's records of captures and refunds: a `succeeded` movement with no mandate-bound receipt is unaccounted-for movement.",
+    "Running Totals: each movement counts once. A later `succeeded` receipt with the same `type` and `event.ref.processing_entry_id` as an earlier `succeeded` receipt in the chain is a follow-up (for example, one that only adds `network_ref`) and does not change the totals again. A second, different receipt for a `seq` already held (see Platform Verification rule 4) is never counted.",
+    "Business Requirements 7: MUST, on a follow-up receipt that only adds `network_ref` to a movement already receipted as `succeeded`, carry that movement's `event.ref.processing_entry_id`. A business that cannot supply a `processing_entry_id` issues the movement as `pending` first and adds `network_ref` on the `succeeded` receipt."
+  ],
+  "signing": "TEST-ONLY P-256 keys derived from fixed labels in common/payments/ap2_receipt_fixtures.py; deterministic ECDSA (RFC 6979). Never use them outside these vectors.",
+  "notes": "The ent_2 capture is receipted but appears in no processor record: the receipt attests movement the processor never executed. The seq 4 receipt is a late network_ref follow-up for ent_1 (same type and processing_entry_id), so ent_1 is matched once, not twice, per Running Totals. The chain verifies cleanly platform-side.",
+  "inputs": {
+    "issuers": {
+      "https://merchant.example/.well-known/ucp": {
+        "keys": [
+          {
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "test_only_2026",
+            "use": "sig",
+            "alg": "ES256",
+            "x": "gyT0sIDrvE1CD7JvEmEoOasWx_dmXhJVi-dOqj4V-Po",
+            "y": "BprggvW48ulKwczERsKtS3NdLc7YdYIfx1nuics9hFA"
+          }
+        ]
+      }
+    },
+    "mandates": [
+      {
+        "credential_token": "test_only_payment_mandate_pr2",
+        "business": "https://merchant.example/.well-known/ucp",
+        "payment_amount": 5400
+      }
+    ],
+    "order": {
+      "id": "order_pr2",
+      "checkout_id": "chk_pr2",
+      "currency": "USD",
+      "line_items": [
+        {
+          "id": "li_1",
+          "totals": [
+            {
+              "type": "subtotal",
+              "amount": 5000
+            },
+            {
+              "type": "total",
+              "amount": 5000
+            }
+          ]
+        }
+      ],
+      "adjustments": [],
+      "totals": [
+        {
+          "type": "subtotal",
+          "amount": 5000
+        },
+        {
+          "type": "tax",
+          "amount": 400
+        },
+        {
+          "type": "total",
+          "amount": 5400
+        }
+      ],
+      "ap2": {
+        "receipts": [
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19wcjIiLCJldmVudCI6eyJhbW91bnQiOjU0MDAsImN1cnJlbmN5IjoiVVNEIiwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTA5VDE0OjUzOjIwWiIsInN0YXR1cyI6InN1Y2NlZWRlZCIsInR5cGUiOiJhdXRob3JpemF0aW9uIn0sImlhdCI6MTc5NDIzNjA2MCwiaXNzIjoiaHR0cHM6Ly9tZXJjaGFudC5leGFtcGxlLy53ZWxsLWtub3duL3VjcCIsIm1hbmRhdGVfcmVmIjoic2hhLTI1Njp3M0tlcUExQ0JxbXAwdmhtdmlxNzdCaG9oSU5mUnpBVXI4LXc4dWg2ZFlZIiwib3JkZXJfaWQiOiJvcmRlcl9wcjIiLCJwcmV2IjpudWxsLCJzZXEiOjEsInRvdGFscyI6eyJhdXRob3JpemVkIjo1NDAwLCJjYXB0dXJlZCI6MCwibWFuZGF0ZWQiOjU0MDAsInJlZnVuZGVkIjowfX0.iXXTuyY2-5236WcT6bp7_YXRi2waoUbU0KcVY63p1FTwh4BHL54Ek5KI1XXL_DnYML-nqIGd1x__T4xm7Veo4Q",
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19wcjIiLCJldmVudCI6eyJhbW91bnQiOjMwMDAsImN1cnJlbmN5IjoiVVNEIiwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTEwVDAyOjAwOjAwWiIsInJlZiI6eyJwcm9jZXNzaW5nX2VudHJ5X2lkIjoiZW50XzEifSwic3RhdHVzIjoic3VjY2VlZGVkIiwidHlwZSI6ImNhcHR1cmUifSwiaWF0IjoxNzk0Mjc2MDYwLCJpc3MiOiJodHRwczovL21lcmNoYW50LmV4YW1wbGUvLndlbGwta25vd24vdWNwIiwibWFuZGF0ZV9yZWYiOiJzaGEtMjU2OnczS2VxQTFDQnFtcDB2aG12aXE3N0Job2hJTmZSekFVcjgtdzh1aDZkWVkiLCJvcmRlcl9pZCI6Im9yZGVyX3ByMiIsInByZXYiOiJzaGEtMjU2OjI0bXp5U2tjNld5aWJNaDlETlYzWXlVRTlnZnMxLTFZMGtIbTNxRXpuQmMiLCJzZXEiOjIsInRvdGFscyI6eyJhdXRob3JpemVkIjo1NDAwLCJjYXB0dXJlZCI6MzAwMCwibWFuZGF0ZWQiOjU0MDAsInJlZnVuZGVkIjowfX0.mN2GeHkWfWLWOKCt8Wm0yUya_F9yqC_mcZ7Yl9OjpFxX5QOGi3rNxlMgY4_Jd8INMWq8YjBd-mmSiYnBWB35Ug",
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19wcjIiLCJldmVudCI6eyJhbW91bnQiOjI0MDAsImN1cnJlbmN5IjoiVVNEIiwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTEyVDAyOjAwOjAwWiIsInJlZiI6eyJwcm9jZXNzaW5nX2VudHJ5X2lkIjoiZW50XzIifSwic3RhdHVzIjoic3VjY2VlZGVkIiwidHlwZSI6ImNhcHR1cmUifSwiaWF0IjoxNzk0NDQ4ODYwLCJpc3MiOiJodHRwczovL21lcmNoYW50LmV4YW1wbGUvLndlbGwta25vd24vdWNwIiwibWFuZGF0ZV9yZWYiOiJzaGEtMjU2OnczS2VxQTFDQnFtcDB2aG12aXE3N0Job2hJTmZSekFVcjgtdzh1aDZkWVkiLCJvcmRlcl9pZCI6Im9yZGVyX3ByMiIsInByZXYiOiJzaGEtMjU2OkpJcGh4aHFBZmQtdDJ4bnJ0eHBKZ1dyOHl3eWdVRWpnU2Nyb2hYX0V2Y2ciLCJzZXEiOjMsInRvdGFscyI6eyJhdXRob3JpemVkIjo1NDAwLCJjYXB0dXJlZCI6NTQwMCwibWFuZGF0ZWQiOjU0MDAsInJlZnVuZGVkIjowfX0.zoVUYjeQp7xA9HqfHw-gvqesOVm-0eSiRQ3NwbWSCdNpHWXhiRe-C3Y7NMekef__BXTAeMFKTejYXH1bXEFxOQ",
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19wcjIiLCJldmVudCI6eyJhbW91bnQiOjMwMDAsImN1cnJlbmN5IjoiVVNEIiwibmV0d29ya19yZWYiOiI3NDAwMDAwMDAwMDAwMDAwMDAwMTA2MyIsIm9jY3VycmVkX2F0IjoiMjAyNi0xMS0xMFQwMjowMDowMFoiLCJyZWYiOnsicHJvY2Vzc2luZ19lbnRyeV9pZCI6ImVudF8xIn0sInN0YXR1cyI6InN1Y2NlZWRlZCIsInR5cGUiOiJjYXB0dXJlIn0sImlhdCI6MTc5NDI3NjA2MCwiaXNzIjoiaHR0cHM6Ly9tZXJjaGFudC5leGFtcGxlLy53ZWxsLWtub3duL3VjcCIsIm1hbmRhdGVfcmVmIjoic2hhLTI1Njp3M0tlcUExQ0JxbXAwdmhtdmlxNzdCaG9oSU5mUnpBVXI4LXc4dWg2ZFlZIiwib3JkZXJfaWQiOiJvcmRlcl9wcjIiLCJwcmV2Ijoic2hhLTI1NjpONFd6YjJNU1VFR0Y5VzluRk1hZ2hPWFlBU05BU3AwcnkxZlBNeXVHWnlFIiwic2VxIjo0LCJ0b3RhbHMiOnsiYXV0aG9yaXplZCI6NTQwMCwiY2FwdHVyZWQiOjU0MDAsIm1hbmRhdGVkIjo1NDAwLCJyZWZ1bmRlZCI6MH19.QmEIH1T39xex2-DpqhcvTiiQlthB_S_n59msshcODgg-mUqKf7gUVySUSYKf7Ls_5jvWTh8937JLAnfVims6ew"
+        ]
+      }
+    },
+    "processor_records": [
+      {
+        "entry_id": "ent_1",
+        "type": "capture",
+        "amount": 3000,
+        "currency": "USD",
+        "status": "succeeded",
+        "occurred_at": "2026-11-10T02:00:00Z"
+      }
+    ]
+  },
+  "decoded_receipts": [
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_pr2",
+        "event": {
+          "amount": 5400,
+          "currency": "USD",
+          "occurred_at": "2026-11-09T14:53:20Z",
+          "status": "succeeded",
+          "type": "authorization"
+        },
+        "iat": 1794236060,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:w3KeqA1CBqmp0vhmviq77BhohINfRzAUr8-w8uh6dYY",
+        "order_id": "order_pr2",
+        "prev": null,
+        "seq": 1,
+        "totals": {
+          "authorized": 5400,
+          "captured": 0,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    },
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_pr2",
+        "event": {
+          "amount": 3000,
+          "currency": "USD",
+          "occurred_at": "2026-11-10T02:00:00Z",
+          "ref": {
+            "processing_entry_id": "ent_1"
+          },
+          "status": "succeeded",
+          "type": "capture"
+        },
+        "iat": 1794276060,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:w3KeqA1CBqmp0vhmviq77BhohINfRzAUr8-w8uh6dYY",
+        "order_id": "order_pr2",
+        "prev": "sha-256:24mzySkc6WyibMh9DNV3YyUE9gfs1-1Y0kHm3qEznBc",
+        "seq": 2,
+        "totals": {
+          "authorized": 5400,
+          "captured": 3000,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    },
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_pr2",
+        "event": {
+          "amount": 2400,
+          "currency": "USD",
+          "occurred_at": "2026-11-12T02:00:00Z",
+          "ref": {
+            "processing_entry_id": "ent_2"
+          },
+          "status": "succeeded",
+          "type": "capture"
+        },
+        "iat": 1794448860,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:w3KeqA1CBqmp0vhmviq77BhohINfRzAUr8-w8uh6dYY",
+        "order_id": "order_pr2",
+        "prev": "sha-256:JIphxhqAfd-t2xnrtxpJgWr8ywygUEjgScrohX_Evcg",
+        "seq": 3,
+        "totals": {
+          "authorized": 5400,
+          "captured": 5400,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    },
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_pr2",
+        "event": {
+          "amount": 3000,
+          "currency": "USD",
+          "network_ref": "74000000000000000001063",
+          "occurred_at": "2026-11-10T02:00:00Z",
+          "ref": {
+            "processing_entry_id": "ent_1"
+          },
+          "status": "succeeded",
+          "type": "capture"
+        },
+        "iat": 1794276060,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:w3KeqA1CBqmp0vhmviq77BhohINfRzAUr8-w8uh6dYY",
+        "order_id": "order_pr2",
+        "prev": "sha-256:N4Wzb2MSUEGF9W9nFMaghOXYASNASp0ry1fPMyuGZyE",
+        "seq": 4,
+        "totals": {
+          "authorized": 5400,
+          "captured": 5400,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    }
+  ],
+  "expected": {
+    "matched": [
+      {
+        "receipt_index": 1,
+        "entry_id": "ent_1",
+        "type": "capture",
+        "amount": 3000,
+        "currency": "USD"
+      }
+    ],
+    "orphans": [],
+    "phantoms": [
+      {
+        "receipt_index": 2,
+        "entry_id": "ent_2",
+        "type": "capture",
+        "amount": 2400,
+        "currency": "USD"
+      }
+    ]
+  }
+}
