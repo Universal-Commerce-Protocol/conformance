@@ -20,6 +20,7 @@ from absl.testing import absltest
 from framework.decorators import (
   no_rule,
   older_version,
+  outside_catalog,
   requires_capability,
   scenario,
   spec_assert,
@@ -233,12 +234,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     When the fulfillment address is updated to the international destination,
     then the option id declared for it in the fixtures is available.
     """
-    dynamic = self.fixture_ctx.get_dynamic_fulfillment()
-    if dynamic is None:
-      self.skipTest(
-        "No dynamic fulfillment cases configured in fixtures "
-        "(test_fixtures.dynamic_fulfillment)."
-      )
+    dynamic = self.require_trigger("dynamic_fulfillment")
 
     response_json = self.create_checkout_session(select_fulfillment=False)
     checkout_obj = checkout.Checkout(**response_json)
@@ -312,8 +308,8 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
 
   @scenario(
-    "an unknown buyer gets no saved addresses filled in; filling in saved "
-    "addresses by buyer email is a store feature no rule covers"
+    "an unknown buyer gets no saved addresses filled in; filling in a "
+    "buyer's saved addresses is a store feature no rule requires"
   )
   def test_unknown_customer_no_address(self) -> None:
     """Test that an unknown customer gets no automatic address injection."""
@@ -350,15 +346,13 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
 
   @scenario(
     "a known buyer with no saved addresses gets none filled in; filling in "
-    "saved addresses is a store feature no rule covers"
+    "a user-authenticated buyer's saved addresses is a store feature no "
+    "rule requires"
   )
   def test_known_customer_no_address(self) -> None:
     """Test that a known customer with no stored address gets no injection."""
-    customer = self.fixture_ctx.get_known_customer_without_address()
-    if not customer:
-      self.skipTest(
-        "No known customer without stored addresses configured in fixtures."
-      )
+    customer = self.require_trigger("known_customer_without_address")
+    self.act_as(customer, key="known_customer_without_address")
     response_json = self.create_checkout_session(
       buyer=self._build_buyer_payload(customer),
       select_fulfillment=False,
@@ -384,16 +378,15 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     self.assertTrue(destinations is None or len(destinations) == 0)
 
   @scenario(
-    "a known buyer's saved addresses are filled in as destinations; filling "
-    "in saved addresses is a store feature no rule covers"
+    "a known, user-authenticated buyer's saved addresses are filled in as "
+    "destinations; filling them in is a store feature no rule requires"
   )
   def test_known_customer_one_address(self) -> None:
     """Test that a known customer's stored addresses get injected."""
-    customer = self.fixture_ctx.get_known_customer()
-    if not customer or not customer.get("addresses"):
-      self.skipTest(
-        "No known customer with stored addresses configured in fixtures."
-      )
+    customer = self.require_trigger("known_customer")
+    self.act_as(customer)
+    if not customer.get("addresses"):
+      self.skip_no_trigger("known_customer with stored addresses")
     stored_addresses = customer["addresses"]
 
     response_json = self.create_checkout_session(
@@ -433,12 +426,11 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
   )
   def test_known_customer_multiple_addresses_selection(self) -> None:
     """Test selecting between multiple addresses for a known customer."""
-    customer = self.fixture_ctx.get_known_customer()
-    stored_addresses = customer.get("addresses", []) if customer else []
+    customer = self.require_trigger("known_customer")
+    self.act_as(customer)
+    stored_addresses = customer.get("addresses", [])
     if len(stored_addresses) < 2:
-      self.skipTest(
-        "Known customer with at least two stored addresses not configured."
-      )
+      self.skip_no_trigger("known_customer with at least two stored addresses")
 
     response_json = self.create_checkout_session(
       buyer=self._build_buyer_payload(customer),
@@ -520,9 +512,9 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
   )
   def test_known_customer_new_address(self) -> None:
     """Test that providing a new address works for a known customer."""
-    customer = self.fixture_ctx.get_known_customer()
-    if not customer:
-      self.skipTest("No known customer configured in fixtures.")
+    customer = self.require_trigger("known_customer")
+    # The address is the platform's own, so nothing stored is expected back.
+    self.act_as(customer, expects_stored_state=False)
 
     response_json = self.create_checkout_session(
       buyer=self._build_buyer_payload(customer)
@@ -545,7 +537,10 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
       self._address_matches(new_address, stored)
       for stored in customer.get("addresses", [])
     ):
-      self.skipTest("Configured test destination duplicates a stored address.")
+      self.skip_no_trigger(
+        "a shipping_locations.domestic_destination that is not one of "
+        "known_customer's stored addresses"
+      )
 
     fulfillment_payload = {
       "methods": [
@@ -597,8 +592,9 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
 
   @scenario(
-    "resubmitted saved-address content comes back under its existing ID, "
-    "a store feature (address de-duplication) that no rule covers"
+    "a user-authenticated buyer's resubmitted saved-address content comes "
+    "back under its existing ID, a store feature (address de-duplication) "
+    "that no rule covers"
   )
   def test_known_user_existing_address_reuse(self) -> None:
     """Test that an existing address is reused (same ID returned).
@@ -607,11 +603,10 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     When an update provides an address matching an existing one (content-wise),
     Then the server should reuse the existing address ID.
     """
-    customer = self.fixture_ctx.get_known_customer()
-    if not customer or not customer.get("addresses"):
-      self.skipTest(
-        "No known customer with stored addresses configured in fixtures."
-      )
+    customer = self.require_trigger("known_customer")
+    self.act_as(customer)
+    if not customer.get("addresses"):
+      self.skip_no_trigger("known_customer with stored addresses")
     stored_address = customer["addresses"][0]
 
     response_json = self.create_checkout_session(
@@ -680,16 +675,110 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
       "Resubmitted stored address was not reused under its existing id",
     )
 
+  @staticmethod
+  def _all_destinations(checkout_json: dict) -> list[dict]:
+    """Return every destination of every fulfillment method in a response."""
+    fulfillment = checkout_json.get("fulfillment") or {}
+    methods = fulfillment.get("root", fulfillment).get("methods") or []
+    return [
+      destination
+      for method in methods
+      if isinstance(method, dict)
+      for destination in method.get("destinations") or []
+      if isinstance(destination, dict)
+    ]
+
+  @outside_catalog(
+    "common/identity-linking/index.md, Business-Populated Response Values "
+    "(a page the catalog doesn't cover): 'Businesses MUST NOT return "
+    "stored user-specific state unless the request is user-authenticated "
+    "and authorized for the operation'"
+  )
+  def test_saved_addresses_need_a_user_authenticated_request(self) -> None:
+    """Test that an email alone brings back none of a buyer's saved addresses.
+
+    Given a known customer the business stores addresses for,
+    When a checkout names that customer's email on requests that carry no
+    user credentials,
+    Then none of the stored addresses is offered as a destination.
+
+    The rule is stated from 2026-08-25, so the release is checked first: an
+    older server is not applicable whatever its fixtures declare. The
+    requests carry what every request of the suite carries, the platform's
+    own credentials among it; the customer's `headers` are what would make
+    them user-authenticated, and they are left out. A business that gates
+    checkout on user authentication may refuse an unauthenticated create or
+    update with 401 or 403, which also satisfies the rule.
+    """
+    self.skip_unless_server_implements(
+      self.STORED_STATE_NEEDS_USER_AUTH_SINCE,
+      "dev.ucp.shopping.checkout",
+      what="that stored user state needs a user-authenticated request",
+    )
+    customer = self.require_trigger("known_customer")
+    stored_addresses = customer.get("addresses") or []
+    if not stored_addresses:
+      self.skip_no_trigger("known_customer with stored addresses")
+
+    create_payload = self.create_checkout_payload(
+      buyer=self._build_buyer_payload(customer),
+      include_fulfillment=False,
+    )
+    create_response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=create_payload.model_dump(
+        mode="json", by_alias=True, exclude_none=True
+      ),
+      headers=self.get_headers(),
+    )
+    if create_response.status_code in (401, 403):
+      return
+    self.assert_response_status(create_response, [200, 201])
+    response_json = create_response.json()
+    offered = self._all_destinations(response_json)
+    checkout_obj = checkout.Checkout(**response_json)
+
+    # The update that makes a business fill in a buyer's addresses.
+    update_response = self.client.put(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_obj.id}"),
+      json=self.checkout_update_payload(
+        checkout_obj,
+        fulfillment={
+          "methods": [
+            {
+              "id": "method_1",
+              "type": "shipping",
+              "line_item_ids": [checkout_obj.line_items[0].id],
+            }
+          ]
+        },
+      ),
+      headers=self.get_headers(),
+    )
+    if update_response.status_code not in (401, 403):
+      self.assert_response_status(update_response, 200)
+      offered += self._all_destinations(update_response.json())
+
+    returned = [
+      address
+      for address in stored_addresses
+      if self._find_matching_destination(offered, address) is not None
+    ]
+    self.assertFalse(
+      returned,
+      "The business offered the buyer's stored addresses to a request that "
+      f"names the buyer by email and is not user-authenticated: {returned} "
+      "(identity-linking, Business-Populated Response Values: a business "
+      "MUST NOT return stored user-specific state unless the request is "
+      "user-authenticated and authorized for the operation)",
+    )
+
   @scenario(
     "a zero-cost option above the store's free-shipping threshold (fixtures)"
   )
   def test_free_shipping_on_expensive_order(self) -> None:
     """Test that free shipping is offered above the configured threshold."""
-    threshold = self.fixture_ctx.get_free_shipping_min_subtotal()
-    if threshold is None:
-      self.skipTest(
-        "No free-shipping subtotal threshold configured in fixtures."
-      )
+    threshold = self.require_trigger("free_shipping_min_subtotal")
 
     # Order enough items to push the subtotal strictly above the threshold.
     price = self.fixture_ctx.get_test_price()
@@ -737,11 +826,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
   @scenario("a zero-cost option for the store's free-shipping item (fixtures)")
   def test_free_shipping_for_specific_item(self) -> None:
     """Test that free shipping is offered for eligible items."""
-    eligible_sku = self.fixture_ctx.get_free_shipping_item_sku()
-    if eligible_sku is None:
-      self.skipTest(
-        "No free-shipping-eligible item SKU configured in fixtures."
-      )
+    eligible_sku = self.require_trigger("free_shipping_item_sku")
 
     response_json = self.create_checkout_session(item_id=eligible_sku)
     checkout_obj = checkout.Checkout(**response_json)
