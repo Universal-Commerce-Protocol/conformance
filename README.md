@@ -295,11 +295,11 @@ NOTE: These instructions assume the `samples`, `python-sdk`, and `conformance` r
 
 ### Prerequisites
 
-Clone the sample server and SDK next to this repository, then sync both environments:
+Clone the sample server and SDK next to this repository, then sync both environments. Clone the SDK at the tag the suite is tested against, the `ref` of the "Check out SDK repo" step in `.github/workflows/conformance-tests.yml`; the SDK's `main` branch can be ahead of the suite.
 
 ```bash
 git clone https://github.com/Universal-Commerce-Protocol/samples.git ../samples
-git clone https://github.com/Universal-Commerce-Protocol/python-sdk.git ../python-sdk
+git clone --branch v2026-04-08-6 https://github.com/Universal-Commerce-Protocol/python-sdk.git ../python-sdk
 uv sync
 uv sync --directory ../samples/rest/python/server/
 ```
