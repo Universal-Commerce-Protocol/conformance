@@ -38,6 +38,7 @@ from framework.base_test import (
   redact_secrets,
 )
 from framework.decorators import requires_capability
+from framework.outcomes import CAPABILITY, skip_reason
 import httpx
 from ucp_sdk.models.schemas import payment_handler
 from ucp_sdk.models.schemas.shopping import checkout as f_models
@@ -503,6 +504,250 @@ def _differences(
   return []
 
 
+def _is_reverse_domain_name(value: Any) -> bool:
+  """Return whether `value` is a reverse-domain identifier string."""
+  if not isinstance(value, str):
+    return False
+  stripped = value.strip()
+  if not stripped or stripped != value or any(ch.isspace() for ch in stripped):
+    return False
+  parts = stripped.split(".")
+  return len(parts) >= 2 and all(parts)
+
+
+def line_item_bag(entity: dict[str, Any]) -> list[tuple[Any, int]]:
+  """Return the quantity per item id, summed across top-level lines.
+
+  Carts and checkouts assign their own line IDs, may split the same item
+  across multiple lines, and may expand bundle children (`parent_id`) only
+  at checkout, so quantities are summed per item id and child lines are
+  left out.
+  """
+  totals: dict[Any, int] = {}
+  for line in entity.get("line_items") or []:
+    if not isinstance(line, dict) or line.get("parent_id"):
+      continue
+    item = line.get("item")
+    item_id = item.get("id") if isinstance(item, dict) else None
+    quantity = line.get("quantity")
+    totals[item_id] = totals.get(item_id, 0) + (
+      quantity
+      if isinstance(quantity, int) and not isinstance(quantity, bool)
+      else 0
+    )
+  return sorted(
+    totals.items(), key=lambda pair: (pair[0] is None, str(pair[0]))
+  )
+
+
+def outstanding_actions_problems(
+  body: Any, where: str = "response"
+) -> list[str]:
+  """Return problems when `body.actions` does not hold a valid Action."""
+  if not isinstance(body, dict):
+    return [f"{where} must be a JSON object, got {type(body).__name__}"]
+  actions = body.get("actions")
+  if not isinstance(actions, dict) or not actions:
+    return [
+      f"{where}.actions: expected a non-empty map of reverse-domain Action "
+      f"types to instance arrays, got {actions!r}"
+    ]
+
+  problems: list[str] = []
+  seen_ids: set[str] = set()
+  for action_type, instances in actions.items():
+    if not _is_reverse_domain_name(action_type):
+      problems.append(
+        f"{where}.actions[{action_type!r}]: Action type key must be a "
+        f"reverse-domain name"
+      )
+    if not isinstance(instances, list) or not instances:
+      problems.append(
+        f"{where}.actions[{action_type!r}]: must be a non-empty array of "
+        f"Action instances, got {instances!r}"
+      )
+      continue
+    for idx, inst in enumerate(instances):
+      label = f"{where}.actions[{action_type!r}][{idx}]"
+      if not isinstance(inst, dict):
+        problems.append(f"{label}: must be a JSON object, got {inst!r}")
+        continue
+      inst_id = inst.get("id")
+      if inst_id is not None:
+        if not isinstance(inst_id, str) or not inst_id.strip():
+          problems.append(
+            f"{label}.id: must be a non-empty string, got {inst_id!r}"
+          )
+        elif inst_id in seen_ids:
+          problems.append(
+            f"{label}.id: duplicate Action instance id {inst_id!r} in response"
+          )
+        else:
+          seen_ids.add(inst_id)
+  return problems
+
+
+def cart_action_non_blocking_problems(
+  before_cart: Any,
+  after_cart: Any,
+  expected_bag: list[tuple[Any, int]],
+  where: str = "PUT /carts/{id}",
+) -> list[str]:
+  """Return problems for `CART-0010` when updating a cart with an Action.
+
+  Checks:
+  - `REQ-SHOPPING-CART-0010`: the Business MUST NOT treat an outstanding Action
+    as a reason to reject an unrelated cart operation.
+  """
+  problems = outstanding_actions_problems(before_cart, where="initial cart")
+  if not isinstance(after_cart, dict):
+    problems.append(
+      f"{where} must return a JSON object, got {type(after_cart).__name__} "
+      f"(CART-0010)"
+    )
+    return problems
+
+  if isinstance(before_cart, dict) and after_cart.get("id") != before_cart.get(
+    "id"
+  ):
+    problems.append(
+      f"{where}.id: expected {before_cart.get('id')!r}, got "
+      f"{after_cart.get('id')!r} (CART-0010)"
+    )
+
+  actual_bag = line_item_bag(after_cart)
+  expected_sorted = sorted(
+    expected_bag, key=lambda pair: (pair[0] is None, str(pair[0]))
+  )
+  if actual_bag != expected_sorted:
+    problems.append(
+      f"{where}.line_items: unrelated cart update was not applied while an "
+      f"Action was outstanding; expected items {expected_sorted!r}, got "
+      f"{actual_bag!r} (CART-0010)"
+    )
+
+  error_msgs = [
+    m
+    for m in (after_cart.get("messages") or [])
+    if isinstance(m, dict) and m.get("type") == "error"
+  ]
+  if error_msgs:
+    problems.append(
+      f"{where}.messages: MUST NOT reject an unrelated cart operation because "
+      f"of an outstanding Action, got error messages {error_msgs!r} (CART-0010)"
+    )
+
+  return problems
+
+
+def embedded_entry(entries: Any) -> dict[str, Any] | None:
+  """Return the embedded (`transport == 'embedded'`) service entry, if any."""
+  items = entries if isinstance(entries, list) else [entries]
+  return next(
+    (
+      item
+      for item in items
+      if isinstance(item, dict) and item.get("transport") == "embedded"
+    ),
+    None,
+  )
+
+
+def advertises_embedded_shopping(profile_or_body: Any) -> bool:
+  """Return whether a `UcpProfile` or UCP JSON dict advertises `embedded`."""
+  if profile_or_body is None:
+    return False
+  services = getattr(profile_or_body, "services", None)
+  if isinstance(services, dict):
+    return embedded_entry(services.get("dev.ucp.shopping", [])) is not None
+  if isinstance(profile_or_body, dict):
+    ucp_section = (
+      profile_or_body.get("ucp")
+      if isinstance(profile_or_body.get("ucp"), dict)
+      else profile_or_body
+    )
+    svc_map = ucp_section.get("services")
+    if isinstance(svc_map, dict):
+      return embedded_entry(svc_map.get("dev.ucp.shopping", [])) is not None
+  return False
+
+
+def embedded_service_binding_problems(
+  response_body: Any,
+  *,
+  rule_id: str = "CART-0030",
+  where: str = "response",
+) -> list[str]:
+  """Check that a Cart/Checkout response carries an embedded `config.delegate`.
+
+  Per `cart/embedded.md` (`REQ-SHOPPING-CART-0030`) and `checkout/embedded.md`
+  (`REQ-SHOPPING-CHECKOUT-0152`):
+  - Businesses MUST include an embedded service binding
+    (`transport: "embedded"`) with `config.delegate` in cart/checkout
+    responses to indicate embedded availability and allowed delegations for a
+    specific session.
+  """
+  if not isinstance(response_body, dict):
+    return [f"{where}: response is not a JSON object ({rule_id})"]
+
+  ucp_meta = response_body.get("ucp")
+  if not isinstance(ucp_meta, dict):
+    return [
+      f"{where}.ucp: missing or not a JSON object: {ucp_meta!r} ({rule_id})"
+    ]
+
+  services = ucp_meta.get("services")
+  if not isinstance(services, dict):
+    return [
+      f"{where}.ucp.services: expected object containing 'dev.ucp.shopping' "
+      f"embedded binding, got {services!r} ({rule_id})"
+    ]
+
+  shopping_entries = services.get("dev.ucp.shopping")
+  items = (
+    shopping_entries
+    if isinstance(shopping_entries, list)
+    else ([shopping_entries] if isinstance(shopping_entries, dict) else [])
+  )
+  embedded_entries = [
+    item
+    for item in items
+    if isinstance(item, dict) and item.get("transport") == "embedded"
+  ]
+  if not embedded_entries:
+    return [
+      f"{where}.ucp.services['dev.ucp.shopping']: missing embedded service "
+      f"binding (transport='embedded') with config.delegate ({rule_id})"
+    ]
+
+  problems: list[str] = []
+  for idx, entry in enumerate(embedded_entries):
+    prefix = f"{where}.ucp.services['dev.ucp.shopping'][embedded:{idx}]"
+    version = entry.get("version")
+    if not isinstance(version, str) or not version.strip():
+      problems.append(
+        f"{prefix}.version: expected non-empty version string, got "
+        f"{version!r} ({rule_id})"
+      )
+    config = entry.get("config")
+    if not isinstance(config, dict):
+      problems.append(
+        f"{prefix}.config: expected object with 'delegate' array, got "
+        f"{config!r} ({rule_id})"
+      )
+      continue
+    delegate = config.get("delegate")
+    if not isinstance(delegate, list) or not all(
+      isinstance(d, str) and bool(d.strip()) for d in delegate
+    ):
+      problems.append(
+        f"{prefix}.config.delegate: expected array of delegation strings, got "
+        f"{delegate!r} ({rule_id})"
+      )
+
+  return problems
+
+
 class DynamicFixtureContext:
   """Context for loading dynamic test fixtures from configuration.
 
@@ -524,6 +769,7 @@ class DynamicFixtureContext:
     "free_shipping_min_subtotal": "get_free_shipping_min_subtotal",
     "free_shipping_item_sku": "get_free_shipping_item_sku",
     "dynamic_fulfillment": "get_dynamic_fulfillment",
+    "action_item_sku": "get_action_item_sku",
     "order_update_request": "get_order_update_request",
   }
 
@@ -879,6 +1125,10 @@ class DynamicFixtureContext:
     return DynamicFulfillmentFixture(
       domestic=domestic, international=international
     )
+
+  def get_action_item_sku(self) -> str | None:
+    """Get an item SKU that surfaces an outstanding Action."""
+    return self._non_blank_string(self._get_test_fixture("action_item_sku"))
 
   def get_order_update_request(self) -> OrderUpdateRequestFixture | None:
     """Get the request that makes the server update a completed order.
@@ -2218,3 +2468,168 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
     self.assert_response_status(response, 200)
     return response.json()
+
+  def assert_outstanding_actions(
+    self, body: Any, where: str = "entity"
+  ) -> None:
+    """Assert `body` surfaces at least one outstanding Action in `actions`."""
+    problems = outstanding_actions_problems(body, where=where)
+    self.assertFalse(
+      problems,
+      f"{where} violates outstanding Actions rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def assert_cart_action_non_blocking(
+    self,
+    before_cart: Any,
+    after_cart: Any,
+    *,
+    expected_bag: list[tuple[Any, int]],
+    where: str = "cart update response",
+  ) -> None:
+    """Assert an outstanding Action does not block an unrelated cart update."""
+    problems = cart_action_non_blocking_problems(
+      before_cart, after_cart, expected_bag=expected_bag, where=where
+    )
+    self.assertFalse(
+      problems,
+      f"{where} violates non-blocking Cart Action rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def require_embedded_shopping(self) -> None:
+    """Skip if the server does not advertise the embedded shopping transport."""
+    if self.server_profile is not None and not advertises_embedded_shopping(
+      self.server_profile
+    ):
+      self.skipTest(
+        skip_reason(CAPABILITY, "dev.ucp.shopping (embedded transport)")
+      )
+
+  def assert_embedded_service_binding(
+    self,
+    response_body: Any,
+    *,
+    rule_id: str = "CART-0030",
+    where: str = "response",
+  ) -> None:
+    """Assert `response_body` carries an embedded binding `config.delegate`."""
+    problems = embedded_service_binding_problems(
+      response_body, rule_id=rule_id, where=where
+    )
+    self.assertFalse(
+      problems,
+      f"{where} violates embedded service binding rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  # ── cart capability (cart.md, cart/rest.md) ──────────────────────────────
+
+  def create_cart(
+    self,
+    quantity: int = 1,
+    item_id: str | None = None,
+    buyer: dict[str, Any] | None = None,
+    discounts: dict[str, Any] | None = None,
+    **extra: Any,
+  ) -> dict[str, Any]:
+    """POST /carts with the fixtures' item; return the cart as created.
+
+    Args:
+      quantity: The quantity of the line.
+      item_id: The item to put in the cart; the fixtures' SKU by default.
+      buyer: An optional buyer object (cart.json: optional on create).
+      discounts: An optional discounts object, for a cart extended with
+        the discount extension.
+      **extra: Further top-level request members.
+
+    Returns:
+      The cart entity, as the server returned it.
+
+    """
+    payload: dict[str, Any] = {
+      "line_items": [
+        {
+          "item": {"id": item_id or self.fixture_ctx.get_test_sku()},
+          "quantity": quantity,
+        }
+      ]
+    }
+    if buyer is not None:
+      payload["buyer"] = buyer
+    if discounts is not None:
+      payload["discounts"] = discounts
+    payload.update(extra)
+    response = self.client.post(
+      self.get_shopping_url("/carts"), json=payload, headers=self.get_headers()
+    )
+    self.assert_response_status(response, [200, 201])
+    cart = response.json()
+    self.assertTrue(cart.get("id"), f"the created cart has no id: {cart}")
+    return cart
+
+  def update_cart(
+    self,
+    cart_id: str,
+    line_items: list[dict[str, Any]],
+    **extra: Any,
+  ) -> httpx.Response:
+    """PUT /carts/{id} with full replacement payload; return raw response."""
+    payload: dict[str, Any] = {"id": cart_id, "line_items": line_items}
+    payload.update(extra)
+    return self.client.put(
+      self.get_shopping_url(f"/carts/{cart_id}"),
+      json=payload,
+      headers=self.get_headers(),
+    )
+
+  def get_cart(self, cart_id: str) -> httpx.Response:
+    """GET /carts/{id}; return the raw response."""
+    return self.client.get(
+      self.get_shopping_url(f"/carts/{cart_id}"), headers=self.get_headers()
+    )
+
+  def cancel_cart(self, cart_id: str) -> httpx.Response:
+    """POST /carts/{id}/cancel; return the raw response."""
+    return self.client.post(
+      self.get_shopping_url(f"/carts/{cart_id}/cancel"),
+      headers=self.get_headers(),
+    )
+
+  def convert_cart(self, cart_id: str, **payload: Any) -> dict[str, Any]:
+    """Create a checkout from a cart; return the checkout.
+
+    cart.md (Cart-to-Checkout Conversion): the platform passes `cart_id` in
+    the Create Checkout request, MUST include `line_items` and SHOULD set it
+    to an empty array. Each call sends a fresh Idempotency-Key, so a second
+    conversion is a new request, not a replay.
+
+    Args:
+      cart_id: The cart to convert.
+      **payload: Further request members, such as the overlapping fields a
+        test wants the business to ignore.
+
+    Returns:
+      The checkout entity, as the server returned it.
+
+    """
+    body: dict[str, Any] = {"cart_id": cart_id, "line_items": []}
+    body.update(payload)
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=body,
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response, [200, 201])
+    checkout_data = response.json()
+    self.assertTrue(
+      checkout_data.get("id"),
+      f"the checkout created from cart {cart_id} has no id: {checkout_data}",
+    )
+    return checkout_data
+
+  @staticmethod
+  def line_item_bag(entity: dict[str, Any]) -> list[tuple[Any, int]]:
+    """Return an entity's line items as a sorted bag of (item id, quantity)."""
+    return line_item_bag(entity)

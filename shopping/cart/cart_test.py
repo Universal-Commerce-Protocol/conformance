@@ -14,305 +14,367 @@
 
 """Conformance tests for the cart capability (cart.md).
 
-The suite has no cart coverage today, while the capability defines normative
-business obligations that are observable on the wire. This module asserts the
-ones that are stated as MUST and are not covered elsewhere:
+Builds on conformance PR #108's four assertions with shared cart helpers,
+full-rule coverage for overlapping fields, cancel state, and discount
+continuity, plus non-blocking Cart Actions and embedded service binding
+delegation:
 
-  cart.md "Cart-to-Checkout Conversion"
-                   the business uses the cart contents and ignores overlapping
-                   fields in the checkout payload
-  cart.md "Idempotent conversion"
-                   a second conversion of the same cart returns the existing
-                   incomplete checkout rather than creating a new one
-  cart.md "Cancel Cart"
-                   cancel returns the cart state before deletion
-  discount.md "Cart-to-checkout continuity"
-                   discount codes applied to a cart carry forward to the
-                   checkout the cart converts into
+  * CART-0003 and CART-0004: on conversion the business MUST use the cart
+    contents and MUST ignore overlapping fields in the checkout payload.
+    Checked for the line items and for the buyer, two of the three cart
+    contents the page says initialize the checkout.
+  * CART-0005: a second conversion of a cart whose checkout is still
+    incomplete MUST return that checkout.
+  * CART-0010: an outstanding Action on a cart is non-blocking and MUST NOT
+    prevent unrelated Cart operations such as adding items or updating
+    quantities.
+  * CART-0025: cancel MUST return the cart state before deletion. Compared
+    with Get Cart taken just before, on the state a cart carries: lines,
+    currency, totals, buyer, context and discounts.
+  * CART-0030: when a server advertises an embedded binding on
+    ``dev.ucp.shopping``, cart responses MUST carry that embedded service
+    binding with ``config.delegate``.
+  * DISCOUNT-0003: codes applied to a cart MUST carry forward to the
+    checkout. The checkout has to name the code: in ``discounts.codes``,
+    as an applied discount, or in a ``messages[]`` entry rejecting it (the
+    SHOULD that follows the rule). A lower total alone does not show the
+    code traveled, so it does not count.
 
-Sections are named rather than cited by line, so the references survive
-edits to the specification.
-
-Server-agnostic by construction. Line items are compared by quantity summed
-per item id rather than by server-assigned identifiers; the conversion
-identity check compares checkout ids rather than totals arithmetic; both 200 and
-201 are accepted where the specification does not pin a status; and the discount
-assertion accepts any of the three wire signals a conformant business may use.
-
-Not asserted here, deliberately. The full replacement rule in cart.md
-"Update Cart" binds the platform rather than the business, so it is not a
-business obligation this suite can hold a merchant to. The sentence in
-"Cancel Cart" about subsequent operations returning not_found is a SHOULD, so
-the post-cancel status is not asserted.
+Not asserted: the full replacement rule in "Update Cart" binds the platform
+rather than the business, and "subsequent operations return not_found" after
+cancel is a SHOULD.
 """
 
-import uuid
+from typing import Any
 
 from absl.testing import absltest
-from framework.decorators import partly
-from framework.decorators import requires_capability
-from framework.decorators import spec_assert
+from framework.decorators import requires_capability, spec_assert
 from framework.outcomes import CAPABILITY, skip_reason
-from shopping.base import ShoppingIntegrationTestBase
+from shopping.base import ShoppingIntegrationTestBase, snapshot_differences
 
-_CART_CAPABILITY = "dev.ucp.shopping.cart"
-_DISCOUNT_CAPABILITY = "dev.ucp.shopping.discount"
+_CART = "dev.ucp.shopping.cart"
+_CHECKOUT = "dev.ucp.shopping.checkout"
+_DISCOUNT = "dev.ucp.shopping.discount"
+
+_CART_BUYER = {
+  "first_name": "Cart",
+  "last_name": "Buyer",
+  "email": "cart-buyer@example.com",
+}
+_PAYLOAD_BUYER = {
+  "first_name": "Payload",
+  "last_name": "Buyer",
+  "email": "payload-buyer@example.com",
+}
+
+# The members that make up a cart's state (cart.json), as opposed to the
+# envelope and bookkeeping a response may refresh (ucp, messages, links,
+# continue_url, expires_at).
+_CART_STATE = (
+  "line_items",
+  "currency",
+  "totals",
+  "buyer",
+  "context",
+  "discounts",
+)
 
 
-@requires_capability(_CART_CAPABILITY)
+def _cart_state(cart: dict[str, Any]) -> dict[str, Any]:
+  """Return the members of a cart that describe its state."""
+  return {key: cart.get(key) for key in _CART_STATE}
+
+
+def _discount_total(entity: dict[str, Any]) -> int:
+  """Return the sum of the negative discount entries in totals[]."""
+  return sum(
+    t.get("amount") or 0
+    for t in (entity.get("totals") or [])
+    # discount.md "Impact on Line Items and Totals": a code allocated to
+    # line items appears as `items_discount`, not `discount`.
+    if isinstance(t, dict)
+    and t.get("type") in ("discount", "items_discount")
+    and (t.get("amount") or 0) < 0
+  )
+
+
+def _names_code(entity: dict[str, Any], code: str) -> bool:
+  """Whether a cart or checkout lists the code, submitted or applied."""
+  discounts = entity.get("discounts") or {}
+  wanted = code.casefold()
+  if wanted in [str(c).casefold() for c in discounts.get("codes") or []]:
+    return True
+  return any(
+    str(applied.get("code") or "").casefold() == wanted
+    for applied in discounts.get("applied") or []
+    if isinstance(applied, dict)
+  )
+
+
+def _discount_applied(entity: dict[str, Any], code: str) -> bool:
+  """Whether the discount code visibly took effect on the cart.
+
+  A business may echo an unapplied code in `discounts.codes`, so the code
+  counts as applied when it appears in `discounts.applied`, or when it is
+  named on the cart and produces a negative discount total.
+  """
+  applied = (entity.get("discounts") or {}).get("applied") or []
+  wanted = code.casefold()
+  named_applied = any(
+    str(entry.get("code") or "").casefold() == wanted
+    for entry in applied
+    if isinstance(entry, dict)
+  )
+  return named_applied or (
+    _names_code(entity, code) and _discount_total(entity) < 0
+  )
+
+
+def _message_names_code(entity: dict[str, Any], code: str) -> bool:
+  """Whether a messages[] entry mentions the code, as a rejection would."""
+  wanted = code.casefold()
+  for message in entity.get("messages") or []:
+    if not isinstance(message, dict):
+      continue
+    text = " ".join(
+      str(message.get(key) or "") for key in ("code", "content", "path")
+    )
+    if wanted in text.casefold():
+      return True
+  return False
+
+
+@requires_capability(_CART)
 class CartTest(ShoppingIntegrationTestBase):
   """Cart capability conformance (cart.md).
 
-  `@requires_capability` skips the suite when the business does not advertise
-  Cart, before the mock agent server starts, and accumulates with whatever the
-  base class requires.
+  Validated Paths:
+  - POST /carts
+  - GET /carts/{id}
+  - PUT /carts/{id}
+  - POST /carts/{id}/cancel
+  - POST /checkout-sessions with cart_id
   """
 
-  def setUp(self) -> None:
-    """Resolve the fixture SKU; capability gating belongs to the decorator."""
-    super().setUp()
-    self._sku = self.fixture_ctx.get_test_sku()
-
-  def _advertised_capabilities(self) -> dict:
-    """Return the advertised capability map, keyed by capability name.
-
-    Prefers the profile the framework already fetched, so no second request is
-    made, and falls back to `self.discovery_url` rather than a hardcoded
-    `/.well-known/ucp` so `--discovery_url` is respected.
-    """
-    raw = None
-    if self.server_profile is not None:
-      raw = self.server_profile.raw
-    if raw is None:
-      resp = self.client.get(self.discovery_url)
-      self.assert_response_status(resp, 200)
-      raw = resp.json()
-    ucp = raw.get("ucp", raw)
-    caps = ucp.get("capabilities") or {}
-    if isinstance(caps, dict):
-      return caps
-    return {c.get("name"): c for c in caps if isinstance(c, dict)}
-
-  def _discount_extends_cart(self) -> bool:
-    """Return True if the discount capability declares it extends cart."""
-    entry = self._advertised_capabilities().get(_DISCOUNT_CAPABILITY)
-    if entry is None:
-      return False
-    entries = entry if isinstance(entry, list) else [entry]
-    for item in entries:
-      if not isinstance(item, dict):
-        continue
-      extends = item.get("extends")
-      if extends is None:
-        continue
-      if isinstance(extends, str):
-        extends = [extends]
-      if _CART_CAPABILITY in extends:
-        return True
-    return False
-
-  # ── drivers ────────────────────────────────────────────────────────────
-  def _create_cart(self, quantity: int = 2, **extra) -> dict:
-    """Create a cart holding the configured test item; return the raw dict."""
-    payload = {
-      "line_items": [{"item": {"id": self._sku}, "quantity": quantity}]
-    }
-    payload.update(extra)
-    resp = self.client.post(
-      self.get_shopping_url("/carts"),
-      json=payload,
-      headers=self.get_headers(),
-    )
-    self.assertIn(
-      resp.status_code,
-      (200, 201),
-      f"cart creation failed: {resp.status_code} {resp.text}",
-    )
-    return resp.json()
-
-  def _convert(self, cart_id: str, **extra) -> dict:
-    """Convert a cart into a checkout; return the raw checkout dict."""
-    payload = {"cart_id": cart_id}
-    payload.update(extra)
-    resp = self.client.post(
-      self.get_shopping_url("/checkout-sessions"),
-      json=payload,
-      headers=self.get_headers(idempotency_key=str(uuid.uuid4())),
-    )
-    self.assertIn(
-      resp.status_code,
-      (200, 201),
-      f"cart conversion failed: {resp.status_code} {resp.text}",
-    )
-    return resp.json()
-
-  @staticmethod
-  def _item_bag(raw: dict) -> list:
-    """Return the quantity per item id, summed across however many lines.
-
-    The same contents may be expressed as one line of quantity two or as two
-    lines of quantity one, and a business may expand bundle children only at
-    checkout, so quantities are summed per item id and lines that name a
-    parent are left out. Comparing contents this way still catches a
-    business that takes its quantities from the request payload.
-    """
-    totals: dict = {}
-    for li in raw.get("line_items") or []:
-      if li.get("parent_id"):
-        continue
-      item_id = (li.get("item") or {}).get("id")
-      totals[item_id] = totals.get(item_id, 0) + (li.get("quantity") or 0)
-    return sorted(totals.items())
-
-  # ── cart.md "Cart-to-Checkout Conversion" ──────────────────────────────
+  # ── cart.md, Cart-to-Checkout Conversion ────────────────────────────────
   @spec_assert(
-    "REQ-SHOPPING-CART-0003",  # use the cart contents
-    partly(
-      "REQ-SHOPPING-CART-0004",  # ignore overlapping checkout payload fields
-      "line_items only; buyer and the other fields a cart shares with a "
-      "checkout are not sent",
-    ),
+    "REQ-SHOPPING-CART-0003",  # the business MUST use the cart contents
+    "REQ-SHOPPING-CART-0004",  # MUST ignore overlapping fields in the payload
   )
   def test_conversion_uses_cart_contents_over_payload(self) -> None:
-    """Cart contents win over overlapping fields in the checkout payload."""
-    cart = self._create_cart(quantity=2)
-    conflicting = [{"item": {"id": self._sku}, "quantity": 9}]
+    """The checkout's line items are the cart's, not the payload's.
 
-    checkout = self._convert(cart["id"], line_items=conflicting)
-
+    Given a cart holding two of the item,
+    When Create Checkout is called with its cart_id and a line_items array
+    asking for nine,
+    Then the checkout holds the cart's lines (CART-0003), not the
+    payload's (CART-0004).
+    """
+    cart = self.create_cart(quantity=2)
+    conflicting = [
+      {"item": {"id": self.fixture_ctx.get_test_sku()}, "quantity": 9}
+    ]
+    checkout = self.convert_cart(cart["id"], line_items=conflicting)
     self.assertEqual(
-      self._item_bag(checkout),
-      self._item_bag(cart),
-      "checkout line items must come from the cart, not the request payload",
+      self.line_item_bag(checkout),
+      self.line_item_bag(cart),
+      "the checkout's line items must come from the cart (cart.md: the "
+      "business MUST use the cart contents and MUST ignore overlapping "
+      f"fields in the checkout payload); the payload asked for {conflicting}",
     )
 
-  # ── cart.md "Idempotent conversion" ────────────────────────────────────
   @spec_assert(
-    "REQ-SHOPPING-CART-0005",  # same cart_id returns the existing checkout
+    "REQ-SHOPPING-CART-0003",  # the business MUST use the cart contents
+    "REQ-SHOPPING-CART-0004",  # MUST ignore overlapping fields in the payload
+  )
+  def test_conversion_uses_cart_buyer_over_payload(self) -> None:
+    """The checkout's buyer is the cart's, not the payload's.
+
+    cart.md: the cart contents (line_items, context, buyer) initialize the
+    checkout session. Given a cart created with a buyer, when the
+    conversion request names a different buyer, the checkout carries the
+    cart's. A server whose cart does not keep the buyer it was created
+    with leaves nothing to initialize the checkout with, so the test skips
+    as not exercised (no rule makes a cart keep its buyer).
+    """
+    cart = self.create_cart(buyer=_CART_BUYER)
+    if (cart.get("buyer") or {}).get("email") != _CART_BUYER["email"]:
+      self.skip_not_exercised(
+        "the cart does not carry the buyer it was created with, so there "
+        "is no cart buyer to initialize the checkout with: "
+        f"{cart.get('buyer')!r}"
+      )
+    checkout = self.convert_cart(cart["id"], buyer=_PAYLOAD_BUYER)
+    self.assertEqual(
+      (checkout.get("buyer") or {}).get("email"),
+      _CART_BUYER["email"],
+      "the checkout's buyer must be the cart's (cart.md: the cart contents, "
+      "buyer included, initialize the checkout; overlapping payload fields "
+      f"are ignored); got {checkout.get('buyer')!r}",
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-CART-0005",  # MUST return the existing incomplete checkout
   )
   def test_second_conversion_returns_the_existing_checkout(self) -> None:
-    """A cart with an incomplete checkout converts to that same checkout."""
-    cart = self._create_cart()
+    """Converting a cart twice yields the same incomplete checkout.
 
-    first = self._convert(cart["id"])
-    second = self._convert(cart["id"])
-
+    Given a cart converted once, while that checkout is still incomplete,
+    When Create Checkout is called again with the same cart_id (a new
+    request with its own Idempotency-Key, so not a replay),
+    Then the response is the existing checkout session, not a new one.
+    """
+    cart = self.create_cart()
+    first = self.convert_cart(cart["id"])
+    self.assertNotIn(
+      first.get("status"),
+      ("completed", "canceled"),
+      "precondition: the first conversion must leave an incomplete checkout",
+    )
+    second = self.convert_cart(cart["id"])
     self.assertEqual(
-      second.get("id"),
-      first.get("id"),
-      "a second conversion must return the existing incomplete checkout",
+      second["id"],
+      first["id"],
+      "a second conversion must return the existing checkout (cart.md: if an "
+      "incomplete checkout already exists for the cart_id, the business MUST "
+      "return it rather than creating a new one)",
     )
 
-  # ── cart.md "Cancel Cart" ──────────────────────────────────────────────
+  # ── cart.md, Overview: Actions ───────────────────────────────────────────
   @spec_assert(
-    partly(
-      "REQ-SHOPPING-CART-0025",  # return the cart state before deletion
-      "the id and the quantity per item; totals and the other fields are "
-      "not compared",
-    ),
+    "REQ-SHOPPING-CART-0010",  # Actions MUST NOT block unrelated Cart updates
+  )
+  def test_outstanding_action_does_not_block_unrelated_cart_update(
+    self,
+  ) -> None:
+    """An outstanding Action does not block an unrelated Update Cart call.
+
+    cart.md (Actions): Actions are non-blocking in Cart and MUST NOT prevent
+    unrelated Cart operations such as adding items or updating quantities.
+    """
+    action_sku = self.require_trigger("action_item_sku")
+    cart = self.create_cart(quantity=1, item_id=action_sku)
+    self.assert_outstanding_actions(cart, where="created cart")
+
+    regular_sku = self.fixture_ctx.get_test_sku()
+    if regular_sku != action_sku:
+      updated_lines = [
+        {"item": {"id": action_sku}, "quantity": 1},
+        {"item": {"id": regular_sku}, "quantity": 2},
+      ]
+    else:
+      updated_lines = [{"item": {"id": action_sku}, "quantity": 2}]
+    expected_bag = sorted(
+      (line["item"]["id"], line["quantity"]) for line in updated_lines
+    )
+
+    update_resp = self.update_cart(cart["id"], line_items=updated_lines)
+    self.assert_response_status(update_resp, 200)
+    self.assert_cart_action_non_blocking(
+      cart,
+      update_resp.json(),
+      expected_bag=expected_bag,
+      where="PUT /carts/{id} with outstanding Action",
+    )
+
+  # ── cart.md, Operations: Cancel Cart ─────────────────────────────────────
+  @spec_assert(
+    "REQ-SHOPPING-CART-0025",  # MUST return the cart state before deletion
   )
   def test_cancel_returns_the_cart_state_before_deletion(self) -> None:
-    """Cancelling a cart returns the cart as it was before deletion."""
-    cart = self._create_cart(quantity=3)
+    """Cancel answers with the cart as it was before deletion.
 
-    resp = self.client.post(
-      self.get_shopping_url(f"/carts/{cart['id']}/cancel"),
-      headers=self.get_headers(),
-    )
-    self.assertIn(
-      resp.status_code,
-      (200, 201),
-      f"cart cancel failed: {resp.status_code} {resp.text}",
-    )
-    cancelled = resp.json()
+    Given a cart, read back with Get Cart just before,
+    When it is canceled,
+    Then the response is that cart: the same id, and the same lines,
+    currency, totals, buyer, context and discounts.
+    """
+    cart = self.create_cart(quantity=3, buyer=_CART_BUYER)
+    before_response = self.get_cart(cart["id"])
+    self.assert_response_status(before_response, 200)
+    before = before_response.json()
 
+    response = self.cancel_cart(cart["id"])
+    self.assert_response_status(response, [200, 201])
+    canceled = response.json()
     self.assertEqual(
-      cancelled.get("id"),
-      cart.get("id"),
-      "cancel must return the cancelled cart, identified by its own id",
+      canceled.get("id"),
+      cart["id"],
+      "cancel must return the canceled cart, identified by its own id",
     )
-    self.assertEqual(
-      self._item_bag(cancelled),
-      self._item_bag(cart),
-      "cancel must return the cart state as it was before deletion",
+    differences = snapshot_differences(
+      _cart_state(before), _cart_state(canceled), reference="Get Cart"
+    )
+    self.assertFalse(
+      differences,
+      "cancel must return the cart state before deletion (cart.md Cancel "
+      "Cart); differences from the cart read just before:\n  "
+      + "\n  ".join(differences),
     )
 
-  # ── discount.md "Cart-to-checkout continuity" ──────────────────────────
+  # ── discount.md, Operations: Cart-to-checkout continuity ────────────────
+  @requires_capability(_DISCOUNT)
   @spec_assert(
-    "REQ-SHOPPING-DISCOUNT-0003",  # carry codes forward on conversion
+    "REQ-SHOPPING-DISCOUNT-0003",  # MUST carry forward codes applied to a cart
   )
   def test_cart_discount_codes_carry_forward_to_checkout(self) -> None:
-    """Discount codes applied to a cart survive conversion to a checkout."""
-    if not self._discount_extends_cart():
-      self.skipTest(
-        skip_reason(
-          CAPABILITY,
-          f"{_DISCOUNT_CAPABILITY} extending {_CART_CAPABILITY}",
-        )
-      )
-    code = self.fixture_ctx.get_test_discount_code()
-    cart = self._create_cart(discounts={"codes": [code]})
-    if not self._discount_applied(cart, code):
-      self.skip_not_exercised(f"discount code {code} did not apply to the cart")
+    """A code applied to a cart is on the checkout it converts into.
 
-    checkout = self._convert(cart["id"])
+    discount.md: when a cart is converted via cart_id, businesses MUST
+    carry forward any discount codes applied to the cart; codes no longer
+    valid at checkout time SHOULD be reported in messages[]. So the
+    checkout must name the code: in discounts.codes, as an applied
+    discount, or in a message rejecting it.
 
-    # The obligation is that the code carries forward. A business that can no
-    # longer apply it SHOULD report that in messages[], so naming the code is
-    # enough on its own; otherwise the discount it caused must still show, by
-    # at least as much as on the cart, so that an unrelated discount cannot
-    # stand in for the one under test.
-    carried = self._discount_named(checkout, code) or (
-      self._discount_total(cart) < 0
-      and self._discount_total(checkout) <= self._discount_total(cart)
-    )
-    self.assertTrue(
-      carried,
-      "a discount applied to the cart must carry forward to the checkout",
-    )
-
-  @staticmethod
-  def _discount_total(raw: dict) -> int:
-    """Return the sum of the negative discount entries in totals[]."""
-    return sum(
-      t.get("amount") or 0
-      for t in (raw.get("totals") or [])
-      # discount.md "Impact on Line Items and Totals": a code allocated to
-      # line items appears as `items_discount`, not `discount`, so a suite
-      # that only counted `discount` missed the line-item allocation case.
-      if t.get("type") in ("discount", "items_discount")
-      and (t.get("amount") or 0) < 0
-    )
-
-  @staticmethod
-  def _discount_named(raw: dict, code: str) -> bool:
-    """Return True if the response names the code, in codes or in applied."""
-    discounts = raw.get("discounts") or {}
-    codes = [c.casefold() for c in (discounts.get("codes") or [])]
-    if code.casefold() in codes:
-      return True
-    return any(
-      (a.get("code") or "").casefold() == code.casefold()
-      for a in (discounts.get("applied") or [])
-      if isinstance(a, dict)
-    )
-
-  def _discount_applied(self, raw: dict, code: str) -> bool:
-    """Return True if the code visibly took effect, not merely came back.
-
-    A business may return a code it received without applying it, so the
-    echo alone proves only that the code was carried. Application needs an
-    applied entry naming the code, or a discount in totals[]. The guard above
-    depends on this: a configured code that does not apply at the business
-    under test must skip the case rather than drive it.
+    Needs the discount extension advertised for both cart and checkout
+    (discount.md: a business MAY extend either or both); otherwise the
+    test skips as a capability gap. It skips as not exercised when the
+    server does not apply the fixtures' code to the cart in the first
+    place, since then no applied code could carry forward.
     """
-    applied = (raw.get("discounts") or {}).get("applied") or []
-    named = any(
-      (a.get("code") or "").casefold() == code.casefold()
-      for a in applied
-      if isinstance(a, dict)
+    profile = self.server_profile
+    for capability in (_CART, _CHECKOUT):
+      if profile is not None and not profile.extension_extends(
+        _DISCOUNT, capability
+      ):
+        self.skipTest(
+          skip_reason(CAPABILITY, f"{_DISCOUNT} extending {capability}")
+        )
+    code = self.fixture_ctx.get_test_discount_code()
+    cart = self.create_cart(discounts={"codes": [code]})
+    if not _discount_applied(cart, code):
+      self.skip_not_exercised(
+        f"the server did not apply discount code {code!r} to the cart, so "
+        f"no applied code could carry forward: {cart.get('discounts')!r}"
+      )
+
+    checkout = self.convert_cart(cart["id"])
+    self.assertTrue(
+      _names_code(checkout, code) or _message_names_code(checkout, code),
+      f"discount code {code!r} applied to the cart is absent from the "
+      "checkout it converted into: not in discounts.codes, not applied, and "
+      "no messages[] entry rejects it (discount.md: businesses MUST carry "
+      "forward codes applied to the cart); checkout discounts: "
+      f"{checkout.get('discounts')!r}, messages: {checkout.get('messages')!r}",
     )
-    return named or self._discount_total(raw) < 0
+
+  # ── cart/embedded.md, Discovery: Per-Cart Configuration ─────────────────
+  @spec_assert(
+    "REQ-SHOPPING-CART-0030",  # embedded binding with config.delegate in cart
+  )
+  def test_embedded_cart_response_includes_config_delegate(self) -> None:
+    """Cart response includes embedded service binding with `config.delegate`.
+
+    Per `cart/embedded.md` (Per-Cart Configuration):
+    - Businesses MUST include an embedded service binding with `config.delegate`
+      in cart responses to indicate embedded availability and allowed
+      delegations for a specific session (`REQ-SHOPPING-CART-0030`).
+    """
+    self.require_embedded_shopping()
+    cart = self.create_cart(quantity=1)
+    self.assert_embedded_service_binding(
+      cart, rule_id="CART-0030", where="Create Cart"
+    )
 
 
 if __name__ == "__main__":
