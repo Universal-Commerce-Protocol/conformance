@@ -58,12 +58,19 @@ class TriggerTest(unittest.TestCase):
       with self.subTest(key=key):
         self.assertTrue(callable(getattr(DynamicFixtureContext, getter)))
 
-  def test_flower_shop_declares_every_trigger(self):
-    """Test that the sample's fixtures give every trigger a value."""
+  def test_flower_shop_declares_its_triggers(self):
+    """Test that the sample's fixtures give its declared triggers a value."""
     context = DynamicFixtureContext(FLOWER_SHOP)
+    declared = set(FLOWER_SHOP.get("test_fixtures", {})) & set(
+      DynamicFixtureContext.TRIGGERS
+    )
+    self.assertTrue(declared)
     for key in DynamicFixtureContext.TRIGGERS:
       with self.subTest(key=key):
-        self.assertIsNotNone(context.trigger(key))
+        if key in declared:
+          self.assertIsNotNone(context.trigger(key))
+        else:
+          self.assertIsNone(context.trigger(key))
     self.assertEqual(context.trigger("valid_discount_code_2"), "WELCOME20")
     self.assertEqual(
       context.trigger("known_customer")["email"], "john.doe@example.com"
@@ -77,6 +84,19 @@ class TriggerTest(unittest.TestCase):
         "headers": {"Simulation-Secret": "{simulation_secret}"},
       },
     )
+
+  def test_all_registered_triggers_parse_valid_shapes(self):
+    """Test that every registered trigger returns a value when well-formed."""
+    merged = json.loads(json.dumps(FLOWER_SHOP))
+    merged["test_fixtures"].update(
+      {
+        "action_item_sku": "warranty_registration_bouquet",
+      }
+    )
+    context = DynamicFixtureContext(merged)
+    for key in DynamicFixtureContext.TRIGGERS:
+      with self.subTest(key=key):
+        self.assertIsNotNone(context.trigger(key))
 
   def test_undeclared_triggers_are_none(self):
     """Test that a server that declares nothing gets None for each."""
@@ -117,6 +137,7 @@ class TriggerTest(unittest.TestCase):
         "valid_discount_code_2",
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
+        "action_item_sku",
       ):
         with self.subTest(key=key, value=blank):
           ctx = DynamicFixtureContext({"test_fixtures": {key: blank}})
