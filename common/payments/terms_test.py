@@ -337,7 +337,56 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
       and order_ref.get("totals")
     )
 
-  def _complete_ready_checkout(self, checkout_id):
+  @staticmethod
+  def _completion_payload(ready):
+    """Return the complete request body for a ready checkout.
+
+    terms.md, "Payment instruments and eligibility": where the selected term
+    is fully deferred and no instrument is submitted, "the Platform MUST
+    provide an empty payment object (`"payment": {}`) in the complete
+    request", and a Business "MUST reject" an instrument that cannot fund
+    the selected term. A Business that sells on account therefore cannot
+    complete with the fixture card.
+
+    Send the empty object only when both hold on the ready checkout: every
+    schedule of the selected term has a timing class other than `immediate`
+    (the one class that is due at completion), and `ucp.payment_handlers`
+    offers no handler. Every other checkout, including one this cannot
+    read, gets the fixture instrument, as before.
+    """
+    payment = ready.get("payment")
+    payment = payment if isinstance(payment, dict) else {}
+    selected_id = payment.get("selected_term_id")
+    terms = payment.get("terms")
+    selected = [
+      term
+      for term in (terms if isinstance(terms, list) else [])
+      if isinstance(term, dict)
+      and isinstance(selected_id, str)
+      and term.get("id") == selected_id
+    ]
+    schedules = selected[0].get("schedules") if len(selected) == 1 else None
+    nothing_due_now = (
+      isinstance(schedules, list)
+      and bool(schedules)
+      and all(
+        isinstance(schedule, dict)
+        and isinstance(schedule.get("type"), str)
+        and bool(schedule.get("type"))
+        and schedule.get("type") != "immediate"
+        for schedule in schedules
+      )
+    )
+    ucp = ready.get("ucp")
+    handlers = ucp.get("payment_handlers") if isinstance(ucp, dict) else None
+    no_handler_offered = isinstance(handlers, dict) and all(
+      isinstance(offered, list) and not offered for offered in handlers.values()
+    )
+    if nothing_due_now and no_handler_offered:
+      return {"payment": {}}
+    return get_valid_payment_payload()
+
+  def _complete_ready_checkout(self, ready):
     """Complete a ready checkout without a hidden second readiness pass.
 
     Posting directly to /complete avoids complete_checkout_session running
@@ -345,8 +394,8 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
     trigger a recomputing update after `ready` was captured.
     """
     resp = self.client.post(
-      self.get_shopping_url(f"/checkout-sessions/{checkout_id}/complete"),
-      json=get_valid_payment_payload(),
+      self.get_shopping_url(f"/checkout-sessions/{ready['id']}/complete"),
+      json=self._completion_payload(ready),
       headers=self.get_headers(),
     )
     self.assert_response_status(resp, 200)
@@ -756,7 +805,7 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
         "the driven checkout did not reach ready_for_complete; the "
         "accepted-term capture point cannot be anchored"
       )
-    complete_data = self._complete_ready_checkout(ready["id"])
+    complete_data = self._complete_ready_checkout(ready)
     complete_status = complete_data.get("status")
     if complete_status in ("complete_in_progress", "requires_escalation"):
       self.skipTest(
