@@ -66,8 +66,9 @@ def _run(escalated_body: dict, created_status: str = "incomplete") -> None:
       return {}
 
   probe = Probe()
-  probe.client = httpx.Client(transport=httpx.MockTransport(handler))
-  getattr(probe, _TEST_NAME)()
+  with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+    probe.client = client
+    getattr(probe, _TEST_NAME)()
 
 
 class EscalationAssertionsTest(unittest.TestCase):
