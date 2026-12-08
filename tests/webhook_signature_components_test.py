@@ -17,6 +17,8 @@
 import unittest
 from unittest.mock import patch
 
+from absl.testing import flagsaver
+
 from framework.discovery import UcpProfile
 from framework.outcomes import NOT_APPLICABLE_PREFIX
 from shopping.order import webhook_structure_test
@@ -44,12 +46,13 @@ class WebhookSignatureComponentsTest(unittest.TestCase):
     covered: str,
     advertised: str | None,
     headers: dict[str, str] | None = None,
+    version_gating: str | None = None,
   ) -> str | None:
     """Return None on pass, or the skip/failure message."""
     case = webhook_structure_test.WebhookStructureTest(test_name)
     event_headers = {
       "signature": "sig1=:AAAA:",
-      "signature-input": f'sig1={covered}',
+      "signature-input": f"sig1={covered}",
       "webhook-id": "018f8c2a-7b3e-7c1d-9a2b-4e5f6a7b8c9d",
       "webhook-timestamp": "1737000000",
       "ucp-agent": 'profile="https://merchant.example/.well-known/ucp"',
@@ -59,6 +62,7 @@ class WebhookSignatureComponentsTest(unittest.TestCase):
     event = {"headers": event_headers, "payload": {}, "raw_body": b"{}"}
     profile = _profile(advertised) if advertised else None
     with (
+      flagsaver.flagsaver(version_gating=version_gating),
       patch.object(case, "_signed_event", return_value=event),
       patch.object(case, "server_profile", profile, create=True),
     ):
@@ -98,6 +102,29 @@ class WebhookSignatureComponentsTest(unittest.TestCase):
       )
       self.assertIsNotNone(result, advertised)
       self.assertIn(NOT_APPLICABLE_PREFIX, result)
+
+  def test_version_gating_off_grades_a_2026_04_08_profile(self):
+    """With --version_gating=off, an uncovered 2026-04-08 server fails."""
+    uncovered = _BASE + ' "content-type")'
+    result = self._run(
+      "test_signature_covers_webhook_event_headers",
+      uncovered,
+      "2026-04-08",
+      version_gating="off",
+    )
+    self.assertIsNotNone(result)
+    self.assertIn("does not cover ['webhook-id', 'webhook-timestamp']", result)
+    self.assertNotIn(NOT_APPLICABLE_PREFIX, result)
+
+    ucp_agent = self._run(
+      "test_signature_covers_ucp_agent",
+      '("@method" "@authority" "@path" "content-digest" "content-type")',
+      "2026-04-08",
+      version_gating="off",
+    )
+    self.assertIsNotNone(ucp_agent)
+    self.assertIn("does not cover ['ucp-agent']", ucp_agent)
+    self.assertNotIn(NOT_APPLICABLE_PREFIX, ucp_agent)
 
   def test_uncovered_event_headers_graded_when_version_unknown(self):
     """A server that advertises no version is taken to be current."""

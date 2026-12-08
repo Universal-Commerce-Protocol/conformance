@@ -50,11 +50,11 @@ import time
 from typing import Any
 
 from absl.testing import absltest
-from framework.base_test import FLAGS, _version_gating_enabled
+from framework.base_test import FLAGS, flag_value
 from framework.decorators import (
   VERSION_RE,
   no_rule,
-  older_version,
+  outside_catalog,
   partly,
   requires_capability,
   spec_assert,
@@ -393,12 +393,10 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
       "Content-Digest does not match the SHA-256 of the raw delivery body",
     )
 
-  @older_version(
-    "2026-04-08",
-    "ucp#659, merged to main after v2026-08-25 was published, made webhook "
-    "signatures also cover webhook-id and webhook-timestamp, and fixed the "
-    "order example so it covers ucp-agent; the rule is in signatures.md, "
-    "outside the catalog",
+  @outside_catalog(
+    "signatures.md, REST Request Signing, Signed Components (a page the "
+    "catalog doesn't cover): ucp-agent is a required signed component if "
+    "the UCP-Agent header is present (footnote **)"
   )
   def test_signature_covers_ucp_agent(self) -> None:
     """The signed components include ucp-agent (binds signer identity).
@@ -436,10 +434,11 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     # the server is on that text.
     self._assert_components_covered(components, ("ucp-agent",), signature_input)
 
-  @older_version(
-    "2026-04-08",
-    "ucp#659 added webhook-id and webhook-timestamp to the signed-component "
-    "table of signatures.md on main, after v2026-08-25 was published",
+  @outside_catalog(
+    "signatures.md, REST Request Signing, Signed Components (a page the "
+    "catalog doesn't cover): webhook-id and webhook-timestamp are required "
+    "signed components if the header is present (footnote ‡), added on main "
+    "by ucp#659 after v2026-08-25 was published"
   )
   def test_signature_covers_webhook_event_headers(self) -> None:
     """The signed components include webhook-id and webhook-timestamp.
@@ -502,7 +501,10 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
 
   def _graded_on_ucp659(self) -> bool:
     """Whether the server implements text newer than v2026-08-25."""
-    if not _version_gating_enabled() or self.server_profile is None:
+    gating = flag_value("version_gating")
+    if (gating is not None and str(gating).strip().lower() == "off") or (
+      self.server_profile is None
+    ):
       return True
     advertised = self.advertised_release(_ORDER_CAPABILITY)
     if not advertised or not VERSION_RE.match(advertised):
