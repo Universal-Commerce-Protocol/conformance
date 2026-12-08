@@ -20,6 +20,7 @@ This module adds everything specific to the shopping vertical: fixtures,
 checkout payload builders and the checkout/order helpers the tests call.
 """
 
+from collections.abc import Callable
 import csv
 import json
 import logging
@@ -577,6 +578,8 @@ class DynamicFixtureContext:
 
     A customer needs an `email`, a non-blank string. Its optional `headers`
     must be an object of header names and values, each a non-blank string.
+    Its optional `addresses` must be a list of address objects, each carrying
+    at least one non-`id`, non-null field so it cannot match vacuously.
     """
     if not isinstance(val, dict):
       return None
@@ -592,6 +595,18 @@ class DynamicFixtureContext:
         and isinstance(value, str)
         and value.strip()
         for name, value in headers.items()
+      )
+    ):
+      return None
+    addresses = val.get("addresses")
+    if addresses is not None and not (
+      isinstance(addresses, list)
+      and all(
+        isinstance(addr, dict)
+        and any(
+          field != "id" and value is not None for field, value in addr.items()
+        )
+        for addr in addresses
       )
     ):
       return None
@@ -628,7 +643,9 @@ class DynamicFixtureContext:
       amount = float(val)
     except (ValueError, OverflowError):
       return None
-    if not math.isfinite(amount) or amount < 0:
+    if (
+      not math.isfinite(amount) or not math.isfinite(amount * 100) or amount < 0
+    ):
       return None
     return int(round(amount * 100))
 
@@ -1217,7 +1234,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     checkout_data = response.json()
 
     if select_fulfillment:
-      checkout_data = self.ensure_fulfillment_ready(checkout_data["id"])
+      checkout_data = self.ensure_fulfillment_ready(
+        checkout_data["id"], context=context
+      )
     self.note_error_messages(checkout_data, "The new checkout")
 
     return checkout_data
@@ -1457,8 +1476,21 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     self.assert_response_status(response, 200)
     return response.json()
 
-  def ensure_fulfillment_ready(self, checkout_id: str) -> Any:
-    """Ensure a fulfillment option is selected for the checkout."""
+  def ensure_fulfillment_ready(
+    self, checkout_id: str, context: Any | None = None
+  ) -> Any:
+    """Ensure a fulfillment option is selected for the checkout.
+
+    Args:
+      checkout_id: The checkout to get ready.
+      context: The `context` the platform means to be in effect. Update
+        Checkout is a full replacement, so a caller that set `context` on the
+        create has to say so here too: a business is free not to echo
+        `context` back, and without this the updates below would rebuild
+        their bodies from a response that does not carry it and would
+        silently rescind it.
+
+    """
     checkout_data = self.fetch_checkout(checkout_id)
 
     def is_ready(data):
@@ -1483,31 +1515,31 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
     if not has_destinations:
+      destination = self.fixture_ctx.get_test_destination()
       address = {
         "id": "dest_default",
-        "street_address": "123 Default St",
-        "address_locality": "City",
-        "address_region": "State",
-        "postal_code": "12345",
-        "address_country": "US",
+        "type": "shipping_address",
+        "street_address": destination["street_address"],
+        "address_locality": destination["address_locality"],
+        "address_region": destination["address_region"],
+        "postal_code": destination["postal_code"],
+        "address_country": destination["address_country"],
       }
-      method_id = None
-      if checkout_data.get("fulfillment") and checkout_data["fulfillment"].get(
-        "methods"
-      ):
-        method_id = checkout_data["fulfillment"]["methods"][0].get("id")
-
+      methods = (checkout_data.get("fulfillment") or {}).get("methods") or [{}]
+      method = methods[0]
       method_payload = {
+        "id": method.get("id") or "method_1",
         "type": "shipping",
+        "line_item_ids": method.get("line_item_ids")
+        or [item.id for item in checkout_obj.line_items],
         "destinations": [address],
         "selected_destination_id": "dest_default",
       }
-      if method_id:
-        method_payload["id"] = method_id
 
       checkout_data = self.update_checkout_session(
         checkout_obj,
         fulfillment={"methods": [method_payload]},
+        context=context,
       )
       checkout_obj = f_models.Checkout(**checkout_data)
 
@@ -1520,6 +1552,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       checkout_data = self.update_checkout_session(
         checkout_obj,
         fulfillment={"methods": [method_payload]},
+        context=context,
       )
       checkout_obj = f_models.Checkout(**checkout_data)
 
@@ -1541,6 +1574,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       checkout_data = self.update_checkout_session(
         checkout_obj,
         fulfillment={"methods": [method_payload]},
+        context=context,
       )
 
     return checkout_data
@@ -1560,7 +1594,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
   def ensure_buyer(
-    self, checkout_data: dict[str, Any], buyer: dict[str, Any] | None = None
+    self,
+    checkout_data: dict[str, Any],
+    buyer: dict[str, Any] | None = None,
+    context: Any | None = None,
   ) -> dict[str, Any]:
     """Put a buyer on the checkout when it has none; return the checkout.
 
@@ -1572,6 +1609,12 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       checkout_data: The checkout as last read.
       buyer: The buyer to set. None keeps a buyer the checkout already has
         and otherwise sets `DEFAULT_BUYER`.
+      context: The `context` the platform means to be in effect, for the same
+        reason `ensure_fulfillment_ready` takes one. This PUT is a full
+        replacement built from `checkout_data`, and a business is free to
+        echo back neither `context` nor `buyer`, so a caller whose claim has
+        to survive the completion says so here rather than relying on the
+        response to carry it.
 
     """
     current = checkout_data.get("buyer") or {}
@@ -1580,7 +1623,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         return checkout_data
       buyer = self.DEFAULT_BUYER
     checkout_obj = f_models.Checkout(**checkout_data)
-    updated = self.update_checkout_session(checkout_obj, buyer=buyer)
+    updated = self.update_checkout_session(
+      checkout_obj, buyer=buyer, context=context
+    )
     self.note_error_messages(updated, "Update Checkout (buyer)")
     return updated
 
@@ -1590,7 +1635,11 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
   COMPLETION_POLL_SECONDS = 0.5
 
   def settle_completion(
-    self, checkout_id: str, body: dict[str, Any]
+    self,
+    checkout_id: str,
+    body: dict[str, Any],
+    *,
+    read_response: Callable[[httpx.Response], dict[str, Any]] | None = None,
   ) -> dict[str, Any]:
     """Follow an accepted completion with Get Checkout until it settles.
 
@@ -1598,6 +1647,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     still processing it; the platform polls Get Checkout, never Complete
     Checkout again (checkout/index.md, Accepted completion). Any other
     status is returned as is.
+
+    A caller can supply a reader to validate each raw polling response before
+    returning its checkout body.
     """
     for _ in range(self.COMPLETION_POLLS):
       if body.get("status") != "complete_in_progress":
@@ -1607,8 +1659,11 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
         headers=self.get_headers(),
       )
-      self.assert_response_status(response, 200)
-      body = response.json()
+      if read_response is None:
+        self.assert_response_status(response, 200)
+        body = response.json()
+      else:
+        body = read_response(response)
     return body
 
   def complete_checkout_session(
@@ -1616,6 +1671,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     checkout_id: str,
     payment_payload: dict[str, Any] | None = None,
     buyer: dict[str, Any] | None = None,
+    context: Any | None = None,
   ) -> Any:
     """Complete a checkout session and return the completed checkout.
 
@@ -1627,9 +1683,14 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
 
     Tests that want to see what the business answers to a completion as
     is, without this preparation, use `attempt_complete_checkout`.
+
+    Both helpers it drives send a full replacement body, so a test whose
+    checkout carries a `context` it set passes that `context` here too: a
+    business may echo back neither `context` nor `buyer`, and either omission
+    would otherwise rescind the claim before the completion this call makes.
     """
-    checkout_data = self.ensure_fulfillment_ready(checkout_id)
-    checkout_data = self.ensure_buyer(checkout_data, buyer)
+    checkout_data = self.ensure_fulfillment_ready(checkout_id, context=context)
+    checkout_data = self.ensure_buyer(checkout_data, buyer, context=context)
     response = self.attempt_complete_checkout(checkout_id, payment_payload)
     self.assert_response_status(response, 200)
     body = self.settle_completion(checkout_id, response.json())
@@ -1660,6 +1721,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     fulfillment: Any | None = None,
     discounts: Any | None = None,
     platform: Any | None = None,
+    context: Any | None = None,
   ) -> dict[str, Any]:
     """Build the body of an Update Checkout request, as JSON.
 
@@ -1683,6 +1745,17 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       discounts = to_json(getattr(checkout_obj, "discounts", None))
     if platform is None:
       platform = to_json(getattr(checkout_obj, "platform", None))
+    if context is None:
+      # Carried over like every other optional member, from the checkout the
+      # caller passed in. A test that puts something in `context`, an
+      # eligibility claim for instance, and then drives the checkout through
+      # `ensure_fulfillment_ready` had it rescinded here on a
+      # full-replacement server before the completion it was testing.
+      #
+      # This fallback reads the BUSINESS response, which is allowed not to
+      # carry `context` at all, so a caller whose claim has to survive the
+      # update passes it explicitly rather than relying on this.
+      context = to_json(getattr(checkout_obj, "context", None))
 
     if line_items is None:
       line_items = []
@@ -1726,6 +1799,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       fulfillment=fulfillment,
       discounts=discounts,
       platform=platform,
+      context=context,
     )
     return update_payload.model_dump(
       mode="json", by_alias=True, exclude_none=True
@@ -1741,6 +1815,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     fulfillment: Any | None = None,
     discounts: Any | None = None,
     platform: Any | None = None,
+    context: Any | None = None,
     headers: dict[str, str] | None = None,
   ) -> Any:
     """Update a checkout session; return the response JSON.
@@ -1763,6 +1838,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         fulfillment=fulfillment,
         discounts=discounts,
         platform=platform,
+        context=context,
       ),
       request_headers,
     )

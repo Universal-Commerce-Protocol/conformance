@@ -254,6 +254,10 @@ class StrictStore:
     }
     if body.get("buyer"):
       checkout["buyer"] = dict(body["buyer"])
+    if body.get("context"):
+      # `context` is a Checkout member and the reference echoes it, so a
+      # store that dropped it could not show whether an update rescinds it.
+      checkout["context"] = dict(body["context"])
     self._apply_fulfillment(checkout, body.get("fulfillment"))
     self._settle(checkout)
     self.checkouts[checkout["id"]] = checkout
@@ -291,6 +295,12 @@ class StrictStore:
       codes = body["discounts"].get("codes", [])
       if codes or self.discount_fault != "sticky":
         checkout["discounts"] = {"codes": codes}
+    # PUT replaces the whole checkout, so a body with no `context` rescinds
+    # the one the create set. That is the posture a platform has to send for.
+    if body.get("context"):
+      checkout["context"] = dict(body["context"])
+    else:
+      checkout.pop("context", None)
     self._settle(checkout)
     return httpx.Response(200, json=self._view(checkout))
 
