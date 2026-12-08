@@ -642,6 +642,22 @@ class BaseIntegrationTest(absltest.TestCase):
         "tunnel, that reaches the mock webhook server's port"
       )
 
+  def _transport_headers(
+    self,
+    *,
+    idempotency_key: str | None = None,
+    request_id: str | None = None,
+    custom_profile_url: str | None = None,
+  ) -> dict[str, str]:
+    """Return the base transport headers before any user headers are merged."""
+    profile_url = custom_profile_url or agent_profile_url()
+    return {
+      "UCP-Agent": f'profile="{profile_url}"',
+      "idempotency-key": idempotency_key or str(uuid.uuid4()),
+      "request-id": request_id or str(uuid.uuid4()),
+      "Content-Type": "application/json",
+    }
+
   def get_headers(
     self,
     idempotency_key: str | None = None,
@@ -653,13 +669,11 @@ class BaseIntegrationTest(absltest.TestCase):
     If `self.user_headers` is set, those headers are merged last and replace
     any existing header of the same name regardless of case.
     """
-    profile_url = custom_profile_url or agent_profile_url()
-    headers = {
-      "UCP-Agent": f'profile="{profile_url}"',
-      "idempotency-key": idempotency_key or str(uuid.uuid4()),
-      "request-id": request_id or str(uuid.uuid4()),
-      "Content-Type": "application/json",
-    }
+    headers = self._transport_headers(
+      idempotency_key=idempotency_key,
+      request_id=request_id,
+      custom_profile_url=custom_profile_url,
+    )
     if self.user_headers:
       # Header names are case-insensitive: drop what the user's replace.
       replaced = {name.lower() for name in self.user_headers}
@@ -676,13 +690,14 @@ class BaseIntegrationTest(absltest.TestCase):
 
     What remains names the platform (UCP-Agent) and the request
     (Idempotency-Key, Request-Id, Content-Type); nothing authenticates it,
-    neither the platform nor a user the test acts for.
+    neither the platform nor a user the test acts for. Built from the base
+    transport headers directly so any default header overridden by
+    `self.user_headers` is restored rather than stripped.
     """
     dropped = {"request-signature", "authorization", "x-api-key"}
-    dropped.update(name.lower() for name in self.user_headers or {})
     return {
       name: value
-      for name, value in self.get_headers().items()
+      for name, value in self._transport_headers().items()
       if name.lower() not in dropped
     }
 

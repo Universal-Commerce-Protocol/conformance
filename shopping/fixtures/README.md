@@ -67,7 +67,10 @@ new trigger is one entry there, one getter, and a row in this table.
 ## Keys every server declares
 
 These have a getter too, but a default instead of a skip, so the tests run
-against any server. Declare them so the tests use your data.
+against any server. Declare them so the tests use your data. In
+`test_fixtures.json`, `valid_item.*` and `valid_discount_code` live under
+`test_fixtures`, whereas `shipping_locations.domestic_destination` is
+top-level:
 
 | Key                                       | Shape                                                                                   | Read by                                                                                                                                                                                                                                                        |
 | ----------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -78,14 +81,15 @@ against any server. Declare them so the tests use your data.
 
 `conformance_input.json` is the merchant's own declaration, read directly:
 
-| Key                     | Read by                                                            |
-| ----------------------- | ------------------------------------------------------------------ |
-| `ucp_version`           | The release the test agent advertises, and checkout requests carry |
-| `required_capabilities` | `core/protocol_test.py`, which checks the server advertises each   |
-| `currency`              | Checkout requests                                                  |
-| `items`                 | A fallback for `valid_item` when `test_fixtures.json` lacks it     |
-| `out_of_stock_item`     | `validation_test`: an item the server has none of, by `id`         |
-| `non_existent_item`     | `validation_test`: an `id` the server doesn't sell                 |
+| Key                      | Read by                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------ |
+| `ucp_version`            | The release the test agent advertises, and checkout requests carry             |
+| `required_capabilities`  | `core/protocol_test.py`, which checks the server advertises each               |
+| `allow_unreachable_urls` | `core/protocol_test.py`: discovery URLs allowed to be unreachable during tests |
+| `currency`               | `shopping/fulfillment/structure_test.py` (when building checkout payloads)     |
+| `items`                  | A fallback for `valid_item` when `test_fixtures.json` lacks it                 |
+| `out_of_stock_item`      | `validation_test`: an item the server has none of, by `id`                     |
+| `non_existent_item`      | `validation_test`: an `id` the server doesn't sell                             |
 
 ## Checking a target folder
 

@@ -305,7 +305,9 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
   def test_get_checkout_after_lost_complete_response(self) -> None:
     """Verify the Business exposes the placed order through Get Checkout."""
     if self.ucp_version < "2026-08-25":
-      self.skipTest("Lost-response fixture requires UCP 2026-08-25 or later")
+      self.skip_not_applicable(
+        "lost-response fixture requires UCP 2026-08-25 or later"
+      )
 
     checkout_data = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
     checkout_id = checkout_data["id"]
@@ -337,7 +339,9 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     self.assert_response_status(original_response, 200)
     original = original_response.json()
     if original.get("status") == "complete_in_progress":
-      self.skipTest("This fixture requires synchronous Complete Checkout")
+      self.skip_not_exercised(
+        "this fixture requires synchronous Complete Checkout"
+      )
     self.assertEqual(original.get("status"), "completed")
     original_order_id = (original.get("order") or {}).get("id")
     self.assertTrue(original_order_id, "Complete response is missing order.id")
@@ -381,9 +385,9 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     data = response.json()
 
     if data.get("status") != "ready_for_complete":
-      self.skipTest(
-        f"Business reported status '{data.get('status')}', not"
-        " 'ready_for_complete'; nothing to check."
+      self.skip_not_exercised(
+        f"business reported status '{data.get('status')}', not"
+        " 'ready_for_complete'; nothing to check"
       )
     self.assertFalse(
       data.get("actions"),

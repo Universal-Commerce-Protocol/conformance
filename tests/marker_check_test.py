@@ -22,8 +22,10 @@ import unittest
 from framework import marker_check
 from framework.decorators import (
   SpecMarker,
+  partly,
   requires_capability,
   spec_assert,
+  spec_marker,
 )
 from framework.marker_check import LoadedTest
 from framework.requirements import Catalog, Rule, Statement
@@ -254,6 +256,21 @@ class CheckTest(unittest.TestCase):
         Statement("2026-08-25", "MUST", "The business MUST do it.", "a.md", 3),
       ),
     )
+    draft_only = dataclasses.replace(
+      rule("REQ-SHOPPING-CHECKOUT-0013", CHECKOUT),
+      since="draft",
+      statements=(
+        Statement("draft", "MUST", "The business MUST do it.", "a.md", 4),
+      ),
+    )
+    removed = dataclasses.replace(
+      rule("REQ-SHOPPING-CHECKOUT-0014", CHECKOUT),
+      since="2026-01-11",
+      until="2026-04-08",
+      statements=(
+        Statement("2026-01-11", "MUST", "The business MUST do it.", "a.md", 5),
+      ),
+    )
     catalog = dataclasses.replace(
       CATALOG,
       rules=MappingProxyType(
@@ -262,13 +279,25 @@ class CheckTest(unittest.TestCase):
           older.id: older,
           newer.id: newer,
           same_as_newer.id: same_as_newer,
+          draft_only.id: draft_only,
         }
       ),
+      retired=CATALOG.retired | {removed.id},
+      removed=MappingProxyType({removed.id: removed}),
     )
     result = marker_check.check(
       [
         loaded("test_mixed", cites(older.id, newer.id)),
         loaded("test_same_release", cites(newer.id, same_as_newer.id)),
+        loaded(
+          "test_draft_and_partly",
+          spec_marker(
+            spec_assert(older.id, partly(draft_only.id, "only one case"))(
+              lambda: None
+            )
+          ),
+        ),
+        loaded("test_removed_and_active", cites(removed.id, newer.id)),
       ],
       catalog,
     )
@@ -279,7 +308,19 @@ class CheckTest(unittest.TestCase):
         f"{loaded('test_mixed', None).test_id}: cites rules from different "
         "releases (REQ-SHOPPING-CHECKOUT-0010 (since 2026-04-08), "
         "REQ-SHOPPING-CHECKOUT-0011 (since 2026-08-25)); version gating runs "
-        "the test whenever any cited rule applies"
+        "the test whenever any cited rule applies",
+        f"{loaded('test_draft_and_partly', None).test_id}: cites rules from "
+        "different releases (REQ-SHOPPING-CHECKOUT-0010 (since 2026-04-08), "
+        "REQ-SHOPPING-CHECKOUT-0013 (draft only)); version gating runs the "
+        "test whenever any cited rule applies",
+        f"{loaded('test_removed_and_active', None).test_id}: "
+        "REQ-SHOPPING-CHECKOUT-0014 was removed in 2026-04-08; only "
+        "2026-01-11 state it",
+        f"{loaded('test_removed_and_active', None).test_id}: cites rules from "
+        "different releases (REQ-SHOPPING-CHECKOUT-0014 "
+        "(2026-01-11..<2026-04-08), REQ-SHOPPING-CHECKOUT-0011 "
+        "(since 2026-08-25)); version gating runs the test whenever any cited "
+        "rule applies",
       ],
     )
 
