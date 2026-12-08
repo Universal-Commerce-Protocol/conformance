@@ -234,7 +234,9 @@ def _body_text(content: bytes | None) -> str:
     return text
 
 
-def describe_request(request: httpx.Request) -> str:
+def describe_request(
+  request: httpx.Request, *, include_body: bool = True
+) -> str:
   """Render a request for the log: line, shown headers, body."""
   lines = [f"> {request.method} {request.url}"]
   for name, value in request.headers.items():
@@ -243,6 +245,8 @@ def describe_request(request: httpx.Request) -> str:
       lines.append(f"> {name}: <redacted>")
     elif lower in SHOWN_REQUEST_HEADERS:
       lines.append(f"> {name}: {value}")
+  if not include_body:
+    return "\n".join(lines)
   try:
     body = _body_text(request.content)
   except httpx.RequestNotRead:
@@ -252,13 +256,17 @@ def describe_request(request: httpx.Request) -> str:
   return "\n".join(lines)
 
 
-def describe_response(response: httpx.Response) -> str:
+def describe_response(
+  response: httpx.Response, *, include_body: bool = True
+) -> str:
   """Render a response for the log: status, content type, body."""
   request = response.request
   lines = [f"< {response.status_code} for {request.method} {request.url}"]
   content_type = response.headers.get("content-type")
   if content_type:
     lines.append(f"< Content-Type: {content_type}")
+  if not include_body:
+    return "\n".join(lines)
   try:
     body = _body_text(response.content)
   except httpx.ResponseNotRead:
@@ -271,6 +279,8 @@ def describe_response(response: httpx.Response) -> str:
 def describe_exchange(
   response: httpx.Response | None,
   request: httpx.Request | None = None,
+  *,
+  include_body: bool = True,
 ) -> str:
   """Render a test's last request and response for its failure report.
 
@@ -279,11 +289,12 @@ def describe_exchange(
   `< (no response)`. Returns an empty string when nothing was sent.
   """
   if response is not None:
-    return (
-      f"{describe_request(response.request)}\n{describe_response(response)}"
-    )
+    sent = describe_request(response.request, include_body=include_body)
+    received = describe_response(response, include_body=include_body)
+    return f"{sent}\n{received}"
   if request is not None:
-    return f"{describe_request(request)}\n< (no response)"
+    sent = describe_request(request, include_body=include_body)
+    return f"{sent}\n< (no response)"
   return ""
 
 
@@ -301,6 +312,7 @@ class BaseIntegrationTest(absltest.TestCase):
   """Agnostic foundation for all UCP protocol and capability tests."""
 
   server_profile: UcpProfile | None = None
+  include_http_bodies = True
 
   # Headers that make the test's requests user-authenticated, such as
   # `Authorization: Bearer <token>`. None for a test that acts for no
@@ -381,7 +393,10 @@ class BaseIntegrationTest(absltest.TestCase):
     self._last_request = request
     self._last_response = None
     if self._verbose_http:
-      logging.info("HTTP request\n%s", describe_request(request))
+      logging.info(
+        "HTTP request\n%s",
+        describe_request(request, include_body=self.include_http_bodies),
+      )
 
   def _note_response(self, response: httpx.Response) -> None:
     """Keep the response for the failure report; log it under --verbose_http.
@@ -392,7 +407,10 @@ class BaseIntegrationTest(absltest.TestCase):
     response.read()
     self._last_response = response
     if self._verbose_http:
-      logging.info("HTTP response\n%s", describe_response(response))
+      logging.info(
+        "HTTP response\n%s",
+        describe_response(response, include_body=self.include_http_bodies),
+      )
 
   def describe_last_exchange(self) -> str:
     """Return the test's last request and response, for its failure report.
@@ -405,6 +423,7 @@ class BaseIntegrationTest(absltest.TestCase):
     return describe_exchange(
       getattr(self, "_last_response", None),
       getattr(self, "_last_request", None),
+      include_body=self.include_http_bodies,
     )
 
   @property
@@ -674,12 +693,12 @@ class BaseIntegrationTest(absltest.TestCase):
     expected = (
       [expected_code] if isinstance(expected_code, int) else expected_code
     )
+    body = f". Response: {response.text}" if self.include_http_bodies else ""
     self.assertIn(
       response.status_code,
       expected,
       msg=(
         f"Expected status {expected}, got {response.status_code} for"
-        f" {response.request.method} {response.request.url}. Response:"
-        f" {response.text}"
+        f" {response.request.method} {response.request.url}{body}"
       ),
     )
