@@ -67,7 +67,8 @@ def _achievable_two_discounts(price, percentage1, percentage2) -> set[int]:
 
   Covers cumulative stacking (both on the original price) and sequential
   stacking (the second on the remaining balance) in either order, with the
-  amounts rounded per code or once on the combined value.
+  amounts rounded per code or once on the combined value. A sequential
+  business may take the second code off the rounded or the exact remainder.
   """
   d1 = _percent_of(price, percentage1)
   d2 = _percent_of(price, percentage2)
@@ -80,6 +81,13 @@ def _achievable_two_discounts(price, percentage1, percentage2) -> set[int]:
       achievable |= {
         a + b for b in _rounding_bounds(_percent_of(price - a, second))
       }
+    # Each step computed on exact values and rounded on its own, e.g. 1999
+    # with 10% then 20%: floor(199.9) + floor(359.82) = 558.
+    achievable |= {
+      a + b
+      for a in _rounding_bounds(exact_first)
+      for b in _rounding_bounds(_percent_of(price - exact_first, second))
+    }
     achievable |= _rounding_bounds(
       exact_first + _percent_of(price - exact_first, second)
     )
