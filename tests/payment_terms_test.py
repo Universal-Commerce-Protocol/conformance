@@ -15,6 +15,7 @@
 """Offline regression tests for PT-006 (accepted payment term on order)."""
 
 import copy
+import json
 import unittest
 
 from common.payments import terms_test
@@ -261,6 +262,7 @@ def _run_pt006(
   order_response: dict | None = None,
   on_put=None,
   recorded: list[tuple[str, str]] | None = None,
+  completions: list[dict] | None = None,
 ) -> None:
   """Run PT-006 against an in-process httpx.MockTransport fake."""
   state = {
@@ -288,6 +290,8 @@ def _run_pt006(
         state["checkout"] = on_put(state["checkout"], request)
       return httpx.Response(200, json=state["checkout"])
     if request.method == "POST" and path == "/checkout-sessions/chk_1/complete":
+      if completions is not None:
+        completions.append(json.loads(request.content))
       return httpx.Response(200, json=completed)
     if request.method == "GET" and path == "/orders/ord_1":
       return httpx.Response(200, json=order)
@@ -722,6 +726,147 @@ class PT006AcceptedTermOrderTest(unittest.TestCase):
     self.assertEqual(
       recorded[put_idx + 1], ("POST", "/checkout-sessions/chk_1/complete")
     )
+
+  def test_complete_sends_empty_payment_for_a_deferred_term_without_handlers(
+    self,
+  ):
+    """Nothing due at completion and no handler offered: payment is {}."""
+    completions: list[dict] = []
+    _run_pt006(completions=completions)
+    self.assertEqual(completions, [{"payment": {}}])
+
+  def test_complete_treats_a_handler_map_of_empty_lists_as_no_handler(self):
+    """A handler map whose lists are all empty offers no handler."""
+    completions: list[dict] = []
+    ready = _checkout()
+    ready["ucp"]["payment_handlers"] = {"com.example.mock": []}
+    _run_pt006(ready_checkout=ready, completions=completions)
+    self.assertEqual(completions, [{"payment": {}}])
+
+  def test_complete_sends_an_instrument_when_a_handler_is_offered(self):
+    """A checkout that offers a payment handler completes with an instrument."""
+    completions: list[dict] = []
+    ready = _checkout()
+    ready["ucp"]["payment_handlers"] = {
+      "com.example.mock": [{"id": "mock_payment_handler", "version": "1"}]
+    }
+    _run_pt006(ready_checkout=ready, completions=completions)
+    self.assertEqual(len(completions), 1)
+    self.assertTrue(completions[0]["payment"]["instruments"])
+
+  def test_complete_sends_an_instrument_when_a_schedule_is_immediate(self):
+    """An immediate schedule is due at completion, so an instrument is sent."""
+    completions: list[dict] = []
+    _run_pt006(
+      ready_checkout=_checkout(selected_term_id="term_full"),
+      order_response=_order(accepted_term=_full_term()),
+      completions=completions,
+    )
+    self.assertEqual(len(completions), 1)
+    self.assertTrue(completions[0]["payment"]["instruments"])
+
+  def test_complete_sends_an_instrument_when_the_checkout_is_unreadable(self):
+    """A term or handler map that cannot be read keeps the instrument."""
+
+    def untyped_schedule(ready):
+      del ready["payment"]["terms"][0]["schedules"][0]["type"]
+
+    def no_selection(ready):
+      del ready["payment"]["selected_term_id"]
+      del ready["payment"]["terms"][0]["id"]
+
+    def handlers_not_a_list(ready):
+      ready["ucp"]["payment_handlers"] = {"com.example.mock": None}
+
+    def handlers_missing(ready):
+      del ready["ucp"]["payment_handlers"]
+
+    for mutate in (
+      untyped_schedule,
+      no_selection,
+      handlers_not_a_list,
+      handlers_missing,
+    ):
+      with self.subTest(case=mutate.__name__):
+        ready = _checkout()
+        mutate(ready)
+        payload = terms_test.PaymentTermsTest._completion_payload(ready)
+        self.assertTrue(payload["payment"]["instruments"])
+
+
+def _run_selection_test(test_name: str, message: dict | None) -> None:
+  """Run a term selection test against a fake that keeps its own term.
+
+  The fake answers every update with `term_split_2` selected. When the
+  update asked for anything else it attaches `message`, so the test under
+  run sees a selection that was not honored and must find the report.
+  """
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    if request.method == "POST" and path == "/checkout-sessions":
+      return httpx.Response(201, json=_checkout())
+    if request.method == "GET" and path == "/checkout-sessions/chk_1":
+      return httpx.Response(200, json=_checkout())
+    if request.method == "PUT" and path == "/checkout-sessions/chk_1":
+      requested = (json.loads(request.content).get("payment") or {}).get(
+        "selected_term_id"
+      )
+      changed = requested not in (None, "term_split_2")
+      messages = [message] if changed and message is not None else None
+      return httpx.Response(200, json=_checkout(messages=messages))
+    return httpx.Response(404, json={"detail": f"unexpected {path}"})
+
+  class Probe(terms_test.PaymentTermsTest):
+    def runTest(self):  # noqa: N802
+      """Do nothing; individual test methods are invoked directly."""
+
+  probe = Probe()
+  probe.base_url = "https://store.example"
+  probe.discovery_url = "https://store.example/.well-known/ucp"
+  probe.conformance_config = {"ucp_version": "2026-08-25", "currency": "USD"}
+  probe._shopping_service_endpoint = "https://store.example"
+  with httpx.Client(
+    base_url="https://store.example",
+    transport=httpx.MockTransport(handler),
+  ) as client:
+    probe.client = client
+    getattr(probe, test_name)()
+
+
+class TermChangeReportTypeTest(unittest.TestCase):
+  """PT-004 and PT-005 accept the change report only as a warning."""
+
+  TESTS = (
+    "test_selecting_each_term_recomputes_the_checkout",
+    "test_unresolvable_selection_is_not_silently_substituted",
+  )
+
+  def test_a_warning_reports_the_change(self):
+    """A `payment_term_changed` message of type warning satisfies both."""
+    for name in self.TESTS:
+      with self.subTest(test=name):
+        _run_selection_test(name, _TERM_CHANGED_WARNING)
+
+  def test_a_non_warning_message_does_not_report_the_change(self):
+    """The same code on an info or untyped message is not the warning."""
+    cases = [("info", _TERM_CHANGED_INFO), ("untyped", _TERM_CHANGED_UNTYPED)]
+    for name in self.TESTS:
+      for label, message in cases:
+        with (
+          self.subTest(test=name, message=label),
+          self.assertRaisesRegex(AssertionError, "payment_term_changed"),
+        ):
+          _run_selection_test(name, message)
+
+  def test_no_message_does_not_report_the_change(self):
+    """An unreported change fails both tests."""
+    for name in self.TESTS:
+      with (
+        self.subTest(test=name),
+        self.assertRaisesRegex(AssertionError, "payment_term_changed"),
+      ):
+        _run_selection_test(name, None)
 
 
 if __name__ == "__main__":

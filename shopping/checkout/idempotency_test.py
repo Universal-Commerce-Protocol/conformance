@@ -125,7 +125,7 @@ class IdempotencyTest(ShoppingIntegrationTestBase):
     When the same update request is sent multiple times,
     Then the subsequent responses should match the first response exactly,
     and a modified update request with the same key should result in a 409
-    Conflict.
+    Conflict that leaves the checkout as the first update left it.
     """
     response_json = self.create_checkout_session()
     checkout_obj = checkout.Checkout(**response_json)
@@ -179,6 +179,32 @@ class IdempotencyTest(ShoppingIntegrationTestBase):
       headers=headers,
     )
     self.assert_response_status(response3, 409)
+
+    # 4. The rejected update was not executed. signatures.md, Idempotency
+    # Key Requirements: on a mismatched payload, reject with 409 Conflict
+    # and "do not execute". A server that applies the update and only then
+    # answers 409 passes step 3, so read the checkout back.
+    response4 = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_obj.id}"),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response4, 200)
+    first = response1.json()
+    after = response4.json()
+    self.assertEqual(
+      [li.get("quantity") for li in after.get("line_items", [])],
+      [li.get("quantity") for li in first.get("line_items", [])],
+      msg=(
+        "Idempotency Update Failed: the update rejected with 409 changed "
+        "the line item quantities."
+      ),
+    )
+    self.assertEqual(
+      after.get("totals"),
+      first.get("totals"),
+      msg="Idempotency Update Failed: the update rejected with 409 changed "
+      "the totals.",
+    )
 
   @outside_catalog(
     "checkout/rest.md, Specific Header Requirements (rendered by the "

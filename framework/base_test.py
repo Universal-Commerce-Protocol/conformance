@@ -28,7 +28,7 @@ from absl.testing import absltest
 from framework.agent_profile_server import AgentProfileServer
 from framework.constants import DEFAULT_UCP_VERSION
 from framework.content_digest import add_content_digest
-from framework.decorators import spec_marker
+from framework.decorators import VERSION_RE, spec_marker
 from framework.discovery import (
   UcpProfile,
   fetch_server_profile,
@@ -38,12 +38,13 @@ from framework.outcomes import (
   CAPABILITY,
   ENVIRONMENT,
   NO_TRIGGER,
+  NOT_APPLICABLE_PREFIX,
   NOT_EXERCISED,
   skip_reason,
 )
 from framework.requirements import Catalog, CatalogError, load_catalog
 from framework.versions import MODES as VERSION_GATING_MODES
-from framework.versions import applicability
+from framework.versions import advertised_version, applicability
 import httpx
 
 # Re-exported so suites can keep importing the default release from the base
@@ -233,7 +234,9 @@ def _body_text(content: bytes | None) -> str:
     return text
 
 
-def describe_request(request: httpx.Request) -> str:
+def describe_request(
+  request: httpx.Request, *, include_body: bool = True
+) -> str:
   """Render a request for the log: line, shown headers, body."""
   lines = [f"> {request.method} {request.url}"]
   for name, value in request.headers.items():
@@ -242,6 +245,8 @@ def describe_request(request: httpx.Request) -> str:
       lines.append(f"> {name}: <redacted>")
     elif lower in SHOWN_REQUEST_HEADERS:
       lines.append(f"> {name}: {value}")
+  if not include_body:
+    return "\n".join(lines)
   try:
     body = _body_text(request.content)
   except httpx.RequestNotRead:
@@ -251,13 +256,17 @@ def describe_request(request: httpx.Request) -> str:
   return "\n".join(lines)
 
 
-def describe_response(response: httpx.Response) -> str:
+def describe_response(
+  response: httpx.Response, *, include_body: bool = True
+) -> str:
   """Render a response for the log: status, content type, body."""
   request = response.request
   lines = [f"< {response.status_code} for {request.method} {request.url}"]
   content_type = response.headers.get("content-type")
   if content_type:
     lines.append(f"< Content-Type: {content_type}")
+  if not include_body:
+    return "\n".join(lines)
   try:
     body = _body_text(response.content)
   except httpx.ResponseNotRead:
@@ -270,6 +279,8 @@ def describe_response(response: httpx.Response) -> str:
 def describe_exchange(
   response: httpx.Response | None,
   request: httpx.Request | None = None,
+  *,
+  include_body: bool = True,
 ) -> str:
   """Render a test's last request and response for its failure report.
 
@@ -278,11 +289,12 @@ def describe_exchange(
   `< (no response)`. Returns an empty string when nothing was sent.
   """
   if response is not None:
-    return (
-      f"{describe_request(response.request)}\n{describe_response(response)}"
-    )
+    sent = describe_request(response.request, include_body=include_body)
+    received = describe_response(response, include_body=include_body)
+    return f"{sent}\n{received}"
   if request is not None:
-    return f"{describe_request(request)}\n< (no response)"
+    sent = describe_request(request, include_body=include_body)
+    return f"{sent}\n< (no response)"
   return ""
 
 
@@ -300,6 +312,13 @@ class BaseIntegrationTest(absltest.TestCase):
   """Agnostic foundation for all UCP protocol and capability tests."""
 
   server_profile: UcpProfile | None = None
+  include_http_bodies = True
+
+  # Headers that make the test's requests user-authenticated, such as
+  # `Authorization: Bearer <token>`. None for a test that acts for no
+  # particular user; a test that acts for one sets them (see
+  # `get_headers`), and they ride on every request it sends from then on.
+  user_headers: dict[str, str] | None = None
 
   # Conformance input used when --conformance_input is not given. A vertical's
   # base class points this at its bundled sample fixture. It is resolved here,
@@ -374,7 +393,10 @@ class BaseIntegrationTest(absltest.TestCase):
     self._last_request = request
     self._last_response = None
     if self._verbose_http:
-      logging.info("HTTP request\n%s", describe_request(request))
+      logging.info(
+        "HTTP request\n%s",
+        describe_request(request, include_body=self.include_http_bodies),
+      )
 
   def _note_response(self, response: httpx.Response) -> None:
     """Keep the response for the failure report; log it under --verbose_http.
@@ -385,7 +407,10 @@ class BaseIntegrationTest(absltest.TestCase):
     response.read()
     self._last_response = response
     if self._verbose_http:
-      logging.info("HTTP response\n%s", describe_response(response))
+      logging.info(
+        "HTTP response\n%s",
+        describe_response(response, include_body=self.include_http_bodies),
+      )
 
   def describe_last_exchange(self) -> str:
     """Return the test's last request and response, for its failure report.
@@ -398,6 +423,7 @@ class BaseIntegrationTest(absltest.TestCase):
     return describe_exchange(
       getattr(self, "_last_response", None),
       getattr(self, "_last_request", None),
+      include_body=self.include_http_bodies,
     )
 
   @property
@@ -459,6 +485,50 @@ class BaseIntegrationTest(absltest.TestCase):
     if not result.applies:
       self.skipTest(result.skip_reason)
 
+  def advertised_release(self, *capabilities: str) -> str | None:
+    """Return the version the server advertises for the capabilities.
+
+    The version of the first of them it offers, else its profile's own;
+    None when it advertises none, or when its profile is not known.
+    """
+    if self.server_profile is None:
+      return None
+    return advertised_version(self.server_profile, capabilities)
+
+  def server_implements(self, release: str, *capabilities: str) -> bool:
+    """Return whether the server implements a release, or a later one.
+
+    For behavior a release introduced on a page the catalog doesn't cover,
+    where no rule carries the version and `spec_assert` can't decide. The
+    version compared is the one the server advertises for the first of the
+    capabilities it offers, else its profile's own. A server that advertises
+    no version, or one that isn't a release date, is taken to implement the
+    current specification, as `framework.versions` takes it.
+
+    When the server's profile is not known, nothing is known to be
+    implemented and the answer is False. That suits a caller that acts on
+    True, such as one that skips for a credential only the newer release
+    asks for. A test that doesn't apply to an older server must not skip on
+    a bare False: it calls `skip_unless_server_implements`, which stands
+    aside when the profile is not known or version gating is off, as the
+    version check of `spec_assert` tests does.
+
+    Args:
+      release: A release date, such as "2026-08-25".
+      *capabilities: The capabilities the behavior belongs to.
+
+    Returns:
+      True when the server's version is `release` or later; False when it
+      is earlier, or when the server's profile is not known.
+
+    """
+    if self.server_profile is None:
+      return False
+    advertised = self.advertised_release(*capabilities)
+    if not advertised or not VERSION_RE.match(advertised):
+      return True
+    return advertised >= release
+
   def _start_agent_server(self) -> None:
     agent_port = FLAGS.mock_agent_port if FLAGS.is_parsed() else 8285
     webhook_port = FLAGS.mock_webhook_port if FLAGS.is_parsed() else 8284
@@ -507,6 +577,57 @@ class BaseIntegrationTest(absltest.TestCase):
     """
     self.skipTest(skip_reason(NOT_EXERCISED, what))
 
+  def skip_not_applicable(self, why: str) -> NoReturn:
+    """Skip because the server's version doesn't state what the test checks.
+
+    A `spec_assert` test is skipped this way before it starts, from the
+    rules it cites. This is for a test of a rule on a page the catalog
+    doesn't cover, which has to decide for itself (see
+    `skip_unless_server_implements`). The runner records it as not
+    applicable, an outcome that never counts against the server.
+
+    Args:
+      why: The version the server implements and what it doesn't state,
+        such as "the server implements 2026-04-08, which doesn't state the
+        rule (introduced in 2026-08-25)".
+
+    """
+    self.skipTest(f"{NOT_APPLICABLE_PREFIX} {why}")
+
+  def skip_unless_server_implements(
+    self, release: str, *capabilities: str, what: str
+  ) -> None:
+    """Skip as not applicable if the server's version predates a release.
+
+    The version check of a test whose rule is on a page the catalog doesn't
+    cover: no rule carries the release that introduced it, so the test
+    names the release. Like the check `spec_assert` tests get before they
+    start (`_verify_rules_apply`), it stands aside when version gating is
+    off (`--version_gating=off` or `FLAGS_version_gating=off`) or the
+    server's profile is not known, and the test runs.
+
+    Call it before anything else that can skip the test, `require_trigger`
+    included, so that a server the rule doesn't bind is recorded as not
+    applicable whatever its fixtures declare.
+
+    Args:
+      release: The release that introduced the rule, such as "2026-08-25".
+      *capabilities: The capabilities the rule belongs to (see
+        `server_implements`).
+      what: What the release introduced, worded to follow "which doesn't
+        state", such as "that stored user state needs a user-authenticated
+        request".
+
+    """
+    if not _version_gating_enabled() or self.server_profile is None:
+      return
+    if self.server_implements(release, *capabilities):
+      return
+    self.skip_not_applicable(
+      f"the server implements {self.advertised_release(*capabilities)}, "
+      f"which doesn't state {what} (introduced in {release})"
+    )
+
   def skip_unless_webhooks_reachable(self) -> None:
     """Skip if the server can't reach the mock webhook server.
 
@@ -527,13 +648,42 @@ class BaseIntegrationTest(absltest.TestCase):
     request_id: str | None = None,
     custom_profile_url: str | None = None,
   ) -> dict[str, str]:
-    """Generate standard UCP transport headers."""
+    """Generate standard UCP transport headers.
+
+    If `self.user_headers` is set, those headers are merged last and replace
+    any existing header of the same name regardless of case.
+    """
     profile_url = custom_profile_url or agent_profile_url()
-    return {
+    headers = {
       "UCP-Agent": f'profile="{profile_url}"',
       "idempotency-key": idempotency_key or str(uuid.uuid4()),
       "request-id": request_id or str(uuid.uuid4()),
       "Content-Type": "application/json",
+    }
+    if self.user_headers:
+      # Header names are case-insensitive: drop what the user's replace.
+      replaced = {name.lower() for name in self.user_headers}
+      headers = {
+        name: value
+        for name, value in headers.items()
+        if name.lower() not in replaced
+      }
+      headers.update(self.user_headers)
+    return headers
+
+  def credential_free_headers(self) -> dict[str, str]:
+    """Return the transport headers with every credential left out.
+
+    What remains names the platform (UCP-Agent) and the request
+    (Idempotency-Key, Request-Id, Content-Type); nothing authenticates it,
+    neither the platform nor a user the test acts for.
+    """
+    dropped = {"request-signature", "authorization", "x-api-key"}
+    dropped.update(name.lower() for name in self.user_headers or {})
+    return {
+      name: value
+      for name, value in self.get_headers().items()
+      if name.lower() not in dropped
     }
 
   def assert_response_status(
@@ -543,12 +693,12 @@ class BaseIntegrationTest(absltest.TestCase):
     expected = (
       [expected_code] if isinstance(expected_code, int) else expected_code
     )
+    body = f". Response: {response.text}" if self.include_http_bodies else ""
     self.assertIn(
       response.status_code,
       expected,
       msg=(
         f"Expected status {expected}, got {response.status_code} for"
-        f" {response.request.method} {response.request.url}. Response:"
-        f" {response.text}"
+        f" {response.request.method} {response.request.url}{body}"
       ),
     )

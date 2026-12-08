@@ -51,7 +51,7 @@ The conformance tests are designed to be run against _any_ UCP server implementa
 
 Your server must be populated with test data (products, inventory, shipping rates, discounts) that match the expectations defined in your test configuration.
 
-You can use the default [flower_shop test data](shopping/fixtures/flower_shop) as a reference for what data is needed.
+You can use the default [flower_shop test data](shopping/fixtures/flower_shop) as a reference for what data is needed. [shopping/fixtures/README.md](shopping/fixtures/README.md) lists every key the tests read, and which tests skip when an optional key (a _trigger_) is left out.
 
 ### 2. Configure Conformance Input (`conformance_input.json`)
 
@@ -90,6 +90,11 @@ Example `conformance_input.json`:
 - `items`: List of items available on your server. The first item in this list will be used for standard checkout tests.
 - `out_of_stock_item`: An item ID that should trigger an out-of-stock error (status `409`) when trying to complete checkout.
 - `non_existent_item`: An item ID that does not exist in your catalog, used to test invalid input handling.
+- `catalog`: **Optional**. Used by `shopping/catalog/catalog_test.py`, whose tests run when your profile advertises `dev.ucp.shopping.catalog.search` or `dev.ucp.shopping.catalog.lookup`. The lookup tests that need a known product find it by search, so they also need the search capability. These tests send no user token, so a capability you gate with a scope in identity linking `config.scopes` is skipped.
+  - `search_query`: A query that returns at least one product. Tests that need a product skip without it.
+  - `max_lookup_ids`: Your lookup batch limit. When set, a lookup with one more identifier must answer `400` with `request_too_large`.
+- `identity_linking`: **Optional**. Used by `common/identity_linking/identity_linking_test.py`, whose tests run when your profile advertises `dev.ucp.common.identity_linking`. They read your protected-resource and authorization server metadata, and send one request with a made-up token to an operation you gate.
+  - `request`: An operation gated by a scope in your `config.scopes`, as `{"path": "/catalog/search", "body": {...}}` on your shopping REST endpoint. It must answer the made-up token with `401` and the full `identity_required` challenge. Without it, the test uses a catalog search for `catalog.search_query` when you gate catalog search, and skips otherwise.
 
 ### 3. Configure Test Fixtures (`test_fixtures.json`)
 
@@ -171,8 +176,8 @@ Example `test_fixtures.json`:
   - `valid_discount_code_2` & `expected_discount_percentage_2`: **Optional**. Used for testing multiple discount codes applied sequentially. If your server does not support multiple discounts or you don't configure this, the corresponding test will be skipped.
   - `valid_fixed_discount_code` & `expected_fixed_discount_reduction`: **Optional**. Used for testing fixed-amount discounts. If your server only supports percentage discounts or you don't configure this, the test will be skipped.
 - **Fulfillment Configuration**:
-  - `known_customer`: **Optional**. A buyer your server recognizes by email and stores addresses for, with the stored address contents (response-schema field names). Used by the stored-address injection, selection, and reuse tests; each skips if this is not configured. Address ids are read from your server's responses, so only the contents must match.
-  - `known_customer_without_address`: **Optional**. A buyer your server recognizes but has no stored addresses for. The corresponding test skips if not configured.
+  - `known_customer`: **Optional**. A buyer your server recognizes and stores addresses for, with the stored address contents (response-schema field names). Used by the stored-address injection, selection, and reuse tests; each skips if this is not configured. Address ids are read from your server's responses, so only the contents must match. Add `headers`, such as `{"Authorization": "Bearer <token>"}`, with the credentials that authenticate this buyer: the tests send them on every request they make for the buyer. A server that implements 2026-08-25 or later must not return a buyer's saved addresses to a request that is not user-authenticated, so against it these tests skip unless `headers` is declared; without `headers` they ask with the buyer's email alone.
+  - `known_customer_without_address`: **Optional**. A buyer your server recognizes but has no stored addresses for. The corresponding test skips if not configured. It takes `headers` the same way.
   - `free_shipping_min_subtotal`: **Optional**. Order subtotal (major units) at which your server offers a zero-cost fulfillment option. The threshold test skips if not configured.
   - `free_shipping_item_sku`: **Optional**. An item SKU eligible for free shipping regardless of order value. The item test skips if not configured.
   - `dynamic_fulfillment`: **Optional**. Destination/option pairs for the dynamic fulfillment test: each case declares a destination address (response-schema field names) and the option id your server returns for that destination. The test verifies that updating the fulfillment address to the domestic destination makes that destination's option available, and likewise for the international destination; it skips if not configured.

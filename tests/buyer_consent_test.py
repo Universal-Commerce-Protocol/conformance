@@ -22,6 +22,7 @@ import json
 import unittest
 from unittest import mock
 
+from framework.outcomes import NOT_EXERCISED, skip_category
 import httpx
 from shopping.base import DynamicFixtureContext
 
@@ -73,18 +74,33 @@ class MockBusiness:
     self.record_platform_choice = True
     self.recorded_granted_override: bool | None = None
     self.drop_purpose_on_update: str | None = None
+    self.bundle_child = False
+    self.update_response_consent: dict | None = None
     self.updates: list[dict] = []
 
-  def checkout(self) -> dict:
+  def checkout(self, consent: dict | None = None) -> dict:
     """Return the checkout as the business serves it."""
+    line_items = [
+      {"id": "li_1", "item": {"id": "sku_1", "price": 3500}, "quantity": 1}
+    ]
+    if self.bundle_child:
+      line_items.append(
+        {
+          "id": "li_2",
+          "item": {"id": "sku_2", "price": 0},
+          "quantity": 1,
+          "parent_id": "li_1",
+        }
+      )
     return {
       "id": "chk_1",
       "currency": "USD",
       "status": "incomplete",
-      "line_items": [
-        {"id": "li_1", "item": {"id": "sku_1", "price": 3500}, "quantity": 1}
-      ],
-      "buyer": {"email": "consent@example.com", "consent": self.consent},
+      "line_items": line_items,
+      "buyer": {
+        "email": "consent@example.com",
+        "consent": self.consent if consent is None else consent,
+      },
       "payment": {"instruments": self.instruments},
     }
 
@@ -98,7 +114,9 @@ class MockBusiness:
         body = json.loads(request.content)
         self.updates.append(body)
         self.apply(body["buyer"]["consent"])
-        return httpx.Response(200, json=self.checkout())
+        return httpx.Response(
+          200, json=self.checkout(self.update_response_consent)
+        )
       if request.method == "GET":
         return httpx.Response(200, json=self.checkout())
     return httpx.Response(404, json={"error": f"{request.method} {path}"})
@@ -173,12 +191,39 @@ class BuyerConsentTest(unittest.TestCase):
     self.run_check(business)
     self.assertEqual(business.updates[0]["payment"], {"instruments": []})
 
+  def test_update_keeps_the_parent_of_a_bundle_child(self):
+    """A line that names a parent is sent back with that parent_id."""
+    business = MockBusiness()
+    business.bundle_child = True
+    self.run_check(business)
+    lines = {li["id"]: li for li in business.updates[0]["line_items"]}
+    self.assertNotIn("parent_id", lines["li_1"])
+    self.assertEqual(lines["li_2"]["parent_id"], "li_1")
+
+  def test_fails_for_an_update_response_without_consent(self):
+    """An update response that drops buyer.consent fails."""
+    business = MockBusiness()
+    business.update_response_consent = {}
+    with self.assertRaisesRegex(AssertionError, "response to the confirm"):
+      self.run_check(business)
+
+  def test_fails_for_a_malformed_update_response(self):
+    """An update response whose consent lacks a description fails."""
+    business = MockBusiness()
+    malformed = advertised_consent()
+    del malformed[ANALYTICS]["description"]
+    business.update_response_consent = malformed
+    with self.assertRaisesRegex(AssertionError, "update response"):
+      self.run_check(business)
+
   def test_skips_when_no_consent_is_advertised(self):
     """A checkout with no consent options skips the check."""
     business = MockBusiness()
     business.consent = {}
-    with self.assertRaises(unittest.SkipTest):
+    with self.assertRaises(unittest.SkipTest) as raised:
       self.run_check(business)
+    category, _ = skip_category(str(raised.exception))
+    self.assertEqual(category, NOT_EXERCISED)
 
   def test_fails_for_segments_that_are_not_an_object(self):
     """Segments that are present but not an object fail."""
