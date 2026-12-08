@@ -15,6 +15,7 @@
 """Offline regression tests for PT-006 (accepted payment term on order)."""
 
 import copy
+import json
 import unittest
 
 from common.payments import terms_test
@@ -261,6 +262,7 @@ def _run_pt006(
   order_response: dict | None = None,
   on_put=None,
   recorded: list[tuple[str, str]] | None = None,
+  completions: list[dict] | None = None,
 ) -> None:
   """Run PT-006 against an in-process httpx.MockTransport fake."""
   state = {
@@ -288,6 +290,8 @@ def _run_pt006(
         state["checkout"] = on_put(state["checkout"], request)
       return httpx.Response(200, json=state["checkout"])
     if request.method == "POST" and path == "/checkout-sessions/chk_1/complete":
+      if completions is not None:
+        completions.append(json.loads(request.content))
       return httpx.Response(200, json=completed)
     if request.method == "GET" and path == "/orders/ord_1":
       return httpx.Response(200, json=order)
@@ -722,6 +726,72 @@ class PT006AcceptedTermOrderTest(unittest.TestCase):
     self.assertEqual(
       recorded[put_idx + 1], ("POST", "/checkout-sessions/chk_1/complete")
     )
+
+  def test_complete_sends_empty_payment_for_a_deferred_term_without_handlers(
+    self,
+  ):
+    """Nothing due at completion and no handler offered: payment is {}."""
+    completions: list[dict] = []
+    _run_pt006(completions=completions)
+    self.assertEqual(completions, [{"payment": {}}])
+
+  def test_complete_treats_a_handler_map_of_empty_lists_as_no_handler(self):
+    """A handler map whose lists are all empty offers no handler."""
+    completions: list[dict] = []
+    ready = _checkout()
+    ready["ucp"]["payment_handlers"] = {"com.example.mock": []}
+    _run_pt006(ready_checkout=ready, completions=completions)
+    self.assertEqual(completions, [{"payment": {}}])
+
+  def test_complete_sends_an_instrument_when_a_handler_is_offered(self):
+    """A checkout that offers a payment handler completes with an instrument."""
+    completions: list[dict] = []
+    ready = _checkout()
+    ready["ucp"]["payment_handlers"] = {
+      "com.example.mock": [{"id": "mock_payment_handler", "version": "1"}]
+    }
+    _run_pt006(ready_checkout=ready, completions=completions)
+    self.assertEqual(len(completions), 1)
+    self.assertTrue(completions[0]["payment"]["instruments"])
+
+  def test_complete_sends_an_instrument_when_a_schedule_is_immediate(self):
+    """An immediate schedule is due at completion, so an instrument is sent."""
+    completions: list[dict] = []
+    _run_pt006(
+      ready_checkout=_checkout(selected_term_id="term_full"),
+      order_response=_order(accepted_term=_full_term()),
+      completions=completions,
+    )
+    self.assertEqual(len(completions), 1)
+    self.assertTrue(completions[0]["payment"]["instruments"])
+
+  def test_complete_sends_an_instrument_when_the_checkout_is_unreadable(self):
+    """A term or handler map that cannot be read keeps the instrument."""
+
+    def untyped_schedule(ready):
+      del ready["payment"]["terms"][0]["schedules"][0]["type"]
+
+    def no_selection(ready):
+      del ready["payment"]["selected_term_id"]
+      del ready["payment"]["terms"][0]["id"]
+
+    def handlers_not_a_list(ready):
+      ready["ucp"]["payment_handlers"] = {"com.example.mock": None}
+
+    def handlers_missing(ready):
+      del ready["ucp"]["payment_handlers"]
+
+    for mutate in (
+      untyped_schedule,
+      no_selection,
+      handlers_not_a_list,
+      handlers_missing,
+    ):
+      with self.subTest(case=mutate.__name__):
+        ready = _checkout()
+        mutate(ready)
+        payload = terms_test.PaymentTermsTest._completion_payload(ready)
+        self.assertTrue(payload["payment"]["instruments"])
 
 
 if __name__ == "__main__":
