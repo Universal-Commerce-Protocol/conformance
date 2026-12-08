@@ -57,6 +57,7 @@ SUITE_REGISTRY: dict[str, list[str]] = {
     "common.payments.ap2_test",
     "common.payments.token_binding_test",
     "common.payments.terms_test",
+    "common.identity_linking.identity_linking_test",
   ],
   "shopping": [
     "shopping.cart.cart_test",
@@ -81,6 +82,7 @@ SUITE_REGISTRY: dict[str, list[str]] = {
     "shopping.validation.validation_test",
     "shopping.validation.invalid_input_test",
     "shopping.rest.json_bodies_test",
+    "shopping.catalog.catalog_test",
   ],
 }
 

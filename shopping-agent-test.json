@@ -11,14 +11,6 @@
           "schema": "https://ucp.dev/{ucp_version}/schemas/shopping/cart.json"
         }
       ],
-      "dev.ucp.shopping.checkout": [
-        {
-          "name": "dev.ucp.shopping.checkout",
-          "version": "{ucp_version}",
-          "spec": "https://ucp.dev/{ucp_version}/specification/checkout/",
-          "schema": "https://ucp.dev/{ucp_version}/schemas/shopping/checkout.json"
-        }
-      ],
       "dev.ucp.shopping.catalog.search": [
         {
           "name": "dev.ucp.shopping.catalog.search",
@@ -33,6 +25,14 @@
           "version": "{ucp_version}",
           "spec": "https://ucp.dev/{ucp_version}/specification/catalog/lookup/",
           "schema": "https://ucp.dev/{ucp_version}/schemas/shopping/catalog_lookup.json"
+        }
+      ],
+      "dev.ucp.shopping.checkout": [
+        {
+          "name": "dev.ucp.shopping.checkout",
+          "version": "{ucp_version}",
+          "spec": "https://ucp.dev/{ucp_version}/specification/checkout/",
+          "schema": "https://ucp.dev/{ucp_version}/schemas/shopping/checkout.json"
         }
       ],
       "dev.ucp.shopping.discount": [
