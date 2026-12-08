@@ -188,7 +188,9 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
     """Return the message codes carried by a raw response.
 
     When warning_only is True, restrict to messages with type == 'warning'
-    (message_warning.json); the default keeps existing callers unchanged.
+    (message_warning.json). The checks for `payment_term_changed` pass True:
+    terms.md requires the change to be reported "as a `payment_term_changed`
+    warning", so the same code on another message type does not report it.
     """
     return [
       m.get("code")
@@ -629,23 +631,25 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
       ):
         self.assertIn(
           _PT_WARNING_CODE,
-          self._warning_codes(raw),
+          self._warning_codes(raw, warning_only=True),
           f"the response kept '{term_id}' selected but rewrote it in "
           f"place ({self._term_shape(before)} -> "
           f"{self._term_shape(after)}) without reporting a "
           f"'{_PT_WARNING_CODE}' warning; a change to the term in "
           "effect must be detectable from the code alone "
-          f"(messages[] codes: {self._warning_codes(raw)})",
+          "(messages[] warning codes: "
+          f"{self._warning_codes(raw, warning_only=True)})",
         )
       if self._selected_id(raw) != term_id:
         self.assertIn(
           _PT_WARNING_CODE,
-          self._warning_codes(raw),
+          self._warning_codes(raw, warning_only=True),
           f"the update response selected "
           f"'{self._selected_id(raw)}' instead of the requested "
           f"'{term_id}' without reporting a '{_PT_WARNING_CODE}' "
           "warning; a changed selection must be detectable from the "
-          f"code alone (messages[] codes: {self._warning_codes(raw)})",
+          "code alone (messages[] warning codes: "
+          f"{self._warning_codes(raw, warning_only=True)})",
         )
       selected = self._selected_term(raw)
       total = self._total_amount(raw)
@@ -744,10 +748,11 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
       return
     self.assertIn(
       _PT_WARNING_CODE,
-      self._warning_codes(updated),
+      self._warning_codes(updated, warning_only=True),
       "accepting an unresolvable selection without a "
       f"'{_PT_WARNING_CODE}' warning is a silent substitution "
-      f"(messages[] codes: {self._warning_codes(updated)})",
+      "(messages[] warning codes: "
+      f"{self._warning_codes(updated, warning_only=True)})",
     )
 
   # ── PT-006: the accepted term travels to the order ──────────────────────
