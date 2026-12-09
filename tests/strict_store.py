@@ -206,11 +206,14 @@ class StrictStore:
       update_secret: The `X-Admin-Secret` the route takes. None for a
         store that takes any caller.
       update_refusal: The status it answers without that secret: 403, 401,
-        or 404 for a store that reveals nothing to other callers.
+        or 404 for a store that reveals nothing to other callers. Its
+        refusal repeats the secret it was given, as a careless server's
+        does.
       update_delivery: The order event the store delivers after an update.
         "full": the order as it now is. "stale": the order as it was.
-        "delta": the order's id and the member that changed. "none": no
-        delivery at all.
+        "delta": the order's id and the member that changed.
+        "delta_then_full": that delta, then the order as it now is.
+        "none": no delivery at all.
 
     """
     self.needs_buyer = needs_buyer
@@ -305,11 +308,12 @@ class StrictStore:
     self, order_id: str, headers: httpx.Headers
   ) -> httpx.Response:
     """Answer the admin route: update the order, then deliver the event."""
-    if (
-      self.update_secret is not None
-      and headers.get("x-admin-secret") != self.update_secret
-    ):
-      return httpx.Response(self.update_refusal, json={"detail": "Refused"})
+    presented = headers.get("x-admin-secret")
+    if self.update_secret is not None and presented != self.update_secret:
+      return httpx.Response(
+        self.update_refusal,
+        json={"detail": f"Refused: {presented!r} is not the secret"},
+      )
     order = self.orders.get(order_id)
     if order is None:
       return httpx.Response(404, json={"detail": "Order not found"})
@@ -342,12 +346,12 @@ class StrictStore:
           "totals": [{"type": "total", "amount": -100}],
         }
       ]
-    if self.update_delivery == "full":
+    if self.update_delivery in ("delta", "delta_then_full") and changed:
+      self._deliver({"id": order_id, changed: order[changed]})
+    if self.update_delivery in ("full", "delta_then_full"):
       self._deliver(order)
     elif self.update_delivery == "stale":
       self._deliver(before)
-    elif self.update_delivery == "delta" and changed:
-      self._deliver({"id": order_id, changed: order[changed]})
     return httpx.Response(200, json={"status": "accepted"})
 
   def _deliver(self, order: dict[str, Any]) -> None:

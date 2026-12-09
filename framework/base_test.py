@@ -22,7 +22,7 @@ import logging
 import os
 from pathlib import Path
 from typing import NoReturn
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 import uuid
 from absl import flags
 from absl.testing import absltest
@@ -58,6 +58,7 @@ __all__ = [
   "flag_value",
   "is_local_url",
   "merged_headers",
+  "redact_secrets",
 ]
 
 FLAGS = flags.FLAGS
@@ -236,6 +237,86 @@ REDACTED_HEADERS = (
   "simulation-secret",
   "x-api-key",
 )
+# What a log line or a failure report shows in place of a credential.
+REDACTED = "<redacted>"
+
+
+def _run_secrets() -> tuple[str, ...]:
+  """Return the secrets of this run that no log line or report may show.
+
+  The simulation secret: the fixtures' `order_update_request` can carry it
+  in the URL or the body as well as in a header (`{simulation_secret}`).
+  """
+  if not FLAGS.is_parsed():
+    return ()
+  secret = FLAGS["simulation_secret"].value
+  return (secret,) if isinstance(secret, str) and secret else ()
+
+
+def _secret_forms(secret: str) -> list[str]:
+  """Return a secret as it can be written on the wire, longest form first.
+
+  As it is, percent-encoded as in a URL or a form, and escaped as in a JSON
+  string.
+  """
+  forms = {
+    secret,
+    quote(secret, safe=""),
+    quote_plus(secret),
+    json.dumps(secret)[1:-1],
+    json.dumps(secret, ensure_ascii=False)[1:-1],
+  }
+  return sorted(forms, key=len, reverse=True)
+
+
+def redact_secrets(text: str) -> str:
+  """Return text with the run's simulation secret shown as `<redacted>`.
+
+  Credential headers are never shown (`REDACTED_HEADERS`). This covers the
+  rest of an exchange, its URL and both bodies, and any message that quotes
+  a response.
+  """
+  for secret in _run_secrets():
+    for form in _secret_forms(secret):
+      text = text.replace(form, REDACTED)
+    # A URL percent-encodes only the characters it has to, which need not
+    # match any form above. If decoding still finds the secret, the text is
+    # shown decoded, without it.
+    decoded = unquote(text)
+    if secret in decoded:
+      text = decoded.replace(secret, REDACTED)
+  return text
+
+
+class _RedactingFilter(logging.Filter):
+  """Keeps the run's secrets out of the records of a library's logger."""
+
+  def filter(self, record: logging.LogRecord) -> bool:
+    """Redact the record's message; the record itself is always kept."""
+    try:
+      message = record.getMessage()
+    except Exception:  # pylint: disable=broad-exception-caught
+      return True
+    redacted = redact_secrets(message)
+    if redacted != message:
+      record.msg, record.args = redacted, ()
+    return True
+
+
+_REDACTING_FILTER = _RedactingFilter()
+
+
+def _set_httpx_logging(verbose: bool) -> None:
+  """Set up httpx's own logger for a run.
+
+  httpx logs the method and URL of each request at INFO, which
+  --verbose_http turns on. That URL is the one sent, so the filter keeps the
+  simulation secret out of the line, as `describe_request` keeps it out of
+  the suite's own.
+  """
+  httpx_logger = logging.getLogger("httpx")
+  httpx_logger.setLevel(logging.INFO if verbose else logging.WARNING)
+  httpx_logger.addFilter(_REDACTING_FILTER)
 
 
 def _clip(text: str, limit: int = BODY_LIMIT) -> str:
@@ -259,14 +340,18 @@ def _body_text(content: bytes | None) -> str:
 def describe_request(
   request: httpx.Request, *, include_body: bool = True
 ) -> str:
-  """Render a request for the log: line, shown headers, body."""
-  lines = [f"> {request.method} {request.url}"]
+  """Render a request for the log: line, shown headers, body.
+
+  The simulation secret is shown as `<redacted>` wherever it was sent: in
+  the URL, in a shown header or in the body (see `redact_secrets`).
+  """
+  lines = [f"> {request.method} {redact_secrets(str(request.url))}"]
   for name, value in request.headers.items():
     lower = name.lower()
     if lower in REDACTED_HEADERS:
-      lines.append(f"> {name}: <redacted>")
+      lines.append(f"> {name}: {REDACTED}")
     elif lower in SHOWN_REQUEST_HEADERS:
-      lines.append(f"> {name}: {value}")
+      lines.append(f"> {name}: {redact_secrets(value)}")
   if not include_body:
     return "\n".join(lines)
   try:
@@ -274,16 +359,23 @@ def describe_request(
   except httpx.RequestNotRead:
     body = "(body not read)"
   if body:
-    lines.append(_clip(body))
+    # Redacted before it is cut, so that the cut cannot leave the start of
+    # a secret showing.
+    lines.append(_clip(redact_secrets(body)))
   return "\n".join(lines)
 
 
 def describe_response(
   response: httpx.Response, *, include_body: bool = True
 ) -> str:
-  """Render a response for the log: status, content type, body."""
+  """Render a response for the log: status, content type, body.
+
+  The simulation secret is shown as `<redacted>` in the request's URL and
+  in a body that repeats it (see `redact_secrets`).
+  """
   request = response.request
-  lines = [f"< {response.status_code} for {request.method} {request.url}"]
+  url = redact_secrets(str(request.url))
+  lines = [f"< {response.status_code} for {request.method} {url}"]
   content_type = response.headers.get("content-type")
   if content_type:
     lines.append(f"< Content-Type: {content_type}")
@@ -294,7 +386,7 @@ def describe_response(
   except httpx.ResponseNotRead:
     body = "(body not read)"
   if body:
-    lines.append(_clip(body))
+    lines.append(_clip(redact_secrets(body)))
   return "\n".join(lines)
 
 
@@ -370,10 +462,7 @@ class BaseIntegrationTest(absltest.TestCase):
     )
 
     self._verbose_http = bool(flag_value("verbose_http"))
-    httpx_logger = logging.getLogger("httpx")
-    httpx_logger.setLevel(
-      logging.INFO if self._verbose_http else logging.WARNING
-    )
+    _set_httpx_logging(self._verbose_http)
     # The last HTTP request/response on the test's client, for failure reports.
     self._last_request: httpx.Request | None = None
     self._last_response: httpx.Response | None = None

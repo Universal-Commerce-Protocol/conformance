@@ -25,6 +25,7 @@ order suite rather than in `core/`.
 """
 
 from absl.testing import absltest
+from framework.base_test import redact_secrets
 from framework.decorators import (
   requires_capability,
   scenario,
@@ -78,7 +79,7 @@ class SecurityTest(ShoppingIntegrationTestBase):
       msg=(
         f"{sent} was not refused without the right secret: the server "
         f"answered {response.status_code}, not 401 or 403. Response: "
-        f"{response.text}"
+        f"{redact_secrets(response.text)}"
       ),
     )
 

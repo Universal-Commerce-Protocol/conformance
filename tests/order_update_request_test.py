@@ -29,6 +29,7 @@ import unittest
 
 from absl.testing import flagsaver
 from framework.outcomes import ENVIRONMENT, NO_TRIGGER
+import httpx
 from shopping import base
 from shopping.order import (
   simulation_url_security_test,
@@ -37,6 +38,7 @@ from shopping.order import (
 )
 from tests.strict_store import (
   ORDER_UPDATE_REQUEST,
+  ORIGIN,
   StrictStore,
   failure,
   skipped,
@@ -83,6 +85,13 @@ def suite_test(case, method, store, declared=ORDER_UPDATE_REQUEST):
 def admin_requests(store):
   """Return the requests the store got on its admin route."""
   return [r for r in store.requests if r.url.path.startswith("/admin/")]
+
+
+def order_reads(store):
+  """Return the Get Order requests the store got."""
+  return [
+    r for r in store.requests if r.method == "GET" and "/orders/" in r.url.path
+  ]
 
 
 class FillOrderUpdateRequestTest(unittest.TestCase):
@@ -191,6 +200,59 @@ class FillOrderUpdateRequestTest(unittest.TestCase):
       base.describe_order_update_request({"url": "/ship/{order_id}"}),
       "POST /ship/{order_id}",
     )
+
+
+class SnapshotDifferencesTest(unittest.TestCase):
+  """`snapshot_differences` says where two snapshots of an entity differ."""
+
+  def test_empty_members_say_nothing(self):
+    """A member left out, a null one and an empty one are all the same."""
+    self.assertEqual(
+      base.snapshot_differences(
+        {"id": "ord_1", "messages": [], "fulfillment": {"events": []}},
+        {"id": "ord_1", "adjustments": None},
+      ),
+      [],
+    )
+
+  def test_each_difference_is_named_by_its_path(self):
+    """An extra member, a missing one, a changed value and a longer list."""
+    self.assertEqual(
+      base.snapshot_differences(
+        {
+          "currency": "USD",
+          "line_items": [{"id": "li_1", "quantity": 1}],
+          "totals": [{"amount": 100}],
+        },
+        {
+          "adjustments": [{"type": "refund"}],
+          "line_items": [{"id": "li_1", "quantity": 2}],
+          "totals": [{"amount": 100}, {"amount": 5}],
+        },
+      ),
+      [
+        "$.adjustments: extra ([{'type': 'refund'}]; Get Order has none)",
+        "$.currency: missing (Get Order has 'USD')",
+        "$.line_items[0].quantity: 2, Get Order has 1",
+        "$.totals: 2 entries, Get Order has 1",
+      ],
+    )
+
+  def test_a_number_is_not_a_boolean(self):
+    """`0` and `false` differ, and `1` and `true`, as they do in JSON."""
+    for expected, actual in ((0, False), (False, 0), (1, True), (True, 1)):
+      with self.subTest(expected=expected, actual=actual):
+        self.assertEqual(
+          base.snapshot_differences({"a": expected}, {"a": actual}),
+          [f"$.a: {actual!r}, Get Order has {expected!r}"],
+        )
+    for same in (0, 1, False, True):
+      with self.subTest(same=same):
+        self.assertEqual(
+          base.snapshot_differences({"a": same}, {"a": same}), []
+        )
+    # A number is its value, however it is written.
+    self.assertEqual(base.snapshot_differences({"a": 1}, {"a": 1.0}), [])
 
 
 class RequestOrderUpdateTest(unittest.TestCase):
@@ -317,7 +379,11 @@ class RequestOrderUpdateTest(unittest.TestCase):
     )
 
   def test_any_other_answer_outside_2xx_fails(self):
-    """A hook that breaks is not a skip; the message keeps the secret out."""
+    """A hook that breaks is not a skip; the message keeps the secret out.
+
+    Out of the request it quotes, and out of the server's answer, which
+    here repeats the secret it was given.
+    """
     probe, _, order_id = self._probe(update_refusal=500)
 
     with flagsaver.flagsaver(simulation_secret="not-the-secret"):
@@ -328,6 +394,7 @@ class RequestOrderUpdateTest(unittest.TestCase):
       "answered 500, not a 2xx",
       message,
     )
+    self.assertIn("Refused: '<redacted>' is not the secret", message)
     self.assertNotIn("not-the-secret", message)
 
   def test_another_secret_or_none_can_be_sent(self):
@@ -359,6 +426,26 @@ class TriggerOrderUpdateTest(unittest.TestCase):
       return store, probe.trigger_order_update(
         order_id, lambda: list(store.deliveries)
       )
+
+  def test_no_request_declared_skips_before_anything_is_sent(self):
+    """Without the trigger the server is asked nothing, Get Order included.
+
+    A server that declares no request is then skipped as having no
+    trigger, whatever it would answer a platform that reads an order.
+    """
+    store = StrictStore(order_update="ship")
+    probe = suite_test(
+      webhook_test.WebhookTest, "test_webhook_event_stream", store, None
+    )
+    order_id = probe.create_completed_order()
+    sent = len(store.requests)
+
+    outcome = skipped(
+      probe.trigger_order_update, order_id, lambda: list(store.deliveries)
+    )
+
+    self.assertEqual(outcome, (NO_TRIGGER, "order_update_request"))
+    self.assertEqual(len(store.requests), sent)
 
   def test_a_shipment_comes_back_as_one_update(self):
     """The order as it was, and the delivery that carries the shipment."""
@@ -473,6 +560,7 @@ class OrderUpdateSuiteTestsTest(unittest.TestCase):
         self.assertEqual(outcome, (NO_TRIGGER, "order_update_request"))
         self.assertEqual(len(store.deliveries), 1)
         self.assertEqual(admin_requests(store), [])
+        self.assertEqual(order_reads(store), [])
 
   def test_they_skip_on_a_store_without_the_endpoint(self):
     """The flower shop's request means nothing to another server."""
@@ -529,26 +617,67 @@ class OrderUpdateSuiteTestsTest(unittest.TestCase):
           )
 
   def test_a_delta_fails_them_for_what_it_leaves_out(self):
-    """The id and the changed member alone are not the order entity."""
-    for (case, method), complaint in zip(
-      UPDATE_TESTS,
-      (
-        # The stream test checks each delivery names the checkout.
-        "None != 'chk_1'",
-        "is not a fully populated order entity",
-      ),
-      strict=True,
-    ):
-      with self.subTest(test=method):
-        message = failure(
-          self._run,
-          case,
-          method,
-          order_update="ship",
-          update_delivery="delta",
-        )
+    """The id and the changed member alone are not the order entity.
 
-        self.assertIn(complaint, message)
+    Not even when the full entity follows: every delivery that shows the
+    update is checked, not only the last.
+    """
+    for delivery in ("delta", "delta_then_full"):
+      for (case, method), complaint in zip(
+        UPDATE_TESTS,
+        (
+          # The stream test checks each delivery names the checkout.
+          "None != 'chk_1'",
+          "is not a fully populated order entity",
+        ),
+        strict=True,
+      ):
+        with self.subTest(test=method, delivery=delivery):
+          message = failure(
+            self._run,
+            case,
+            method,
+            order_update="ship",
+            update_delivery=delivery,
+          )
+
+          self.assertIn(complaint, message)
+
+  def test_a_failure_after_the_update_reports_it_without_the_secret(self):
+    """The last exchange of such a failure is the update request itself.
+
+    A fixture may put `{simulation_secret}` in the URL and the body as well
+    as in a header. The report shows where it went, not what it was.
+    """
+    declared = {
+      "url": "/admin/orders/{order_id}/update?key={simulation_secret}",
+      "headers": {"X-Admin-Secret": "{simulation_secret}"},
+      "body": {"token": "{simulation_secret}"},
+    }
+    store = StrictStore(order_update="ship", update_delivery="delta")
+    case, method = UPDATE_TESTS[1]
+    test = suite_test(case, method, store, declared)
+    # The client a run has: it keeps the last exchange for the report.
+    test.client.close()
+    test._verbose_http = False
+    test.client = httpx.Client(
+      base_url=ORIGIN,
+      transport=httpx.MockTransport(store.handle),
+      event_hooks={
+        "request": [test._note_request],
+        "response": [test._note_response],
+      },
+    )
+    self.addCleanup(test.client.close)
+
+    with flagsaver.flagsaver(simulation_secret=SECRET):
+      failure(getattr(test, method))
+      exchange = test.describe_last_exchange()
+
+    self.assertIn(f"> POST {ORIGIN}/admin/orders/", exchange)
+    self.assertIn("/update?key=<redacted>", exchange)
+    self.assertIn('"token": "<redacted>"', exchange)
+    self.assertNotIn(SECRET, exchange)
 
 
 class SecretTestsTest(unittest.TestCase):

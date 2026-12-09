@@ -20,6 +20,9 @@ which leaves the unit test and makes pytest report the unit test itself as
 skipped: neither passed nor failed, so a failure that had become a skip
 would go unnoticed. No unit test here skips on purpose, so a skipped one is
 reported as failed, with the reason the code under test gave.
+
+A skip inside a `subTest` is caught the same way: pytest 9 reports it on
+that subtest, pytest 8 on the test that holds it.
 """
 
 from collections.abc import Generator

@@ -284,18 +284,17 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     """An update delivery is the full current-state snapshot, not a delta.
 
     The order is updated with the request the fixtures declare for it (the
-    sample server's ships the order). The latest delivery that shows the
-    order changed is checked as a fully populated order entity. What the
-    update is does not matter here: the rule is about the entity an update
-    delivery carries.
+    sample server's ships the order). Every delivery that shows the order
+    changed is checked as a fully populated order entity, so that a delta
+    followed by the full entity does not pass. What the update is does not
+    matter here: the rule is about the entity an update delivery carries.
     """
     checkout_id, order_id, _ = self._place_order()
     _, updates = self.trigger_order_update(
       order_id, lambda: self._events_for(order_id)
     )
-    self._assert_full_order_entity(
-      updates[-1]["payload"], checkout_id, order_id
-    )
+    for update in updates:
+      self._assert_full_order_entity(update["payload"], checkout_id, order_id)
 
   # ── order.md "Webhook Signature Verification" ───────────────────────────
   def _signed_event(self) -> dict[str, Any]:

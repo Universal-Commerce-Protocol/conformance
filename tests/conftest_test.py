@@ -134,16 +134,16 @@ class SkippedUnitTestFailsTheRunTest(unittest.TestCase):
     self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
     self.assertIn("A unit test here never skips.", run.stdout)
     self.assertIn("Skipped: no trigger declared: a hook", run.stdout)
-    # The test that skipped and the subtest that did; the other subtest,
-    # its test and the third test passed.
+    # The test that skipped, and the skip inside a subTest: pytest 9 reports
+    # that one on the subtest and passes its test, pytest 8 reports it on the
+    # test. Either way two fail, the third test passes and nothing is left
+    # as skipped.
     summary = run.stdout.splitlines()[-1]
-    self.assertIn("2 failed, 2 passed", summary)
+    self.assertRegex(summary, r"^2 failed, [12] passed\b")
     self.assertNotIn("skipped", summary)
-    self.assertIn("ExampleTest::test_the_suite_call_skips ", run.stdout)
+    self.assertIn("ExampleTest.test_the_suite_call_skips ", run.stdout)
     self.assertIn(
-      "(skip=True) "
-      "example_test.py::ExampleTest::test_the_suite_call_skips_in_a_subtest",
-      run.stdout,
+      "ExampleTest.test_the_suite_call_skips_in_a_subtest ", run.stdout
     )
 
   def test_without_the_configuration_the_same_run_succeeds(self):
@@ -151,7 +151,9 @@ class SkippedUnitTestFailsTheRunTest(unittest.TestCase):
     run = self._pytest(with_conftest=False)
 
     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-    self.assertIn("2 passed, 2 skipped", run.stdout.splitlines()[-1])
+    summary = run.stdout.splitlines()[-1]
+    self.assertIn("2 skipped", summary)
+    self.assertNotIn("failed", summary)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ from framework.base_test import (
   BaseIntegrationTest,
   flag_value,
   merged_headers,
+  redact_secrets,
 )
 from framework.decorators import requires_capability
 import httpx
@@ -462,10 +463,19 @@ def snapshot_differences(
 
   Returns:
     One line per difference; none when the snapshots are the same once
-    null and empty members are left out of both.
+    null and empty members are left out of both. Values are compared as
+    JSON has them, so `0` and `false` differ, as do `1` and `true`.
 
   """
-  expected, actual = _without_empties(expected), _without_empties(actual)
+  return _differences(
+    _without_empties(expected), _without_empties(actual), path, reference
+  )
+
+
+def _differences(
+  expected: Any, actual: Any, path: str, reference: str
+) -> list[str]:
+  """Return where two JSON values differ, their empties already left out."""
   if isinstance(expected, dict) and isinstance(actual, dict):
     found = []
     for key in sorted(set(expected) | set(actual)):
@@ -475,9 +485,7 @@ def snapshot_differences(
       elif key not in expected:
         found.append(f"{member}: extra ({actual[key]!r}; {reference} has none)")
       else:
-        found += snapshot_differences(
-          expected[key], actual[key], member, reference
-        )
+        found += _differences(expected[key], actual[key], member, reference)
     return found
   if isinstance(expected, list) and isinstance(actual, list):
     if len(expected) != len(actual):
@@ -485,9 +493,12 @@ def snapshot_differences(
     return [
       line
       for index, (want, got) in enumerate(zip(expected, actual, strict=True))
-      for line in snapshot_differences(want, got, f"{path}[{index}]", reference)
+      for line in _differences(want, got, f"{path}[{index}]", reference)
     ]
-  if expected != actual:
+  # In Python `0 == False` and `1 == True`; in JSON a number is no boolean.
+  if isinstance(expected, bool) != isinstance(actual, bool) or (
+    expected != actual
+  ):
     return [f"{path}: {actual!r}, {reference} has {expected!r}"]
   return []
 
@@ -893,7 +904,13 @@ class DynamicFixtureContext:
       if url.startswith("//"):
         return None
     elif url.startswith(("http://", "https://")):
-      if not urlsplit(url).netloc:
+      # `https://:80/...` and `https://user@/...` have a netloc and no
+      # host, so it is the host that is asked for.
+      try:
+        host = urlsplit(url).hostname
+      except ValueError:
+        return None
+      if not host:
         return None
     else:
       return None
@@ -1249,7 +1266,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     self.assertTrue(
       response.is_success,
       f"The order_update_request failed: {sent} answered {status}, not a "
-      f"2xx. Response: {response.text}",
+      f"2xx. Response: {redact_secrets(response.text)}",
     )
     return response
 
@@ -1266,7 +1283,8 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     Reads the order, sends the fixtures' request (`request_order_update`),
     and waits for a delivery that shows the order changed: one that arrives
     after the request and carries an order that differs from the order as
-    it was.
+    it was. Without the trigger the test skips before it reads the order,
+    so a server that declares none is asked nothing.
 
     What the update is, a shipment or a refund, is the business's own
     affair; the tests ask only that the order changed. A request that
@@ -1287,6 +1305,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       deliveries after the request that show it changed, at least one.
 
     """
+    declared = self.require_trigger("order_update_request")
     before = self.get_order(order_id)
     seen = len(deliveries())
     response = self.request_order_update(order_id)
@@ -1306,9 +1325,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     if found:
       return before, found
 
-    sent = describe_order_update_request(
-      self.require_trigger("order_update_request")
-    )
+    sent = describe_order_update_request(declared)
     changes = snapshot_differences(
       before, self.get_order(order_id), reference="the order as it was"
     )

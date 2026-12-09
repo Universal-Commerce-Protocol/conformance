@@ -87,7 +87,9 @@ given. `headers` go out with the suite's usual request headers and replace
 any of the same name, and a `body`, when declared, is sent as JSON.
 `{order_id}` becomes the order's ID and `{simulation_secret}` the value of
 `--simulation_secret`, wherever they appear in the URL, the header values or
-the strings of the body, so the secret itself stays out of the file.
+the strings of the body, so the secret itself stays out of the file. It stays
+out of the run's output as well: the `--verbose_http` log and the last
+exchange a failure reports show it as `<redacted>`.
 
 The request need not ship the order. `webhook_test.test_webhook_event_stream`
 and `webhook_structure_test.test_update_event_is_full_order_entity` ask only
