@@ -22,6 +22,7 @@ checkout payload builders and the checkout/order helpers the tests call.
 
 from collections.abc import Callable
 import csv
+from fractions import Fraction
 import json
 import logging
 import math
@@ -305,6 +306,27 @@ class DynamicFulfillmentFixture(TypedDict):
   international: DynamicFulfillmentCaseFixture
 
 
+class CatalogOptionSelectionFixture(TypedDict):
+  """One option selection of a catalog product, such as Color: Blue."""
+
+  name: str
+  label: str
+
+
+class CatalogProductWithOptionsFixture(TypedDict):
+  """A catalog product with configurable options, and a selection of them."""
+
+  id: str
+  selected: list[CatalogOptionSelectionFixture]
+
+
+class CatalogVariantFixture(TypedDict):
+  """A catalog product and one of its variants, each by its ID."""
+
+  product_id: str
+  variant_id: str
+
+
 class DynamicFixtureContext:
   """Context for loading dynamic test fixtures from configuration.
 
@@ -326,6 +348,10 @@ class DynamicFixtureContext:
     "free_shipping_min_subtotal": "get_free_shipping_min_subtotal",
     "free_shipping_item_sku": "get_free_shipping_item_sku",
     "dynamic_fulfillment": "get_dynamic_fulfillment",
+    "catalog_product_with_options": "get_catalog_product_with_options",
+    "catalog_variant": "get_catalog_variant",
+    "unit_price_item_sku": "get_unit_price_item_sku",
+    "catalog_search_default_page_size": "get_catalog_search_default_page_size",
   }
 
   def __init__(
@@ -690,6 +716,73 @@ class DynamicFixtureContext:
       domestic=domestic, international=international
     )
 
+  def get_catalog_product_with_options(
+    self,
+  ) -> CatalogProductWithOptionsFixture | None:
+    """Get a product with configurable options and a selection of them.
+
+    Returns None when the server under test declares none, in which case
+    the option-selection test skips. The key takes the product's `id` and
+    `selected`, a list of `{"name", "label"}` selections that at least one
+    of its variants matches. A selection that names an option twice is
+    malformed: a Get Product request names each option at most once.
+    """
+    val = self._get_test_fixture("catalog_product_with_options")
+    if not isinstance(val, dict):
+      return None
+    product_id = self._non_blank_string(val.get("id"))
+    selected = val.get("selected")
+    if product_id is None or not isinstance(selected, list) or not selected:
+      return None
+    names = []
+    for entry in selected:
+      if not isinstance(entry, dict):
+        return None
+      name = self._non_blank_string(entry.get("name"))
+      if name is None or self._non_blank_string(entry.get("label")) is None:
+        return None
+      names.append(name)
+    if len(set(names)) != len(names):
+      return None
+    return CatalogProductWithOptionsFixture(id=product_id, selected=selected)
+
+  def get_catalog_variant(self) -> CatalogVariantFixture | None:
+    """Get a catalog product's ID and the ID of one of its variants.
+
+    Returns None when the server under test declares none, in which case
+    the lookup tests that need both IDs skip. The two IDs must differ: a
+    lookup by both has to name one product with two identifiers.
+    """
+    val = self._get_test_fixture("catalog_variant")
+    if not isinstance(val, dict):
+      return None
+    product_id = self._non_blank_string(val.get("product_id"))
+    variant_id = self._non_blank_string(val.get("variant_id"))
+    if product_id is None or variant_id is None or product_id == variant_id:
+      return None
+    return CatalogVariantFixture(product_id=product_id, variant_id=variant_id)
+
+  def get_unit_price_item_sku(self) -> str | None:
+    """Get the ID of an item priced on a basis other than its sale basis.
+
+    Its catalog variant carries `unit_price`, and so must a checkout line
+    for it. Returns None when the server under test declares none, or one
+    that isn't a non-blank string.
+    """
+    return self._non_blank_string(self._get_test_fixture("unit_price_item_sku"))
+
+  def get_catalog_search_default_page_size(self) -> int | None:
+    """Get the page size the server applies to a search without a limit.
+
+    Returns None when the server under test declares none, in which case
+    the default-page-size test skips. The key takes a whole number, one or
+    more; a boolean, a fraction and a numeric string are all malformed.
+    """
+    val = self._get_test_fixture("catalog_search_default_page_size")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+      return None
+    return val
+
 
 ConfiguredFixtureContext = DynamicFixtureContext
 
@@ -842,6 +935,141 @@ def completion_problem(body: Any) -> str | None:
   else:
     head = f"Complete Checkout returned status {status!r} without an order"
   return f"{head}; the business reported:\n{describe_messages(errors)}"
+
+
+# The scales a measure may have (common/types/unit.json).
+MAX_UNIT_SCALE = 15
+
+
+def _json_integer(value: Any) -> int | None:
+  """Return a JSON number that is an integer, else None.
+
+  JSON Schema counts a number with a zero fraction as an integer, so `5000`
+  and `5000.0` are both one. `true` is not a number.
+  """
+  if isinstance(value, bool):
+    return None
+  if isinstance(value, int):
+    return value
+  if isinstance(value, float) and value.is_integer():
+    return int(value)
+  return None
+
+
+def unit_price_problems(
+  unit_price: Any, price: Any, where: str = "unit_price"
+) -> list[str]:
+  """Say what in a `unit_price` breaks the catalog's unit-price rules.
+
+  catalog/index.md, Distinction from unit price, binds a `unit_price` to
+  the `price` beside it:
+
+  * CATALOG-0003: `measure.value` and `reference.value` are positive
+    integers.
+  * CATALOG-0004: `unit_price.currency` equals `price.currency`.
+  * CATALOG-0005: `measure.unit` and `reference.unit` are identical.
+  * CATALOG-0007: no cross-unit or currency conversion takes part; one
+    would show as a second currency, a second unit, or an amount the
+    formula doesn't give.
+  * CATALOG-0008: the comparator is `(price.amount / (measure.value x
+    10^-measure.scale)) x (reference.value x 10^-reference.scale)`.
+  * CATALOG-0009: that result, rounded once to minor units, is
+    `unit_price.amount`. The Business rounds by its own pricing rules, so
+    both the floor and the ceiling of the exact result are accepted.
+
+  Args:
+    unit_price: The `unit_price` of a catalog variant.
+    price: The `price` it is derived from: `{"amount", "currency"}`.
+    where: What the `unit_price` belongs to, for the messages.
+
+  Returns:
+    One sentence per problem, each with what was expected and what the
+    object holds; empty when the rules hold.
+
+  """
+  if not isinstance(unit_price, dict):
+    return [f"{where}: expected an object, got {unit_price!r}"]
+  if not isinstance(price, dict):
+    return [f"{where}: the `price` beside it is not an object: {price!r}"]
+
+  problems: list[str] = []
+  parts: dict[str, dict[str, Any]] = {}
+  for name in ("measure", "reference"):
+    part = unit_price.get(name)
+    if isinstance(part, dict):
+      parts[name] = part
+    else:
+      problems.append(f"{where}.{name}: expected an object, got {part!r}")
+
+  values: dict[str, int] = {}
+  scales: dict[str, int] = {}
+  for name, part in parts.items():
+    value = _json_integer(part.get("value"))
+    if value is not None and value >= 1:
+      values[name] = value
+    else:
+      problems.append(
+        f"{where}.{name}.value: expected a positive integer, got "
+        f"{part.get('value')!r} (CATALOG-0003)"
+      )
+    # `scale` is optional: one that is absent, or null, counts as 0.
+    scale = 0 if part.get("scale") is None else _json_integer(part["scale"])
+    if scale is not None and 0 <= scale <= MAX_UNIT_SCALE:
+      scales[name] = scale
+    else:
+      problems.append(
+        f"{where}.{name}.scale: expected an integer from 0 to "
+        f"{MAX_UNIT_SCALE}, got {part['scale']!r}, so the comparator of "
+        "CATALOG-0008 is undefined"
+      )
+
+  currency = unit_price.get("currency")
+  if not (isinstance(currency, str) and currency) or currency != price.get(
+    "currency"
+  ):
+    problems.append(
+      f"{where}.currency: expected `price.currency` "
+      f"{price.get('currency')!r}, got {currency!r} (CATALOG-0004, "
+      "CATALOG-0007)"
+    )
+
+  if len(parts) == 2:
+    unit = parts["measure"].get("unit")
+    other = parts["reference"].get("unit")
+    if not (isinstance(unit, str) and unit) or unit != other:
+      problems.append(
+        f"{where}: expected `measure.unit` and `reference.unit` to be "
+        f"identical, got {unit!r} and {other!r} (CATALOG-0005, CATALOG-0007)"
+      )
+
+  amount = _json_integer(unit_price.get("amount"))
+  price_amount = _json_integer(price.get("amount"))
+  if amount is None:
+    problems.append(
+      f"{where}.amount: expected an integer of minor units, got "
+      f"{unit_price.get('amount')!r} (CATALOG-0009)"
+    )
+  elif price_amount is None:
+    problems.append(
+      f"{where}.amount: `price.amount` is {price.get('amount')!r}, not an "
+      "integer of minor units, so the comparator of CATALOG-0008 is undefined"
+    )
+  elif len(values) == 2 and len(scales) == 2:
+    exact = (
+      Fraction(price_amount)
+      / Fraction(values["measure"], 10 ** scales["measure"])
+      * Fraction(values["reference"], 10 ** scales["reference"])
+    )
+    rounded = sorted({math.floor(exact), math.ceil(exact)})
+    if amount not in rounded:
+      problems.append(
+        f"{where}.amount: expected {' or '.join(map(str, rounded))} "
+        f"({float(exact):.4f} rounded once to minor units, from "
+        f"`price.amount` {price_amount}, measure {parts['measure']!r} and "
+        f"reference {parts['reference']!r}), got {amount} (CATALOG-0007, "
+        "CATALOG-0008, CATALOG-0009)"
+      )
+  return problems
 
 
 # Every shopping test needs the checkout capability; declaring it here makes

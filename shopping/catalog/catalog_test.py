@@ -18,14 +18,24 @@ Each test checks a MUST of the catalog specification, an item of the REST
 binding's Conformance list, or a constraint of the catalog schemas. The pages
 are specification/shopping/catalog/ in the 2026-08-25 release and
 specification/catalog/ in 2026-04-08, and the rules tested are the same in
-both.
+both, except the unit-price and default page size rules, which 2026-08-25
+introduced.
 
 The merchant names a query that returns at least one product under
 `catalog.search_query` in its conformance input. Tests that need a product
 skip without it, and the lookup tests that find their product by search also
 need the search capability. Every test skips on a server that does not
-advertise the capability it covers, or that lists a scope for that capability
-in identity linking `config.scopes`: these tests send no user token.
+advertise the capability it covers. A search or lookup test also skips on one
+that lists a scope for that capability in identity linking `config.scopes`:
+these tests send no user token.
+
+A test that needs a particular product takes it from a fixture trigger
+(`shopping/fixtures/README.md`): `catalog_variant`,
+`catalog_product_with_options`, `unit_price_item_sku` or
+`catalog_search_default_page_size`. It skips, naming the key, on a server
+that declares none. `CatalogLineItemTest` checks the one catalog rule about
+transaction lines: it creates a checkout, so it builds on the checkout tests'
+base and needs that capability too.
 """
 
 import re
@@ -38,10 +48,19 @@ from framework.decorators import requires_capability
 from framework.decorators import spec_assert
 from framework.services import gated_scopes, rest_endpoint
 import httpx
+from shopping.base import (
+  DynamicFixtureContext,
+  ShoppingIntegrationTestBase,
+  fixture_paths,
+  unit_price_problems,
+)
 
 SEARCH = "dev.ucp.shopping.catalog.search"
 LOOKUP = "dev.ucp.shopping.catalog.lookup"
 CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
+# The statuses that refuse a request body: the 400 the REST binding names for
+# missing parameters, and the 422 of a body that fails validation.
+REFUSAL_STATUSES = (400, 422)
 
 
 def unknown_id() -> str:
@@ -58,8 +77,90 @@ def is_integer(value) -> bool:
   )
 
 
+def refused(response: httpx.Response) -> bool:
+  """Return whether a response refuses its request instead of serving it.
+
+  REST binding, Error Handling: a refusal is a transport error, one of
+  `REFUSAL_STATUSES`, or a business outcome, HTTP 200 with the error in the
+  body: `ucp.status` "error", or an error message and no products.
+  """
+  if response.status_code in REFUSAL_STATUSES:
+    return True
+  if response.status_code != 200:
+    return False
+  try:
+    body = response.json()
+  except ValueError:
+    return False
+  if not isinstance(body, dict):
+    return False
+  ucp = body.get("ucp")
+  if isinstance(ucp, dict) and ucp.get("status") == "error":
+    return True
+  messages = body.get("messages")
+  errors = isinstance(messages, list) and any(
+    isinstance(m, dict) and m.get("type") == "error" for m in messages
+  )
+  return errors and not body.get("products")
+
+
+def selections(options) -> set[tuple[str, str]]:
+  """Return option selections, such as Color: Blue, as (name, label) pairs."""
+  if not isinstance(options, list):
+    return set()
+  return {
+    (option["name"], option["label"])
+    for option in options
+    if isinstance(option, dict)
+    and isinstance(option.get("name"), str)
+    and isinstance(option.get("label"), str)
+  }
+
+
+def resolved_variant(products, identifier: str) -> dict | None:
+  """Return the variant a response resolved an identifier to, if it has one.
+
+  Lookup, Client Correlation: each variant's `inputs` names the request
+  identifiers that resolved to it. Failing that, a variant whose own `id` is
+  the identifier, or the first variant of the product with that `id`: get
+  product returns no `inputs`, and a lookup response without them is for the
+  correlation test to report.
+  """
+  by_id = None
+  for product in products if isinstance(products, list) else []:
+    if not isinstance(product, dict):
+      continue
+    variants = product.get("variants")
+    variants = (
+      [v for v in variants if isinstance(v, dict)]
+      if isinstance(variants, list)
+      else []
+    )
+    for variant in variants:
+      inputs = variant.get("inputs")
+      if isinstance(inputs, list) and any(
+        isinstance(entry, dict) and entry.get("id") == identifier
+        for entry in inputs
+      ):
+        return variant
+      if by_id is None and variant.get("id") == identifier:
+        by_id = variant
+    if by_id is None and product.get("id") == identifier and variants:
+      by_id = variants[0]
+  return by_id
+
+
+def reference_unit(unit_price) -> str | None:
+  """Return the unit a `unit_price` is quoted per, if it names one."""
+  reference = (
+    unit_price.get("reference") if isinstance(unit_price, dict) else None
+  )
+  unit = reference.get("unit") if isinstance(reference, dict) else None
+  return unit if isinstance(unit, str) else None
+
+
 class CatalogTestBase(BaseIntegrationTest):
-  """Shared setup: the shopping REST endpoint and the merchant's query."""
+  """Shared setup: the REST endpoint, the merchant's query and the triggers."""
 
   def setUp(self) -> None:
     """Resolve the shopping REST endpoint and skip gated capabilities."""
@@ -71,6 +172,11 @@ class CatalogTestBase(BaseIntegrationTest):
       self.skipTest("The profile lists no REST endpoint for dev.ucp.shopping")
     self.endpoint = endpoint.rstrip("/")
     self.catalog_config = self.conformance_config.get("catalog") or {}
+    # The fixture triggers, from the file the checkout tests read them from.
+    self.fixture_ctx = DynamicFixtureContext(
+      fixture_paths()["fixture_config"],
+      fallback_config=self.conformance_config,
+    )
 
     # Identity linking, Scopes: a scope listed in `config.scopes` gates its
     # capability's operations, and scope tokens are `{capability}:{scope}`.
@@ -81,6 +187,19 @@ class CatalogTestBase(BaseIntegrationTest):
     for name in sorted({name for name, _ in required}):
       if any(scope.startswith(f"{name}:") for scope in gated):
         self.skipTest(f"{name} is gated by a scope in config.scopes")
+
+  def require_trigger(self, name: str):
+    """Return what the fixtures declare for a trigger, or skip the test.
+
+    The skip reads "no trigger declared: <name>", as it does for the
+    checkout tests (`ShoppingIntegrationTestBase.require_trigger`). This
+    base doesn't derive from theirs, which requires the checkout
+    capability: a business may offer a catalog without a checkout.
+    """
+    value = self.fixture_ctx.trigger(name)
+    if value is None:
+      self.skip_no_trigger(name)
+    return value
 
   def post(self, path: str, body: dict) -> httpx.Response:
     """POST a catalog request with the standard UCP headers."""
@@ -116,7 +235,7 @@ class CatalogTestBase(BaseIntegrationTest):
     """Run the merchant's search query and return the 200 response body."""
     query = self.catalog_config.get("search_query")
     if not query:
-      self.skipTest("Set catalog.search_query in the conformance input")
+      self.skip_no_trigger("catalog.search_query in the conformance input")
     response = self.post("/catalog/search", {"query": query, **fields})
     self.assert_response_status(response, 200)
     return self.json_body(response)
@@ -153,6 +272,41 @@ class CatalogTestBase(BaseIntegrationTest):
       capabilities,
       msg=f"`ucp.capabilities` does not list {capability}",
     )
+
+  def lookup(self, ids: list[str]) -> list[dict]:
+    """Look identifiers up and return the `products` of the 200 response."""
+    response = self.post("/catalog/lookup", {"ids": ids})
+    self.assert_response_status(response, 200)
+    return self.products_of(self.json_body(response))
+
+  def get_product(self, product_id: str, **fields) -> dict:
+    """Get a product and return the `product` of the 200 response."""
+    response = self.post("/catalog/product", {"id": product_id, **fields})
+    self.assert_response_status(response, 200)
+    product = self.json_body(response).get("product")
+    self.assertIsInstance(
+      product,
+      dict,
+      msg=f"/catalog/product returned no `product` object for {product_id!r}:"
+      f" {response.text[:200]}",
+    )
+    return product
+
+  def selected_of(self, product: dict, request: str) -> set[tuple[str, str]]:
+    """Return `product.selected` as (name, label) pairs, failing without it."""
+    selected = product.get("selected")
+    self.assertTrue(
+      isinstance(selected, list) and selected,
+      msg=f"Get product {request} MUST include a non-empty `product.selected` "
+      f"for a product with configurable options; got {selected!r}",
+    )
+    self.assertEqual(
+      len(selections(selected)),
+      len(selected),
+      msg=f"Get product {request} returned a `product.selected` whose entries"
+      f" are not distinct `{{name, label}}` selections: {selected!r}",
+    )
+    return selections(selected)
 
 
 @requires_capability(SEARCH)
@@ -233,6 +387,69 @@ class CatalogSearchTest(CatalogTestBase):
     self.assertFalse(
       invalid, msg="Variants without a valid `price`:\n" + "\n".join(invalid)
     )
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-SEARCH-0003",  # validate at least one input
+  )
+  def test_empty_search_request_is_rejected(self) -> None:
+    """A search with no recognized input is refused, not served.
+
+    Search Inputs: a valid request includes a `query`, one or more
+    `filters`, or an extension-defined input, and implementations MUST
+    validate that a request contains at least one. `context` is not one.
+    The specification fixes no error for the refusal, so each posture the
+    REST binding has for an error is accepted (see `refused`). A 200 that
+    lists products, or none without an error, served the request.
+    """
+    served = []
+    for label, body in (
+      ("an empty body", {}),
+      ("a body with only `context`", {"context": {"address_country": "US"}}),
+    ):
+      response = self.post("/catalog/search", body)
+      if not refused(response):
+        served.append(
+          f"{label}: HTTP {response.status_code} {response.text[:200]}"
+        )
+    # One failure for both requests, so the summary counts this rule once.
+    self.assertFalse(
+      served,
+      msg="A search without a `query`, `filters` or an extension input MUST "
+      f"be refused ({' or '.join(map(str, REFUSAL_STATUSES))}, or an error "
+      "in the body); the server answered\n" + "\n".join(served),
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-SEARCH-0007",  # default page size without `limit`
+  )
+  def test_search_without_limit_applies_default_page_size(self) -> None:
+    """A search without `limit` returns no more than the default page.
+
+    Pagination, Page Size: when `limit` is omitted, the Business MUST apply
+    a default page size. The Business chooses the size, so the server
+    states it under `catalog_search_default_page_size`. It MAY return fewer
+    results than that, and the count is not assumed to equal it: the page
+    must hold no more than the default while reporting a next page, which
+    shows the results were cut. A query that matches no more products than
+    the default shows nothing either way, and the test skips.
+    """
+    default = self.require_trigger("catalog_search_default_page_size")
+    body = self.search()
+    count = len(self.products_of(body))
+    self.assertLessEqual(
+      count,
+      default,
+      msg="A search without `limit` MUST apply the default page size, "
+      f"{default} (catalog_search_default_page_size); it returned {count} "
+      "products",
+    )
+    pagination = body.get("pagination")
+    if not (isinstance(pagination, dict) and pagination.get("has_next_page")):
+      self.skip_no_trigger(
+        "a catalog.search_query that matches more products than "
+        f"catalog_search_default_page_size ({default}): the search returned "
+        f"{count} and reports no next page"
+      )
 
 
 @requires_capability(LOOKUP)
@@ -412,6 +629,259 @@ class CatalogLookupTest(CatalogTestBase):
     self.assertEqual(
       returned[0].get("id"), variant_id, msg="First variant is not the one"
     )
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-0045",  # both lookup endpoints are available
+  )
+  def test_lookup_and_product_endpoints_are_available(self) -> None:
+    """Both lookup endpoints answer 200 for a product the server names.
+
+    REST Conformance 1: when the Lookup capability is advertised, both
+    /catalog/lookup and /catalog/product MUST be available. The product is
+    the `catalog_variant` trigger's, so the test needs no search.
+    """
+    product_id = self.require_trigger("catalog_variant")["product_id"]
+
+    response = self.post("/catalog/lookup", {"ids": [product_id]})
+    self.assert_response_status(response, 200)
+    body = self.json_body(response)
+    self.assert_ucp_envelope(body, LOOKUP)
+    self.assertTrue(
+      self.products_of(body),
+      msg=f"/catalog/lookup returned no product for {product_id!r}",
+    )
+
+    response = self.post("/catalog/product", {"id": product_id})
+    self.assert_response_status(response, 200)
+    body = self.json_body(response)
+    self.assert_ucp_envelope(body, LOOKUP)
+    self.assertIsInstance(
+      body.get("product"),
+      dict,
+      msg=f"/catalog/product returned no `product` object for {product_id!r}",
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-LOOKUP-0002",  # lookup by product and variant id
+  )
+  def test_lookup_supports_product_and_variant_ids(self) -> None:
+    """A product ID and a variant ID each resolve to their product.
+
+    Lookup, Supported Identifiers: implementations MUST support lookup by
+    product ID and variant ID. The server names a product and one of its
+    variants under `catalog_variant`, so both are looked up whatever a
+    search returns, and the lookup by variant ID must return that variant.
+    """
+    pair = self.require_trigger("catalog_variant")
+    product_id, variant_id = pair["product_id"], pair["variant_id"]
+
+    returned = [p.get("id") for p in self.lookup([product_id])]
+    self.assertEqual(
+      returned,
+      [product_id],
+      msg=f"A lookup by product ID {product_id!r} MUST return that product; "
+      f"it returned {returned}",
+    )
+
+    products = self.lookup([variant_id])
+    returned = [p.get("id") for p in products]
+    self.assertEqual(
+      returned,
+      [product_id],
+      msg=f"A lookup by variant ID {variant_id!r} MUST return its product, "
+      f"{product_id!r}; it returned {returned}",
+    )
+    variant_ids = [v.get("id") for v in self.variants_of(products[0])]
+    self.assertIn(
+      variant_id,
+      variant_ids,
+      msg=f"A lookup by variant ID {variant_id!r} MUST return that variant; "
+      f"the product's variants are {variant_ids}",
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-LOOKUP-0006",  # several ids, product returned once
+  )
+  def test_lookup_returns_product_once_for_multiple_identifiers(self) -> None:
+    """A product looked up by its ID and a variant's ID comes back once.
+
+    Lookup, Supported Identifiers: when multiple identifiers resolve to the
+    same product, it MUST be returned once. The two identifiers are the
+    `catalog_variant` trigger's, which differ, so nothing here rests on the
+    deduplication of a repeated identifier.
+    """
+    pair = self.require_trigger("catalog_variant")
+    product_id, variant_id = pair["product_id"], pair["variant_id"]
+
+    returned = [p.get("id") for p in self.lookup([product_id, variant_id])]
+    self.assertEqual(
+      returned.count(product_id),
+      1,
+      msg=f"A lookup by {product_id!r} and its variant {variant_id!r} MUST "
+      f"return the product once; it returned {returned}",
+    )
+
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-CATALOG-LOOKUP-0014",  # `product.selected` with options
+      "a selection that a variant matches, so no relaxation is exercised",
+    ),
+  )
+  def test_get_product_includes_effective_selected_options(self) -> None:
+    """Get product returns `selected` for a product with options.
+
+    Lookup, Option Selection: the response MUST include `product.selected`
+    when the product has configurable options, reflecting the featured
+    variant's default selections, or the effective selections when the
+    request includes `selected`. The server names such a product under
+    `catalog_product_with_options`, with a selection at least one of its
+    variants matches: nothing is relaxed, so every selection sent must come
+    back. Without `selected` in the request, each selection returned must be
+    an option of the featured variant, the first one: the schema has
+    `selected` anchor the featured variant.
+    """
+    declared = self.require_trigger("catalog_product_with_options")
+    product_id, requested = declared["id"], declared["selected"]
+
+    product = self.get_product(product_id)
+    defaults = self.selected_of(product, "without `selected` in the request")
+    featured = self.variants_of(product)[:1]
+    options = selections(featured[0].get("options")) if featured else set()
+    if options:
+      self.assertLessEqual(
+        defaults,
+        options,
+        msg="Without `selected` in the request, `product.selected` MUST "
+        f"reflect the featured variant's selections, {sorted(options)}; "
+        f"got {sorted(defaults)}",
+      )
+
+    product = self.get_product(product_id, selected=requested)
+    effective = self.selected_of(product, f"with `selected` {requested}")
+    self.assertLessEqual(
+      selections(requested),
+      effective,
+      msg=f"`product.selected` MUST reflect the selections sent, {requested}"
+      ", which catalog_product_with_options declares a variant matches; got "
+      f"{sorted(effective)}",
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-0003",  # positive integer measure values
+    "REQ-SHOPPING-CATALOG-0004",  # same currency as `price`
+    "REQ-SHOPPING-CATALOG-0005",  # same unit for measure and reference
+    "REQ-SHOPPING-CATALOG-0007",  # no cross-unit or currency conversion
+    "REQ-SHOPPING-CATALOG-0008",  # comparator computed from `price.amount`
+    "REQ-SHOPPING-CATALOG-0009",  # rounded once to minor units
+  )
+  def test_variant_unit_price_invariants(self) -> None:
+    """A variant's `unit_price` is the comparator its `price` defines.
+
+    Catalog, Distinction from unit price: `measure.value` and
+    `reference.value` are positive integers, the currency is the price's,
+    both measures use one unit, and the amount is the formula's result
+    rounded once, with no conversion on the way (see `unit_price_problems`).
+    The server names an item whose variant carries `unit_price` under
+    `unit_price_item_sku`. A variant MAY carry none, so an item without one
+    gives nothing to check and the test skips. The variant is read from
+    lookup and again from get product, by its own ID.
+    """
+    item_id = self.require_trigger("unit_price_item_sku")
+    variant = resolved_variant(self.lookup([item_id]), item_id)
+    if variant is None or variant.get("unit_price") is None:
+      self.skip_no_trigger(
+        "unit_price_item_sku naming an item whose catalog variant carries "
+        "unit_price"
+      )
+    variant_id = variant.get("id")
+    problems = unit_price_problems(
+      variant["unit_price"],
+      variant.get("price"),
+      where=f"/catalog/lookup: variant {variant_id!r} unit_price",
+    )
+    if isinstance(variant_id, str) and variant_id:
+      detail = resolved_variant([self.get_product(variant_id)], variant_id)
+      if detail is not None and detail.get("unit_price") is not None:
+        problems += unit_price_problems(
+          detail["unit_price"],
+          detail.get("price"),
+          where=f"/catalog/product: variant {variant_id!r} unit_price",
+        )
+    # One failure for every problem, so the summary counts each rule once.
+    self.assertFalse(problems, msg="\n".join(problems))
+
+
+@requires_capability(LOOKUP)
+class CatalogLineItemTest(ShoppingIntegrationTestBase):
+  """The catalog's rule for transaction lines, checked on a checkout.
+
+  The test creates a checkout, so it builds on the checkout tests' base and
+  needs the checkout capability as well as Lookup.
+  """
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-0011",  # `unit_price` echoed on transaction lines
+  )
+  def test_line_item_echoes_unit_price_when_pricing_basis_differs(self) -> None:
+    """A line priced on another basis than its sale basis has `unit_price`.
+
+    Catalog, Distinction from unit price: on transaction lines the Business
+    MUST echo `unit_price` on any line whose pricing basis differs from its
+    sale basis. The server names such an item under `unit_price_item_sku`,
+    so a checkout line for it must carry `item.unit_price`. When the
+    catalog quotes a `unit_price` for the item too, the line's must be per
+    the same unit. The lookup is read for that comparison alone: a response
+    that gives none leaves only the line to check.
+    """
+    item_id = self.require_trigger("unit_price_item_sku")
+    checkout = self.create_checkout_session(
+      item_id=item_id, select_fulfillment=False
+    )
+    lines = checkout.get("line_items")
+    line = lines[0] if isinstance(lines, list) and lines else None
+    item = line.get("item") if isinstance(line, dict) else None
+    if not isinstance(item, dict):
+      self.skip_no_trigger(
+        "unit_price_item_sku naming an item a checkout can be created with: "
+        f"Create Checkout returned no line item for {item_id!r}"
+      )
+    echoed = item.get("unit_price")
+    self.assertIsInstance(
+      echoed,
+      dict,
+      msg=f"unit_price_item_sku declares {item_id!r} as priced on a basis "
+      "other than its sale basis, so its checkout line MUST carry "
+      f"`item.unit_price`; the line's item is {item!r}",
+    )
+    quoted = self.quoted_unit(item_id)
+    if quoted is not None:
+      self.assertEqual(
+        reference_unit(echoed),
+        quoted,
+        msg="The line's `item.unit_price` MUST echo the catalog's, which is "
+        f"per {quoted!r}; the line's is per {reference_unit(echoed)!r}",
+      )
+
+  def quoted_unit(self, item_id: str) -> str | None:
+    """Return the unit the catalog quotes an item's `unit_price` per.
+
+    None when a lookup gives none: it answers another status than 200, it
+    resolves the item to no variant, or the variant has no `unit_price`
+    that names a unit.
+    """
+    response = self.client.post(
+      self.get_shopping_url("/catalog/lookup"),
+      json={"ids": [item_id]},
+      headers=self.get_headers(),
+    )
+    if response.status_code != 200:
+      return None
+    try:
+      products = response.json().get("products")
+    except (ValueError, AttributeError):
+      return None
+    variant = resolved_variant(products, item_id) or {}
+    return reference_unit(variant.get("unit_price"))
 
 
 if __name__ == "__main__":
