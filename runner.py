@@ -371,8 +371,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     "--conformance_input",
     default=None,
     help="Path to the conformance input JSON describing the merchant under "
-    "test (default: the bundled flower shop input when the selected tests "
-    "include shopping or common tests; none for core alone).",
+    "test (default: the bundled flower shop input when --suite selects "
+    "shopping or common payments tests, even if --filter keeps only core "
+    "ones; none for --suite=core).",
   )
   parser.add_argument(
     "--fixture_config",
