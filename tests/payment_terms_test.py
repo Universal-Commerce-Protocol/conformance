@@ -12,7 +12,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-"""Offline regression tests for PT-006 (accepted payment term on order)."""
+"""Offline regression tests for payment terms PT-004, PT-005 and PT-006."""
 
 import copy
 import json
@@ -765,6 +765,28 @@ class PT006AcceptedTermOrderTest(unittest.TestCase):
     self.assertEqual(len(completions), 1)
     self.assertTrue(completions[0]["payment"]["instruments"])
 
+  def test_complete_sends_an_instrument_for_a_mixed_schedule(self):
+    """A term mixing an immediate and a deferred schedule is due at completion.
+
+    One `immediate` schedule is enough for money to be due, in either order,
+    so PT-006 sends the fixture instrument and never the empty payment.
+    """
+    for label, types in (
+      ("immediate_first", ("immediate", "net_30")),
+      ("deferred_first", ("net_30", "immediate")),
+    ):
+      with self.subTest(case=label):
+        mixed = _split_term(schedule_types=types)
+        completions: list[dict] = []
+        _run_pt006(
+          ready_checkout=_checkout(terms=[mixed, _full_term()]),
+          order_response=_order(accepted_term=mixed),
+          completions=completions,
+        )
+        self.assertEqual(len(completions), 1)
+        self.assertNotEqual(completions[0], {"payment": {}})
+        self.assertTrue(completions[0]["payment"]["instruments"])
+
   def test_complete_sends_an_instrument_when_the_checkout_is_unreadable(self):
     """A term or handler map that cannot be read keeps the instrument."""
 
@@ -794,12 +816,19 @@ class PT006AcceptedTermOrderTest(unittest.TestCase):
         self.assertTrue(payload["payment"]["instruments"])
 
 
-def _run_selection_test(test_name: str, message: dict | None) -> None:
+def _run_selection_test(
+  test_name: str, message: dict | None, *, rewritten: dict | None = None
+) -> None:
   """Run a term selection test against a fake that keeps its own term.
 
   The fake answers every update with `term_split_2` selected. When the
   update asked for anything else it attaches `message`, so the test under
   run sees a selection that was not honored and must find the report.
+
+  With `rewritten`, the fake honors every selection instead, but offers
+  `rewritten` in place of `term_split_2` from the first update on and
+  attaches `message` when `term_split_2` is selected again: the selected
+  term is rewritten in place without naming a different term.
   """
 
   def handler(request: httpx.Request) -> httpx.Response:
@@ -812,9 +841,19 @@ def _run_selection_test(test_name: str, message: dict | None) -> None:
       requested = (json.loads(request.content).get("payment") or {}).get(
         "selected_term_id"
       )
-      changed = requested not in (None, "term_split_2")
+      if rewritten is None:
+        changed = requested not in (None, "term_split_2")
+        selected, terms = "term_split_2", None
+      else:
+        changed = requested == "term_split_2"
+        selected, terms = requested, [rewritten, _full_term()]
       messages = [message] if changed and message is not None else None
-      return httpx.Response(200, json=_checkout(messages=messages))
+      return httpx.Response(
+        200,
+        json=_checkout(
+          terms=terms, selected_term_id=selected, messages=messages
+        ),
+      )
     return httpx.Response(404, json={"detail": f"unexpected {path}"})
 
   class Probe(terms_test.PaymentTermsTest):
@@ -867,6 +906,46 @@ class TermChangeReportTypeTest(unittest.TestCase):
         self.assertRaisesRegex(AssertionError, "payment_term_changed"),
       ):
         _run_selection_test(name, None)
+
+
+class InPlaceRewriteTest(unittest.TestCase):
+  """PT-004 requires the warning when the selected term is rewritten in place.
+
+  Both cases keep `term_split_2` selected and its schedule sum at the total;
+  one moves the amounts, the other moves a due date.
+  """
+
+  TEST = "test_selecting_each_term_recomputes_the_checkout"
+  REWRITES = (
+    ("amounts", _split_term(amounts=(7000, 3000))),
+    (
+      "due_date",
+      _split_term(due_dates=("2026-12-01T00:00:00Z", "2026-12-29T00:00:00Z")),
+    ),
+  )
+
+  def test_a_warning_reports_the_rewrite(self):
+    """A `payment_term_changed` warning on the rewrite satisfies PT-004."""
+    for label, rewritten in self.REWRITES:
+      with self.subTest(rewrite=label):
+        _run_selection_test(
+          self.TEST, _TERM_CHANGED_WARNING, rewritten=rewritten
+        )
+
+  def test_a_rewrite_without_the_warning_fails(self):
+    """No message, an info message or an untyped message fails PT-004."""
+    messages = (
+      ("none", None),
+      ("info", _TERM_CHANGED_INFO),
+      ("untyped", _TERM_CHANGED_UNTYPED),
+    )
+    for label, rewritten in self.REWRITES:
+      for message_label, message in messages:
+        with (
+          self.subTest(rewrite=label, message=message_label),
+          self.assertRaisesRegex(AssertionError, "rewrote it in place"),
+        ):
+          _run_selection_test(self.TEST, message, rewritten=rewritten)
 
 
 if __name__ == "__main__":
