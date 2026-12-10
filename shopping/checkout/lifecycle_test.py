@@ -25,6 +25,7 @@ from framework.decorators import (
 )
 import httpx
 from shopping.base import (
+  absolute_https_url_problems,
   completion_problem,
   error_messages,
   get_valid_payment_payload,
@@ -730,6 +731,74 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       words=self.CANCEL_COMPLETED_WORDS,
       terminal="completed",
     )
+
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0094",  # continue_url MUST be absolute HTTPS
+  )
+  def test_continue_url_is_absolute_https_url(self):
+    """Test that a checkout's continue_url is an absolute HTTPS URL.
+
+    Given two checkouts that are not handed off to the buyer, one without
+    a fulfillment selection and one with a buyer and a fulfillment option,
+    When either carries a `continue_url`, which a business SHOULD provide
+    on a checkout in any non-terminal status,
+    Then it is an absolute HTTPS URL. (`CheckoutEscalationTest` checks the
+    same of a `requires_escalation` checkout, where the URL is required.)
+    A server that leaves the URL out of both gives the rule nothing to
+    check, and the test is skipped.
+
+    A server on this machine that is reached over plain HTTP builds its
+    `continue_url` from that address, so the URL is `http://localhost...`
+    by the run's arrangement, as the server's own endpoints are. Such a URL
+    is checked for everything but its scheme, and the test is then skipped
+    as a limit of the environment: it neither fails the server for the
+    arrangement nor passes a rule it could not check. An `http://` URL on
+    any other host, or from a server reached over HTTPS, fails.
+    """
+    local_http = self.reached_over_local_http()
+    statuses = []
+    checked = 0
+    unchecked = []
+    for label, arguments in (
+      (
+        "a checkout without a fulfillment selection",
+        {"select_fulfillment": False},
+      ),
+      (
+        "a checkout with a buyer and a fulfillment option",
+        {"buyer": self.DEFAULT_BUYER},
+      ),
+    ):
+      # Each URL is judged before the next checkout is made: selecting a
+      # fulfillment option goes through the SDK's model, which would refuse
+      # a relative URL before this test could report it.
+      body = self.create_checkout_session(**arguments)
+      statuses.append(body.get("status"))
+      url = body.get("continue_url")
+      if url is None:
+        continue
+      checked += 1
+      where = f"the continue_url of {label}"
+      self.assert_no_problems(
+        absolute_https_url_problems(url, where=where, local_http_ok=local_http),
+        "A continue_url MUST be an absolute HTTPS URL (checkout/index.md, "
+        "Continue URL)",
+      )
+      if absolute_https_url_problems(url, where=where):
+        # Let through for being plain HTTP on this machine, and only that.
+        unchecked.append(url)
+    if not checked:
+      self.skip_not_exercised(
+        "neither checkout carries a continue_url, which is optional in "
+        f"their statuses ({statuses})"
+      )
+    if unchecked:
+      self.skip_environment(
+        f"the server is reached over plain HTTP on this machine "
+        f"({self.base_url}) and builds its continue_url from that address "
+        f"({unchecked[0]}), so the HTTPS the URL MUST use can't be checked: "
+        "serve the server over HTTPS, or test a deployed one"
+      )
 
 
 if __name__ == "__main__":

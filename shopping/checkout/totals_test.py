@@ -25,11 +25,20 @@ of the specific amounts a business computes:
   are non-negative; a ``discount`` entry is negative
   (SignedAmount: "the sign is intrinsic ... discounts are negative,
   charges are positive").
+- An entry of a type outside the well-known set includes ``display_text``
+  (Totals: "unknown types MUST include `display_text`").
+- The ``lines`` of an itemized entry add up to its ``amount``
+  (Sub-Lines: "`sum(lines[].amount)` MUST equal the parent entry's
+  `amount`").
 
 Assertions operate on the raw wire payload (``response.json()``) rather
 than the parsed SDK model, so they validate the on-the-wire contract
 directly and do not presume a client uses the SDK's coercing model.
 """
+
+from collections.abc import Callable
+import functools
+from typing import Any
 
 from absl.testing import absltest
 from framework.decorators import (
@@ -37,7 +46,14 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
-from shopping.base import DISCOUNT_TOTAL_TYPES, ShoppingIntegrationTestBase
+from shopping.base import (
+  DISCOUNT_TOTAL_TYPES,
+  itemized_total_entries,
+  ShoppingIntegrationTestBase,
+  total_sub_lines_problems,
+  unknown_total_entries,
+  unknown_total_type_problems,
+)
 from ucp_sdk.models.schemas.shopping import checkout as checkout
 
 try:
@@ -100,6 +116,46 @@ class TotalsTest(ShoppingIntegrationTestBase):
       totals, list, "Checkout response must include a totals[] list."
     )
     return totals
+
+  def _judge_new_checkout_totals(
+    self,
+    entries_of: Callable[[Any], list],
+    problems_of: Callable[[Any], list[str]],
+    about: str,
+    **payload: Any,
+  ) -> bool:
+    """Create a checkout that ships somewhere and judge its raw totals.
+
+    The totals are judged twice, as the server sent them: those Create
+    Checkout returns, then those of the checkout once a fulfillment option
+    is selected, for an entry that depends on one. Selecting the option
+    takes the checkout through the SDK's model, which refuses totals that
+    break the schema, so the created checkout's are judged before that:
+    what a test is there to report then fails it in the test's own words.
+
+    Args:
+      entries_of: Returns the entries of a `totals[]` the test is about.
+      problems_of: Returns what is wrong with them.
+      about: What a problem means, to head the failure message.
+      **payload: What `create_checkout_payload` takes, such as the item or
+        the destination.
+
+    Returns:
+      Whether either `totals[]` had an entry the test is about.
+
+    """
+    request = self.create_checkout_payload(**payload)
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=request.model_dump(mode="json", by_alias=True, exclude_none=True),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response, [200, 201])
+    created = response.json()
+    self.assert_no_problems(problems_of(created.get("totals")), about)
+    ready = self.ensure_fulfillment_ready(created["id"])
+    self.assert_no_problems(problems_of(ready.get("totals")), about)
+    return any(entries_of(body.get("totals")) for body in (created, ready))
 
   @spec_assert(
     "REQ-SHOPPING-CHECKOUT-0133",  # Exactly one "subtotal" MUST be present
@@ -219,6 +275,73 @@ class TotalsTest(ShoppingIntegrationTestBase):
         0,
         f"A '{entry.get('type')}' totals entry must be negative: {entry}.",
       )
+
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0132",  # unknown types MUST include display_text
+    "REQ-SHOPPING-CHECKOUT-0145",  # the same, under Well-Known Types
+  )
+  def test_unknown_total_types_include_display_text(self):
+    """Test that a total of the business's own type carries display text.
+
+    Given a checkout whose totals have an entry of a type outside the
+    well-known set: a default checkout if it has one, else the checkout of
+    the item the fixtures declare as `custom_total_item_sku`,
+    When its totals breakdown is returned,
+    Then every such entry includes a non-blank 'display_text', which is all
+    a platform has to render it by. A server none of whose checkouts shows
+    such an entry gives the rules nothing to check, and the test is skipped.
+    """
+    judge = functools.partial(
+      self._judge_new_checkout_totals,
+      unknown_total_entries,
+      unknown_total_type_problems,
+      "A totals[] entry of an unknown type has no display_text",
+    )
+    if not judge():
+      item_id = self.require_trigger("custom_total_item_sku")
+      if not judge(item_id=item_id):
+        self.skip_no_trigger(
+          "a custom_total_item_sku whose checkout carries a totals[] entry "
+          f"of a type outside the well-known set (that of {item_id!r} "
+          "carries none)"
+        )
+
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0148",  # sum(lines[].amount) MUST equal the amount
+  )
+  def test_sub_lines_sum_equals_parent_amount(self):
+    """Test that the sub-lines of a totals entry add up to its amount.
+
+    Given a checkout one of whose totals is itemized in 'lines': a default
+    checkout if it has one, else the checkout the fixtures declare. A
+    business itemizes a total for its own reasons, the item bought
+    (`total_lines_item_sku`) or where the order ships
+    (`total_lines_destination`, as with a tax that jurisdictions add to),
+    and the first of the two that is declared is used,
+    When its totals breakdown is returned,
+    Then for every itemized entry the amounts of its lines sum to its own
+    amount. A server none of whose checkouts shows a breakdown gives the
+    rule nothing to check, and the test is skipped.
+    """
+    judge = functools.partial(
+      self._judge_new_checkout_totals,
+      itemized_total_entries,
+      total_sub_lines_problems,
+      "The lines[] of a totals[] entry do not add up to its amount",
+    )
+    if not judge():
+      key, declared = self.require_any_trigger(
+        "total_lines_item_sku", "total_lines_destination"
+      )
+      if key == "total_lines_item_sku":
+        itemized = judge(item_id=declared)
+      else:
+        itemized = judge(destination=declared)
+      if not itemized:
+        self.skip_no_trigger(
+          f"a {key} whose checkout carries a totals[] entry with a lines[] "
+          f"breakdown (that of {declared!r} carries none)"
+        )
 
 
 if __name__ == "__main__":
