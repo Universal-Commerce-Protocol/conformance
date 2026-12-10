@@ -654,6 +654,18 @@ class FixturePathsTest(unittest.TestCase):
     self.assertEqual(run["code"], 0, run["output"])
     self.assertEqual(run["conformance_input"], given)
 
+  def test_runner_keeps_an_input_from_the_environment(self):
+    """Test that FLAGS_conformance_input wins over the bundled input."""
+    given = f"{DEFAULT_SHOPPING_FIXTURES}/test_fixtures.json"
+    with no_fixture_options():
+      os.environ["FLAGS_conformance_input"] = given  # noqa: SIM112
+      run = run_main(
+        names=("conformance_input",),
+        default_input=f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+      )
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], given)
+
   def test_runner_stops_on_missing_paths(self):
     """Test that paths that name nothing stop the run before it starts."""
     with no_fixture_options():

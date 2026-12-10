@@ -516,8 +516,10 @@ def main(argv: list[str] | None = None) -> int:
   # A run whose tests have no bundled input (--suite=core) keeps reading
   # none, so it does not hold a server to a vertical's capabilities. The
   # selection, not --filter, decides, so a filtered run reads what the full
-  # one does.
-  if not args.conformance_input:
+  # one does. An input from FLAGS_conformance_input still wins: the tests
+  # read the environment only when the flag is unset.
+  env_input = os.environ.get("FLAGS_conformance_input")  # noqa: SIM112
+  if not (args.conformance_input or env_input):
     selected, _ = _load_tests(test_specs) if args.filter else (test_suite, [])
     defaults = {
       getattr(test, "default_conformance_input", None)
