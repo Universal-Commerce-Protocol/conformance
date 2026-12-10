@@ -371,9 +371,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     "--conformance_input",
     default=None,
     help="Path to the conformance input JSON describing the merchant under "
-    "test (default: the bundled flower shop input when --suite selects "
-    "shopping or common payments tests, even if --filter keeps only core "
-    "ones; none for --suite=core).",
+    "test (default: the bundled flower shop input when the tests selected "
+    "by --suite include one based on ShoppingIntegrationTestBase, even if "
+    "--filter keeps only other tests; otherwise none, as for --suite=core "
+    "and for the catalog and identity linking tests alone, which, like the "
+    "core tests, derive from BaseIntegrationTest).",
   )
   parser.add_argument(
     "--fixture_config",
@@ -507,9 +509,10 @@ def main(argv: list[str] | None = None) -> int:
   test_suite, unresolved = _load_tests(test_specs, filter_pattern=args.filter)
   total_tests = test_suite.countTestCases()
   # One run checks one server, so every test reads the same conformance
-  # input. A vertical's tests fall back to its bundled input on their own,
-  # but the core tests have none, so in a run with that vertical they would
-  # read an empty input: no allow_unreachable_urls, no required_capabilities.
+  # input. Tests based on ShoppingIntegrationTestBase fall back to its
+  # bundled input on their own, but the core tests do not, so in a run with
+  # the former they would read an empty input: no allow_unreachable_urls, no
+  # required_capabilities.
   # A run whose tests have no bundled input (--suite=core) keeps reading
   # none, so it does not hold a server to a vertical's capabilities. The
   # selection, not --filter, decides, so a filtered run reads what the full
