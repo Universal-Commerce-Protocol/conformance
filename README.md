@@ -191,20 +191,9 @@ Install dependencies:
 uv sync
 ```
 
-Run the tests pointing to your server:
-
-```bash
-for test_file in *_test.py; do
-  uv run "${test_file}" \
-    --server_url=https://your-merchant-server.com \
-    --simulation_secret=your-sim-secret \
-    --conformance_input=path/to/your/conformance_input.json \
-    --fixture_config=path/to/your/test_fixtures.json || exit 1
-done
-```
-
-Alternatively, use the `ucp-conformance` runner, which understands the tiered
-layout and can select suites or apply a platform certification profile:
+Run the tests pointing to your server with the `ucp-conformance` runner, which
+understands the tiered layout and can select suites or apply a platform
+certification profile:
 
 ```bash
 uv run ucp-conformance \
