@@ -53,6 +53,17 @@ Your server must be populated with test data (products, inventory, shipping rate
 
 You can use the default [flower_shop test data](shopping/fixtures/flower_shop) as a reference for what data is needed. [shopping/fixtures/README.md](shopping/fixtures/README.md) lists every key the tests read, and which tests skip when an optional key (a _trigger_) is left out.
 
+Payment tests use `payment_instruments.csv` from `--test_data_dir`, including
+its `handler_id`, display fields and token. Configure the `instr_1` row for a
+payment instrument your merchant accepts, and the `instr_fail` row with a
+merchant-specific token that produces a payment failure for
+`shopping/validation/validation_test.py::test_payment_failure`. Both rows must
+use handlers your merchant implements. The card-credential test sets the
+instrument type to `card` and replaces the credential with its test card;
+the token-binding test adds binding data to the configured token. A missing
+instrument is a configuration error, not a reason to send the flower shop's
+payment credentials.
+
 ### 2. Configure Conformance Input (`conformance_input.json`)
 
 Create a `conformance_input.json` file to define your merchant-specific values and expectations. The tests use this file to know what to assert against.
