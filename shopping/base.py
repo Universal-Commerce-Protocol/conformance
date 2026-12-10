@@ -28,9 +28,12 @@ import math
 from pathlib import Path
 import time
 from typing import Any, TypedDict
+from urllib.parse import urlsplit
+from framework import jsonpath
 from framework.base_test import (
   BaseIntegrationTest,
   flag_value,
+  is_local_http_url,
 )
 from framework.decorators import requires_capability
 import httpx
@@ -112,6 +115,120 @@ def discount_amounts(totals: Any) -> list[tuple[str, Any]]:
     ),
     key=lambda pair: (pair[0], str(pair[1])),
   )
+
+
+# The `totals[]` types the spec gives a default label and a sign
+# (checkout/index.md, Well-Known Types). `type` is an open string, and any
+# other value is the business's own.
+WELL_KNOWN_TOTAL_TYPES = frozenset(
+  {
+    "subtotal",
+    "discount",
+    "items_discount",
+    "fulfillment",
+    "tax",
+    "fee",
+    "total",
+  }
+)
+
+
+def _is_int(value: Any) -> bool:
+  """Return whether a JSON value is an integer; `true` and `false` aren't."""
+  return isinstance(value, int) and not isinstance(value, bool)
+
+
+def unknown_total_entries(totals: Any) -> list[tuple[int, dict[str, Any]]]:
+  """Return the `totals[]` entries of a type that isn't well known.
+
+  Each comes with its index in `totals[]`. A value that is no object, or
+  has no string `type`, is of no type at all and is left out.
+  """
+  if not isinstance(totals, list):
+    return []
+  return [
+    (index, entry)
+    for index, entry in enumerate(totals)
+    if isinstance(entry, dict)
+    and isinstance(entry.get("type"), str)
+    and entry["type"] not in WELL_KNOWN_TOTAL_TYPES
+  ]
+
+
+def unknown_total_type_problems(
+  totals: Any, *, where: str = "totals"
+) -> list[str]:
+  """Return the entries of an unknown type that lack their display text.
+
+  "Well-known types have default display labels as fallback; unknown types
+  MUST include `display_text`" (checkout/index.md, Totals, and again under
+  Well-Known Types). A platform renders an entry by its `display_text` and
+  has a label of its own for the well-known types only, so a blank text
+  leaves it nothing to show.
+
+  Totals without an entry of an unknown type have nothing to report: a
+  caller that expects one looks for it with `unknown_total_entries`.
+  """
+  problems = []
+  for index, entry in unknown_total_entries(totals):
+    display_text = entry.get("display_text")
+    if not (isinstance(display_text, str) and display_text.strip()):
+      problems.append(
+        f"{where}[{index}]: an entry of the unknown type {entry['type']!r}"
+        " MUST include display_text (checkout/index.md, Well-Known Types);"
+        f" got display_text {display_text!r} in {entry!r}"
+      )
+  return problems
+
+
+def itemized_total_entries(totals: Any) -> list[tuple[int, dict[str, Any]]]:
+  """Return the `totals[]` entries that carry a `lines` breakdown.
+
+  Each comes with its index in `totals[]`.
+  """
+  if not isinstance(totals, list):
+    return []
+  return [
+    (index, entry)
+    for index, entry in enumerate(totals)
+    if isinstance(entry, dict) and entry.get("lines") is not None
+  ]
+
+
+def total_sub_lines_problems(
+  totals: Any, *, where: str = "totals"
+) -> list[str]:
+  """Return the `lines` breakdowns of `totals[]` that don't add up.
+
+  "Invariant: `sum(lines[].amount)` MUST equal the parent entry's `amount`"
+  (checkout/index.md, Sub-Lines). The sum of no lines is 0. A breakdown
+  that can't be summed, for a `lines` that is no list or an amount that is
+  no integer, is reported as well: nothing in it equals anything.
+
+  Totals without a breakdown have nothing to report: a caller that expects
+  one looks for it with `itemized_total_entries`.
+  """
+  problems = []
+  for index, entry in itemized_total_entries(totals):
+    lines = entry["lines"]
+    amounts = [entry.get("amount")]
+    if isinstance(lines, list):
+      amounts += [
+        line.get("amount") if isinstance(line, dict) else None for line in lines
+      ]
+    if not isinstance(lines, list) or not all(map(_is_int, amounts)):
+      problems.append(
+        f"{where}[{index}]: expected an integer amount and a lines[] list"
+        " whose entries each have an integer amount, to sum them; got"
+        f" {entry!r}"
+      )
+    elif sum(amounts[1:]) != amounts[0]:
+      problems.append(
+        f"{where}[{index}]: sum(lines[].amount) MUST equal the entry's"
+        " amount (checkout/index.md, Sub-Lines); the lines add up to"
+        f" {sum(amounts[1:])} and the amount is {amounts[0]} in {entry!r}"
+      )
+  return problems
 
 
 # Statuses a server that follows the spec returns for `PUT /orders/{id}`,
@@ -326,6 +443,11 @@ class DynamicFixtureContext:
     "free_shipping_min_subtotal": "get_free_shipping_min_subtotal",
     "free_shipping_item_sku": "get_free_shipping_item_sku",
     "dynamic_fulfillment": "get_dynamic_fulfillment",
+    "custom_total_item_sku": "get_custom_total_item_sku",
+    "total_lines_item_sku": "get_total_lines_item_sku",
+    "total_lines_destination": "get_total_lines_destination",
+    "disclosure_item_sku": "get_disclosure_item_sku",
+    "policy_disclosure_item_sku": "get_policy_disclosure_item_sku",
   }
 
   def __init__(
@@ -690,6 +812,63 @@ class DynamicFixtureContext:
       domestic=domestic, international=international
     )
 
+  def get_custom_total_item_sku(self) -> str | None:
+    """Get an item whose checkout carries a total of the business's own type.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("custom_total_item_sku")
+    )
+
+  def get_total_lines_item_sku(self) -> str | None:
+    """Get an item whose checkout carries a total itemized in `lines[]`.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("total_lines_item_sku")
+    )
+
+  def get_total_lines_destination(self) -> AddressFixture | None:
+    """Get a destination whose checkout carries a total itemized in `lines[]`.
+
+    Where an order ships decides, for one, which taxes apply, so a business
+    that itemizes a total may do so by destination rather than by item. The
+    address uses response-schema field names, each with a non-blank string
+    for a value, and names its `address_country` at least. Returns None
+    when the server under test declares none, or one of another shape.
+    """
+    val = self._get_test_fixture("total_lines_destination")
+    if not isinstance(val, dict) or "address_country" not in val:
+      return None
+    if not all(
+      isinstance(field, str) and self._non_blank_string(content) is not None
+      for field, content in val.items()
+    ):
+      return None
+    return AddressFixture(val)
+
+  def get_disclosure_item_sku(self) -> str | None:
+    """Get an item whose checkout carries a warning that must stay in view.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(self._get_test_fixture("disclosure_item_sku"))
+
+  def get_policy_disclosure_item_sku(self) -> str | None:
+    """Get an item with a policy the business requires shown to the buyer.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("policy_disclosure_item_sku")
+    )
+
 
 ConfiguredFixtureContext = DynamicFixtureContext
 
@@ -797,6 +976,109 @@ def explains(
     return True
   text = message_text(message)
   return any(word.casefold() in text for word in words)
+
+
+# Names a response is commonly wrapped in. A message `path` that starts at
+# one of them, in a response that has no such member, is relative to an
+# envelope around the response and not to the response itself.
+_WRAPPER_ROOT_KEYS = frozenset(
+  {"response", "data", "body", "checkout", "result"}
+)
+
+
+def rfc9535_jsonpath_problems(
+  path: Any,
+  response_body: dict[str, Any] | None = None,
+  *,
+  where: str = "messages[].path",
+) -> list[str]:
+  """Return what stops a message's `path` being what the spec asks of it.
+
+  "`path` MUST be an RFC 9535 JSONPath expression relative to the root of
+  the UCP response object" (checkout/index.md, The `path` Field).
+
+  That it is an RFC 9535 expression is checked in full, by
+  `framework.jsonpath`. That it is relative to the response's root can only
+  be checked where it visibly isn't: a path may point at a member the
+  response leaves out, as `$.buyer.email` does on a checkout without a
+  buyer, so a path that selects nothing is no problem. One that starts at a
+  member named like an envelope (`$.checkout.buyer.email`), in a response
+  without such a member, is.
+
+  Args:
+    path: The `path` as the server returned it.
+    response_body: The response that carried the message, for the second
+      check; without it only the first is made.
+    where: What carried the path, for the messages.
+
+  """
+  if not isinstance(path, str):
+    return [f"{where}: expected an RFC 9535 JSONPath string, got {path!r}"]
+  try:
+    root_member = jsonpath.parse(path).root_member
+  except jsonpath.JsonPathError as error:
+    return [
+      f"{where}: expected an RFC 9535 JSONPath expression (checkout/index.md,"
+      f" The `path` Field); {path!r} is not one: {error}"
+    ]
+  if (
+    root_member in _WRAPPER_ROOT_KEYS
+    and isinstance(response_body, dict)
+    and root_member not in response_body
+  ):
+    return [
+      f"{where}: expected a path relative to the root of the response"
+      f" (checkout/index.md, The `path` Field); {path!r} starts at"
+      f" {root_member!r}, which is not a member of the response but a name"
+      f" for the whole of it (its members: {sorted(response_body)})"
+    ]
+  return []
+
+
+def absolute_https_url_problems(
+  url: Any, *, where: str = "continue_url", local_http_ok: bool = False
+) -> list[str]:
+  """Return what stops a value being an absolute HTTPS URL.
+
+  "The `continue_url` MUST be an absolute HTTPS URL" (checkout/index.md,
+  Continue URL, Format): a string that parses as a URL, holds no blank
+  space or control character, has the scheme `https` and names a host.
+
+  Args:
+    url: The URL as the server returned it.
+    where: What carried it, for the messages.
+    local_http_ok: Let the scheme of an `http://` URL on a local address
+      pass. For a run against a server that is itself reached over plain
+      HTTP on this machine: it builds the URL from its own address, which
+      is the run's arrangement and not the server's choice. Everything else
+      stays a problem, an `http://` URL on any other host included.
+
+  """
+  if not isinstance(url, str) or not url:
+    return [f"{where}: expected an absolute HTTPS URL, got {url!r}"]
+  if any(char.isspace() or not char.isprintable() for char in url):
+    return [
+      f"{where}: expected an absolute HTTPS URL, which holds no blank space"
+      f" or control character; got {url!r}"
+    ]
+  try:
+    parts = urlsplit(url)
+    # Reading the port checks that it is a number.
+    host, _ = parts.hostname, parts.port
+  except ValueError as error:
+    return [
+      f"{where}: expected an absolute HTTPS URL; {url!r} is no URL ({error})"
+    ]
+  problems = []
+  if parts.scheme != "https" and not (local_http_ok and is_local_http_url(url)):
+    problems.append(
+      f"{where}: expected the scheme 'https', got {parts.scheme!r} in {url!r}"
+    )
+  if not host:
+    problems.append(
+      f"{where}: expected an absolute URL, one that names a host; got {url!r}"
+    )
+  return problems
 
 
 def placed_order(body: Any) -> dict[str, Any] | None:
@@ -967,6 +1249,28 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       self.skip_no_trigger(name)
     return value
 
+  def require_any_trigger(self, *names: str) -> tuple[str, Any]:
+    """Return the first of several triggers the fixtures declare, or skip.
+
+    For a situation more than one trigger can produce: a total is itemized
+    because of the item bought, or because of where the order ships. A
+    server declares whichever is how it works. The skip reads "no trigger
+    declared: <first> or <second>".
+
+    Args:
+      *names: Keys of `DynamicFixtureContext.TRIGGERS`, in the order to
+        look for them; any one gives the test what it needs.
+
+    Returns:
+      The first declared key and its value, as its getter reads it.
+
+    """
+    declared = {name: self.fixture_ctx.trigger(name) for name in names}
+    for name, value in declared.items():
+      if value is not None:
+        return name, value
+    self.skip_no_trigger(" or ".join(names))
+
   # The first release whose identity-linking page says a business MUST NOT
   # return stored user-specific state unless the request is
   # user-authenticated and authorized (common/identity-linking/index.md,
@@ -1088,6 +1392,17 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       ),
     )
 
+  def assert_no_problems(self, problems: list[str], about: str) -> None:
+    """Fail with every problem a `*_problems` helper found, one to a line.
+
+    Args:
+      problems: What the helper returned; an empty list passes.
+      about: What was checked, to head the failure message.
+
+    """
+    if problems:
+      self.fail(f"{about}:\n  " + "\n  ".join(problems))
+
   def create_checkout_payload(
     self,
     quantity=1,
@@ -1097,6 +1412,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     buyer: dict[str, Any] | None = None,
     include_fulfillment: bool = True,
     context: dict[str, Any] | None = None,
+    destination: dict[str, Any] | None = None,
   ) -> checkout_create_request.CheckoutCreateRequest:
     """Create a valid checkout creation payload.
 
@@ -1104,6 +1420,12 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     the payment handlers, and optionally a buyer, a shipping destination and
     a context. `currency` is accepted for compatibility and not sent; the
     business sets the checkout's currency.
+
+    The destination is the fixtures' default one unless `destination` gives
+    another, in response-schema field names. That one goes out as it is
+    declared, with no field defaulted or renamed: a test passes it because
+    of what the business does for that very address, such as the taxes it
+    itemizes there.
     """
     del currency  # Not a Create Checkout input; the business decides it.
     ctx = getattr(self, "fixture_ctx", None) or DynamicFixtureContext(
@@ -1137,13 +1459,25 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
     fulfillment = None
-    if include_fulfillment:
+    if include_fulfillment and destination is not None:
+      fulfillment = {
+        "methods": [
+          {
+            "type": "shipping",
+            "destinations": [
+              {"type": "shipping_address", **destination, "id": "dest_1"}
+            ],
+            "selected_destination_id": "dest_1",
+          }
+        ]
+      }
+    elif include_fulfillment:
       # A destination with the spec's field names (fulfillment.md,
       # Destinations). The business builds the method's groups and options
       # from it; ensure_fulfillment_ready then selects the first option it
       # offers, so no option id is guessed here.
       dest_data = ctx.get_test_destination()
-      destination = (
+      default_destination = (
         shipping_destination_create_request.ShippingDestinationCreateRequest(
           id="dest_1",
           type="shipping_address",
@@ -1164,7 +1498,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       )
       method = fulfillment_method_create_request.FulfillmentMethodCreateRequest(
         type="shipping",
-        destinations=[destination],
+        destinations=[default_destination],
         selected_destination_id="dest_1",
       )
       fulfillment = {
