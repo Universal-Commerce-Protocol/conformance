@@ -46,6 +46,7 @@ from framework.outcomes import (
 )
 from framework.platform import PlatformProfile
 from framework.requirements import CatalogError
+from shopping.base import DEFAULT_CONFORMANCE_INPUT
 
 SUITE_REGISTRY: dict[str, list[str]] = {
   "core": [
@@ -504,6 +505,12 @@ def main(argv: list[str] | None = None) -> int:
   test_specs = _resolve_suites(args.suite)
   test_suite, unresolved = _load_tests(test_specs, filter_pattern=args.filter)
   total_tests = test_suite.countTestCases()
+  # One run checks one server, so every test reads the same conformance
+  # input. The shopping tests fall back to the bundled flower shop input on
+  # their own, but the core tests have none, so without this they would read
+  # an empty input: no allow_unreachable_urls, no required_capabilities.
+  if not args.conformance_input:
+    args.conformance_input = DEFAULT_CONFORMANCE_INPUT
   _sync_absl_flags(args)
   discovery_url = resolve_discovery_url(args.server_url, args.discovery_url)
 

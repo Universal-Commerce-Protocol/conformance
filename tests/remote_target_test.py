@@ -613,6 +613,30 @@ class FixturePathsTest(unittest.TestCase):
     self.assertEqual(run["fixture_config"], fixture)
     self.assertEqual(run["test_data_dir"], DEFAULT_SHOPPING_FIXTURES)
 
+  def test_runner_gives_every_test_the_default_input(self):
+    """Test that without --conformance_input every test reads the bundled one.
+
+    The shopping tests fall back to it themselves; the core tests do not,
+    and used to read no input at all.
+    """
+    with no_fixture_options():
+      run = run_main(names=("conformance_input",))
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(
+      run["conformance_input"],
+      f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+    )
+
+  def test_runner_keeps_a_given_input(self):
+    """Test that a --conformance_input given on the command line wins."""
+    given = f"{DEFAULT_SHOPPING_FIXTURES}/test_fixtures.json"
+    with no_fixture_options():
+      run = run_main(
+        f"--conformance_input={given}", names=("conformance_input",)
+      )
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], given)
+
   def test_runner_stops_on_missing_paths(self):
     """Test that paths that name nothing stop the run before it starts."""
     with no_fixture_options():
