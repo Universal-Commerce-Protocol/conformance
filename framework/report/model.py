@@ -289,7 +289,9 @@ class Report:
   not_rules: int = 0
   outcomes: Mapping[str, Outcome] | None = None
   target: str = ""
-  gaps: Mapping[tuple[str, str], str] = MappingProxyType({})
+  gaps: Mapping[tuple[str, str], str] = dataclasses.field(
+    default_factory=lambda: MappingProxyType({})
+  )
   versions: tuple[VersionRow, ...] = ()
   inapplicable: frozenset[str] = frozenset()
 
