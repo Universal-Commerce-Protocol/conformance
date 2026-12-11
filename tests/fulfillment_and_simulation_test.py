@@ -67,6 +67,17 @@ def _make_security_probe(handler) -> simulation_url_security_test.SecurityTest:
     base_url="https://store.example",
     transport=httpx.MockTransport(handler),
   )
+  probe.fixture_ctx = base.DynamicFixtureContext(
+    {
+      "test_fixtures": {
+        "order_update_request": {
+          "method": "POST",
+          "url": "/testing/simulate-shipping/{order_id}",
+          "headers": {"Simulation-Secret": "{simulation_secret}"},
+        }
+      }
+    }
+  )
   return probe
 
 
@@ -127,7 +138,10 @@ class SimulationSecuritySkipTest(unittest.TestCase):
         ):
           with self.assertRaises(unittest.SkipTest) as caught:
             getattr(probe, method_name)()
-          self.assertIn("no webhook simulation path", str(caught.exception))
+          self.assertIn(
+            "an order_update_request the server has an endpoint for",
+            str(caught.exception),
+          )
 
   def test_rejected_configured_secret_skips_with_guidance(self):
     """A 403 to the configured secret skips and names --simulation_secret."""

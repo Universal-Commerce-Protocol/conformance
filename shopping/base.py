@@ -26,13 +26,19 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any, TypedDict
+from urllib.parse import urlsplit
 from framework.base_test import (
+  FLAGS,
   BaseIntegrationTest,
   flag_value,
+  merged_headers,
+  redact_secrets,
 )
 from framework.decorators import requires_capability
+from framework.outcomes import CAPABILITY, skip_reason
 import httpx
 from ucp_sdk.models.schemas import payment_handler
 from ucp_sdk.models.schemas.shopping import checkout as f_models
@@ -305,6 +311,460 @@ class DynamicFulfillmentFixture(TypedDict):
   international: DynamicFulfillmentCaseFixture
 
 
+class OrderUpdateRequestFixture(TypedDict, total=False):
+  """A request that makes the server under test update a completed order.
+
+  `url` is a full URL, or a path on the server's own address; `method` is
+  POST unless given. `headers` are sent with the suite's usual ones, and a
+  `body` is sent as JSON. The placeholders `{order_id}` and
+  `{simulation_secret}` are filled in wherever they appear in the three.
+  """
+
+  method: str
+  url: str
+  headers: dict[str, str]
+  body: Any
+
+
+# The methods an `order_update_request` may name.
+ORDER_UPDATE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE", "GET"})
+# What the suite fills in an `order_update_request`: the order to update,
+# and the secret given with --simulation_secret.
+ORDER_ID_PLACEHOLDER = "{order_id}"
+SIMULATION_SECRET_PLACEHOLDER = "{simulation_secret}"
+
+
+def _is_header_map(value: Any) -> bool:
+  """Return whether a fixture value is an object of header names and values."""
+  return isinstance(value, dict) and all(
+    isinstance(name, str)
+    and name.strip()
+    and isinstance(content, str)
+    and content.strip()
+    for name, content in value.items()
+  )
+
+
+def _strings(value: Any) -> list[str]:
+  """Return the strings of a JSON value: itself, or its members' values."""
+  if isinstance(value, str):
+    return [value]
+  if isinstance(value, dict):
+    value = list(value.values())
+  if isinstance(value, list):
+    return [text for member in value for text in _strings(member)]
+  return []
+
+
+def _filled(value: Any, replacements: dict[str, str]) -> Any:
+  """Return a JSON value with the placeholders in its strings replaced."""
+  if isinstance(value, str):
+    if not replacements:
+      return value
+    pattern = re.compile("|".join(re.escape(key) for key in replacements))
+    return pattern.sub(lambda match: replacements[match.group(0)], value)
+  if isinstance(value, dict):
+    return {key: _filled(member, replacements) for key, member in value.items()}
+  if isinstance(value, list):
+    return [_filled(member, replacements) for member in value]
+  return value
+
+
+def uses_simulation_secret(declared: OrderUpdateRequestFixture) -> bool:
+  """Return whether an order update request carries `{simulation_secret}`."""
+  return any(
+    SIMULATION_SECRET_PLACEHOLDER in text
+    for text in _strings(
+      [declared.get("url"), declared.get("headers"), declared.get("body")]
+    )
+  )
+
+
+def describe_order_update_request(declared: OrderUpdateRequestFixture) -> str:
+  """Return a declared order update request as `METHOD url`, unfilled.
+
+  The placeholders stay as declared, so a skip or failure message that
+  quotes the request never shows the secret.
+  """
+  return f"{declared.get('method', 'POST')} {declared['url']}"
+
+
+def fill_order_update_request(
+  declared: OrderUpdateRequestFixture, order_id: str, secret: str | None
+) -> OrderUpdateRequestFixture:
+  """Return a declared order update request, filled in for one order.
+
+  The placeholders are replaced as plain text in the URL, the header
+  values and the strings of the body.
+
+  Args:
+    declared: The fixtures' `order_update_request`.
+    order_id: What `{order_id}` becomes.
+    secret: What `{simulation_secret}` becomes. None builds the request
+      without its secret: a header whose value carries the placeholder is
+      left out, and anywhere else the placeholder becomes nothing.
+
+  Returns:
+    The request to send: `method`, `url`, `headers`, and `body` when one
+    is declared.
+
+  """
+  headers = dict(declared.get("headers") or {})
+  if secret is None:
+    headers = {
+      name: content
+      for name, content in headers.items()
+      if SIMULATION_SECRET_PLACEHOLDER not in content
+    }
+  replacements = {
+    ORDER_ID_PLACEHOLDER: order_id,
+    SIMULATION_SECRET_PLACEHOLDER: secret or "",
+  }
+  filled = OrderUpdateRequestFixture(
+    method=declared.get("method", "POST"),
+    url=_filled(declared["url"], replacements),
+    headers=_filled(headers, replacements),
+  )
+  if "body" in declared:
+    filled["body"] = _filled(declared["body"], replacements)
+  return filled
+
+
+def _without_empties(value: Any) -> Any:
+  """Return a JSON value with its null and empty members left out.
+
+  An omitted `messages` and `"messages": []` say the same thing; comparing
+  snapshots shouldn't tell them apart. A member that is empty once its own
+  empties are left out (`{"events": []}`) goes the same way.
+  """
+  if isinstance(value, dict):
+    kept = {}
+    for key, member in value.items():
+      cleaned = _without_empties(member)
+      if cleaned is None or cleaned == [] or cleaned == {}:
+        continue
+      kept[key] = cleaned
+    return kept
+  if isinstance(value, list):
+    return [_without_empties(member) for member in value]
+  return value
+
+
+def snapshot_differences(
+  expected: Any, actual: Any, path: str = "$", reference: str = "Get Order"
+) -> list[str]:
+  """Return where two entity snapshots differ, as JSON paths with the values.
+
+  Args:
+    expected: The authoritative entity, as the reference operation returns
+      it.
+    actual: The entity another response or delivery carried.
+    path: The JSON path of the values compared, for the messages.
+    reference: What returned `expected`, named in the messages.
+
+  Returns:
+    One line per difference; none when the snapshots are the same once
+    null and empty members are left out of both. Values are compared as
+    JSON has them, so `0` and `false` differ, as do `1` and `true`.
+
+  """
+  return _differences(
+    _without_empties(expected), _without_empties(actual), path, reference
+  )
+
+
+def _differences(
+  expected: Any, actual: Any, path: str, reference: str
+) -> list[str]:
+  """Return where two JSON values differ, their empties already left out."""
+  if isinstance(expected, dict) and isinstance(actual, dict):
+    found = []
+    for key in sorted(set(expected) | set(actual)):
+      member = f"{path}.{key}"
+      if key not in actual:
+        found.append(f"{member}: missing ({reference} has {expected[key]!r})")
+      elif key not in expected:
+        found.append(f"{member}: extra ({actual[key]!r}; {reference} has none)")
+      else:
+        found += _differences(expected[key], actual[key], member, reference)
+    return found
+  if isinstance(expected, list) and isinstance(actual, list):
+    if len(expected) != len(actual):
+      return [f"{path}: {len(actual)} entries, {reference} has {len(expected)}"]
+    return [
+      line
+      for index, (want, got) in enumerate(zip(expected, actual, strict=True))
+      for line in _differences(want, got, f"{path}[{index}]", reference)
+    ]
+  # In Python `0 == False` and `1 == True`; in JSON a number is no boolean.
+  if isinstance(expected, bool) != isinstance(actual, bool) or (
+    expected != actual
+  ):
+    return [f"{path}: {actual!r}, {reference} has {expected!r}"]
+  return []
+
+
+def _is_reverse_domain_name(value: Any) -> bool:
+  """Return whether `value` is a reverse-domain identifier string."""
+  if not isinstance(value, str):
+    return False
+  stripped = value.strip()
+  if not stripped or stripped != value or any(ch.isspace() for ch in stripped):
+    return False
+  parts = stripped.split(".")
+  return len(parts) >= 2 and all(parts)
+
+
+def line_item_bag(entity: dict[str, Any]) -> list[tuple[Any, int]]:
+  """Return the quantity per item id, summed across top-level lines.
+
+  Carts and checkouts assign their own line IDs, may split the same item
+  across multiple lines, and may expand bundle children (`parent_id`) only
+  at checkout, so quantities are summed per item id and child lines are
+  left out.
+  """
+  totals: dict[Any, int] = {}
+  for line in entity.get("line_items") or []:
+    if not isinstance(line, dict) or line.get("parent_id"):
+      continue
+    item = line.get("item")
+    item_id = item.get("id") if isinstance(item, dict) else None
+    quantity = line.get("quantity")
+    totals[item_id] = totals.get(item_id, 0) + (
+      quantity
+      if isinstance(quantity, int) and not isinstance(quantity, bool)
+      else 0
+    )
+  return sorted(
+    totals.items(), key=lambda pair: (pair[0] is None, str(pair[0]))
+  )
+
+
+def outstanding_actions_problems(
+  body: Any, where: str = "response"
+) -> list[str]:
+  """Return problems when `body.actions` does not hold a valid Action."""
+  if not isinstance(body, dict):
+    return [f"{where} must be a JSON object, got {type(body).__name__}"]
+  actions = body.get("actions")
+  if not isinstance(actions, dict) or not actions:
+    return [
+      f"{where}.actions: expected a non-empty map of reverse-domain Action "
+      f"types to instance arrays, got {actions!r}"
+    ]
+
+  problems: list[str] = []
+  seen_ids: set[str] = set()
+  for action_type, instances in actions.items():
+    if not _is_reverse_domain_name(action_type):
+      problems.append(
+        f"{where}.actions[{action_type!r}]: Action type key must be a "
+        f"reverse-domain name"
+      )
+    if not isinstance(instances, list) or not instances:
+      problems.append(
+        f"{where}.actions[{action_type!r}]: must be a non-empty array of "
+        f"Action instances, got {instances!r}"
+      )
+      continue
+    for idx, inst in enumerate(instances):
+      label = f"{where}.actions[{action_type!r}][{idx}]"
+      if not isinstance(inst, dict):
+        problems.append(f"{label}: must be a JSON object, got {inst!r}")
+        continue
+      inst_id = inst.get("id")
+      if not isinstance(inst_id, str) or not inst_id.strip():
+        problems.append(
+          f"{label}.id: must be a non-empty string, got {inst_id!r}"
+        )
+      elif inst_id in seen_ids:
+        problems.append(
+          f"{label}.id: duplicate Action instance id {inst_id!r} in response"
+        )
+      else:
+        seen_ids.add(inst_id)
+  return problems
+
+
+def cart_action_non_blocking_problems(
+  before_cart: Any,
+  after_cart: Any,
+  expected_bag: list[tuple[Any, int]],
+  where: str = "PUT /carts/{id}",
+) -> list[str]:
+  """Return problems for `CART-0010` when updating a cart with an Action.
+
+  Checks:
+  - `REQ-SHOPPING-CART-0010`: the Business MUST NOT treat an outstanding Action
+    as a reason to reject an unrelated cart operation.
+  """
+  problems = outstanding_actions_problems(before_cart, where="initial cart")
+  if not isinstance(after_cart, dict):
+    problems.append(
+      f"{where} must return a JSON object, got {type(after_cart).__name__} "
+      f"(CART-0010)"
+    )
+    return problems
+
+  if isinstance(before_cart, dict) and after_cart.get("id") != before_cart.get(
+    "id"
+  ):
+    problems.append(
+      f"{where}.id: expected {before_cart.get('id')!r}, got "
+      f"{after_cart.get('id')!r} (CART-0010)"
+    )
+
+  actual_bag = line_item_bag(after_cart)
+  expected_sorted = sorted(
+    expected_bag, key=lambda pair: (pair[0] is None, str(pair[0]))
+  )
+  if actual_bag != expected_sorted:
+    problems.append(
+      f"{where}.line_items: unrelated cart update was not applied while an "
+      f"Action was outstanding; expected items {expected_sorted!r}, got "
+      f"{actual_bag!r} (CART-0010)"
+    )
+
+  after_ucp = after_cart.get("ucp")
+  if isinstance(after_ucp, dict) and after_ucp.get("status") == "error":
+    problems.append(
+      f"{where}.ucp.status: MUST NOT reject an unrelated cart operation "
+      "because of an outstanding Action, got status='error' (CART-0010)"
+    )
+
+  before_errors = [
+    m
+    for m in (
+      before_cart.get("messages") if isinstance(before_cart, dict) else None
+    )
+    or []
+    if isinstance(m, dict) and m.get("type") == "error"
+  ]
+  remaining = list(before_errors)
+  new_errors = []
+  for m in after_cart.get("messages") or []:
+    if isinstance(m, dict) and m.get("type") == "error":
+      if m in remaining:
+        remaining.remove(m)
+      else:
+        new_errors.append(m)
+  if new_errors:
+    problems.append(
+      f"{where}.messages: MUST NOT reject an unrelated cart operation because "
+      f"of an outstanding Action, got error messages {new_errors!r} (CART-0010)"
+    )
+
+  return problems
+
+
+def embedded_entry(entries: Any) -> dict[str, Any] | None:
+  """Return the embedded (`transport == 'embedded'`) service entry, if any."""
+  items = entries if isinstance(entries, list) else [entries]
+  return next(
+    (
+      item
+      for item in items
+      if isinstance(item, dict) and item.get("transport") == "embedded"
+    ),
+    None,
+  )
+
+
+def advertises_embedded_shopping(profile_or_body: Any) -> bool:
+  """Return whether a `UcpProfile` or UCP JSON dict advertises `embedded`."""
+  if profile_or_body is None:
+    return False
+  services = getattr(profile_or_body, "services", None)
+  if isinstance(services, dict):
+    return embedded_entry(services.get("dev.ucp.shopping", [])) is not None
+  if isinstance(profile_or_body, dict):
+    ucp_section = (
+      profile_or_body.get("ucp")
+      if isinstance(profile_or_body.get("ucp"), dict)
+      else profile_or_body
+    )
+    svc_map = ucp_section.get("services")
+    if isinstance(svc_map, dict):
+      return embedded_entry(svc_map.get("dev.ucp.shopping", [])) is not None
+  return False
+
+
+def embedded_service_binding_problems(
+  response_body: Any,
+  *,
+  rule_id: str = "CART-0030",
+  where: str = "response",
+) -> list[str]:
+  """Check that a Cart/Checkout response carries an embedded `config.delegate`.
+
+  Per `cart/embedded.md` (`REQ-SHOPPING-CART-0030`) and `checkout/embedded.md`
+  (`REQ-SHOPPING-CHECKOUT-0152`):
+  - Businesses MUST include an embedded service binding
+    (`transport: "embedded"`) with `config.delegate` in cart/checkout
+    responses to indicate embedded availability and allowed delegations for a
+    specific session.
+  """
+  if not isinstance(response_body, dict):
+    return [f"{where}: response is not a JSON object ({rule_id})"]
+
+  ucp_meta = response_body.get("ucp")
+  if not isinstance(ucp_meta, dict):
+    return [
+      f"{where}.ucp: missing or not a JSON object: {ucp_meta!r} ({rule_id})"
+    ]
+
+  services = ucp_meta.get("services")
+  if not isinstance(services, dict):
+    return [
+      f"{where}.ucp.services: expected object containing 'dev.ucp.shopping' "
+      f"embedded binding, got {services!r} ({rule_id})"
+    ]
+
+  shopping_entries = services.get("dev.ucp.shopping")
+  items = (
+    shopping_entries
+    if isinstance(shopping_entries, list)
+    else ([shopping_entries] if isinstance(shopping_entries, dict) else [])
+  )
+  embedded_entries = [
+    item
+    for item in items
+    if isinstance(item, dict) and item.get("transport") == "embedded"
+  ]
+  if not embedded_entries:
+    return [
+      f"{where}.ucp.services['dev.ucp.shopping']: missing embedded service "
+      f"binding (transport='embedded') with config.delegate ({rule_id})"
+    ]
+
+  problems: list[str] = []
+  for idx, entry in enumerate(embedded_entries):
+    prefix = f"{where}.ucp.services['dev.ucp.shopping'][embedded:{idx}]"
+    version = entry.get("version")
+    if not isinstance(version, str) or not version.strip():
+      problems.append(
+        f"{prefix}.version: expected non-empty version string, got "
+        f"{version!r} ({rule_id})"
+      )
+    config = entry.get("config")
+    if not isinstance(config, dict):
+      problems.append(
+        f"{prefix}.config: expected object with 'delegate' array, got "
+        f"{config!r} ({rule_id})"
+      )
+      continue
+    delegate = config.get("delegate")
+    if not isinstance(delegate, list) or not all(
+      isinstance(d, str) and bool(d.strip()) for d in delegate
+    ):
+      problems.append(
+        f"{prefix}.config.delegate: expected array of delegation strings, got "
+        f"{delegate!r} ({rule_id})"
+      )
+
+  return problems
+
+
 class DynamicFixtureContext:
   """Context for loading dynamic test fixtures from configuration.
 
@@ -326,6 +786,8 @@ class DynamicFixtureContext:
     "free_shipping_min_subtotal": "get_free_shipping_min_subtotal",
     "free_shipping_item_sku": "get_free_shipping_item_sku",
     "dynamic_fulfillment": "get_dynamic_fulfillment",
+    "action_item_sku": "get_action_item_sku",
+    "order_update_request": "get_order_update_request",
   }
 
   def __init__(
@@ -587,16 +1049,7 @@ class DynamicFixtureContext:
     if not (isinstance(email, str) and email.strip()):
       return None
     headers = val.get("headers")
-    if headers is not None and not (
-      isinstance(headers, dict)
-      and all(
-        isinstance(name, str)
-        and name.strip()
-        and isinstance(value, str)
-        and value.strip()
-        for name, value in headers.items()
-      )
-    ):
+    if headers is not None and not _is_header_map(headers):
       return None
     addresses = val.get("addresses")
     if addresses is not None and not (
@@ -689,6 +1142,59 @@ class DynamicFixtureContext:
     return DynamicFulfillmentFixture(
       domestic=domestic, international=international
     )
+
+  def get_action_item_sku(self) -> str | None:
+    """Get an item SKU that surfaces an outstanding Action."""
+    return self._non_blank_string(self._get_test_fixture("action_item_sku"))
+
+  def get_order_update_request(self) -> OrderUpdateRequestFixture | None:
+    """Get the request that makes the server update a completed order.
+
+    A business updates an order by its own means, a shipment or a refund,
+    and the specification defines no operation for it. A server that can be
+    asked to declares the request here: a `url` (a full http or https URL,
+    or a path on the server's own address) and optionally a `method` (POST
+    when absent), `headers` and a JSON `body`.
+
+    Returns:
+      The request, its method in upper case and its placeholders as
+      declared, or None when the key is absent or malformed.
+
+    """
+    val = self._get_test_fixture("order_update_request")
+    if not isinstance(val, dict):
+      return None
+    url = val.get("url")
+    if not isinstance(url, str):
+      return None
+    if url.startswith("/"):
+      if url.startswith("//"):
+        return None
+    elif url.startswith(("http://", "https://")):
+      # `https://:80/...` and `https://user@/...` have a netloc and no
+      # host, so it is the host that is asked for.
+      try:
+        host = urlsplit(url).hostname
+      except ValueError:
+        return None
+      if not host:
+        return None
+    else:
+      return None
+    method = val.get("method", "POST")
+    if (
+      not isinstance(method, str) or method.upper() not in ORDER_UPDATE_METHODS
+    ):
+      return None
+    headers = val.get("headers")
+    if headers is not None and not _is_header_map(headers):
+      return None
+    request = OrderUpdateRequestFixture(
+      method=method.upper(), url=url, headers=dict(headers or {})
+    )
+    if val.get("body") is not None:
+      request["body"] = val["body"]
+    return request
 
 
 ConfiguredFixtureContext = DynamicFixtureContext
@@ -945,6 +1451,170 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         "support order updates"
       )
     return response
+
+  def get_order(self, order_id: str) -> dict[str, Any]:
+    """Return an order as Get Order answers it now."""
+    response = self.client.get(
+      self.get_order_url(order_id), headers=self.get_headers()
+    )
+    self.assert_response_status(response, 200)
+    return response.json()
+
+  def send_order_update_request(
+    self, order_id: str, secret: str | None
+  ) -> httpx.Response:
+    """Send the fixtures' `order_update_request` for an order.
+
+    The request goes out with the suite's usual headers and the declared
+    ones, which replace any of the same name. The answer comes back as it
+    is, for a test of the request itself; `request_order_update` is the
+    call for a test that needs the order updated.
+
+    Args:
+      order_id: What `{order_id}` becomes.
+      secret: What `{simulation_secret}` becomes: `FLAGS.simulation_secret`
+        for the request as the fixtures mean it, another value for a wrong
+        secret, or None for the request without its secret (see
+        `fill_order_update_request`).
+
+    Returns:
+      The server's response, whatever its status.
+
+    """
+    declared = self.require_trigger("order_update_request")
+    request = fill_order_update_request(declared, order_id, secret)
+    content = {"json": request["body"]} if "body" in request else {}
+    return self.client.request(
+      request["method"],
+      request["url"],
+      headers=merged_headers(self.get_headers(), request["headers"]),
+      **content,
+    )
+
+  def request_order_update(self, order_id: str) -> httpx.Response:
+    """Ask the business to update an order, or skip where it can't be asked.
+
+    A business updates an order by its own means, a shipment or a refund;
+    the specification defines no operation for it, so the fixtures declare
+    the request that makes the server under test do it (the sample
+    server's is its /testing/simulate-shipping hook). Without one the test
+    skips as "no trigger declared", and so it does when the server answers
+    the declared request with 404 or 405: the request is another server's.
+    A 401 or 403 is the run's own credential refused, the secret given
+    with --simulation_secret or a header the fixtures declare, and skips
+    as an environment problem. Any other answer outside 2xx fails the test.
+
+    Args:
+      order_id: The order to update.
+
+    Returns:
+      The server's 2xx response.
+
+    """
+    declared = self.require_trigger("order_update_request")
+    sent = describe_order_update_request(declared)
+    response = self.send_order_update_request(order_id, FLAGS.simulation_secret)
+    status = response.status_code
+    if status in (404, 405):
+      self.skip_no_trigger(
+        "an order_update_request the server has an endpoint for (it "
+        f"answered {sent} with {status})"
+      )
+    if status in (401, 403):
+      if uses_simulation_secret(declared):
+        self.skip_environment(
+          f"the simulation secret was rejected ({sent} -> {status}); pass "
+          "--simulation_secret matching the server under test"
+        )
+      self.skip_environment(
+        f"the server refused the order_update_request ({sent} -> {status}); "
+        "check the credentials its headers declare in test_fixtures"
+      )
+    self.assertTrue(
+      response.is_success,
+      f"The order_update_request failed: {sent} answered {status}, not a "
+      f"2xx. Response: {redact_secrets(response.text)}",
+    )
+    return response
+
+  # How long an order update's delivery is waited for: the receiver is read
+  # every tenth of a second, for up to five seconds.
+  ORDER_UPDATE_POLLS = 50
+  ORDER_UPDATE_POLL_SECONDS = 0.1
+
+  def trigger_order_update(
+    self, order_id: str, deliveries: Callable[[], list[dict[str, Any]]]
+  ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Have the business update an order, and wait for the update's delivery.
+
+    Reads the order, sends the fixtures' request (`request_order_update`),
+    and waits for a delivery that shows the order changed: one that arrives
+    after the request and carries an order that differs from the order as
+    it was. Without the trigger the test skips before it reads the order,
+    so a server that declares none is asked nothing.
+
+    What the update is, a shipment or a refund, is the business's own
+    affair; the tests ask only that the order changed. A request that
+    changes nothing, in what Get Order returns or in a delivery, has
+    updated nothing, so the test skips, naming the trigger. An order that
+    Get Order shows changed, with no delivery that shows it, fails the test
+    (order/index.md, Events: Businesses MUST send the full order entity on
+    updates).
+
+    Args:
+      order_id: The order to update. Its "Order created" delivery has
+        arrived.
+      deliveries: Returns the deliveries the test's receiver holds for the
+        order, in the order they arrived.
+
+    Returns:
+      The order as Get Order returned it before the request, and the
+      deliveries after the request that show it changed, at least one.
+
+    """
+    declared = self.require_trigger("order_update_request")
+    before = self.get_order(order_id)
+    seen = len(deliveries())
+    response = self.request_order_update(order_id)
+
+    def updates() -> list[dict[str, Any]]:
+      return [
+        delivery
+        for delivery in deliveries()[seen:]
+        if snapshot_differences(before, delivery.get("payload"))
+      ]
+
+    for _ in range(self.ORDER_UPDATE_POLLS):
+      if updates():
+        break
+      time.sleep(self.ORDER_UPDATE_POLL_SECONDS)
+    found = updates()
+    if found:
+      return before, found
+
+    sent = describe_order_update_request(declared)
+    changes = snapshot_differences(
+      before, self.get_order(order_id), reference="the order as it was"
+    )
+    if not changes:
+      self.skip_no_trigger(
+        f"an order_update_request that changes the order ({sent} answered "
+        f"{response.status_code}, and afterwards Get Order returned the "
+        "order as it was and no delivery showed a change)"
+      )
+    followed = len(deliveries()) - seen
+    self.fail(
+      "No order-event webhook showed the order's update (order/index.md, "
+      "Events: Businesses MUST send the full order entity on updates). "
+      f"After {sent}, Get Order returns a changed order:\n  "
+      + "\n  ".join(changes)
+      + (
+        f"\nThe deliveries that followed ({followed}) carry the order as "
+        "it was."
+        if followed
+        else "\nNo delivery followed."
+      )
+    )
 
   def require_trigger(self, name: str) -> Any:
     """Return what the fixtures declare for a trigger, or skip the test.
@@ -1815,3 +2485,176 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
     self.assert_response_status(response, 200)
     return response.json()
+
+  def assert_outstanding_actions(
+    self, body: Any, where: str = "entity"
+  ) -> None:
+    """Assert `body` surfaces at least one outstanding Action in `actions`."""
+    problems = outstanding_actions_problems(body, where=where)
+    self.assertFalse(
+      problems,
+      f"{where} violates outstanding Actions rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def assert_cart_action_non_blocking(
+    self,
+    before_cart: Any,
+    after_cart: Any,
+    *,
+    expected_bag: list[tuple[Any, int]],
+    where: str = "cart update response",
+  ) -> None:
+    """Assert an outstanding Action does not block an unrelated cart update."""
+    problems = cart_action_non_blocking_problems(
+      before_cart, after_cart, expected_bag=expected_bag, where=where
+    )
+    self.assertFalse(
+      problems,
+      f"{where} violates non-blocking Cart Action rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def require_embedded_shopping(self) -> None:
+    """Skip if the server does not advertise the embedded shopping transport."""
+    if self.server_profile is not None and not advertises_embedded_shopping(
+      self.server_profile
+    ):
+      self.skipTest(
+        skip_reason(CAPABILITY, "dev.ucp.shopping (embedded transport)")
+      )
+
+  def assert_embedded_service_binding(
+    self,
+    response_body: Any,
+    *,
+    rule_id: str = "CART-0030",
+    where: str = "response",
+  ) -> None:
+    """Assert `response_body` carries an embedded binding `config.delegate`."""
+    problems = embedded_service_binding_problems(
+      response_body, rule_id=rule_id, where=where
+    )
+    self.assertFalse(
+      problems,
+      f"{where} violates embedded service binding rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  # ── cart capability (cart.md, cart/rest.md) ──────────────────────────────
+
+  def create_cart(
+    self,
+    quantity: int = 1,
+    item_id: str | None = None,
+    buyer: dict[str, Any] | None = None,
+    discounts: dict[str, Any] | None = None,
+    **extra: Any,
+  ) -> dict[str, Any]:
+    """POST /carts with the fixtures' item; return the cart as created.
+
+    Args:
+      quantity: The quantity of the line.
+      item_id: The item to put in the cart; the fixtures' SKU by default.
+      buyer: An optional buyer object (cart.json: optional on create).
+      discounts: An optional discounts object, for a cart extended with
+        the discount extension.
+      **extra: Further top-level request members.
+
+    Returns:
+      The cart entity, as the server returned it.
+
+    """
+    payload: dict[str, Any] = {
+      "line_items": [
+        {
+          "item": {"id": item_id or self.fixture_ctx.get_test_sku()},
+          "quantity": quantity,
+        }
+      ]
+    }
+    if buyer is not None:
+      payload["buyer"] = buyer
+    if discounts is not None:
+      payload["discounts"] = discounts
+    payload.update(extra)
+    response = self.client.post(
+      self.get_shopping_url("/carts"), json=payload, headers=self.get_headers()
+    )
+    self.assert_response_status(response, [200, 201])
+    cart = response.json()
+    self.assertTrue(cart.get("id"), f"the created cart has no id: {cart}")
+    return cart
+
+  def update_cart(
+    self,
+    cart_id: str,
+    line_items: list[dict[str, Any]],
+    **extra: Any,
+  ) -> httpx.Response:
+    """PUT /carts/{id} with full replacement payload; return raw response.
+
+    cart.json marks `id` as `"ucp_request": "omit"` starting in 2026-08-25
+    (it was required in 2026-04-08), so `id` is omitted when the server
+    implements 2026-08-25 or later.
+    """
+    payload: dict[str, Any] = {"line_items": line_items}
+    if not self.server_implements("2026-08-25", "dev.ucp.shopping.cart"):
+      payload["id"] = cart_id
+    payload.update(extra)
+    return self.client.put(
+      self.get_shopping_url(f"/carts/{cart_id}"),
+      json=payload,
+      headers=self.get_headers(),
+    )
+
+  def get_cart(self, cart_id: str) -> httpx.Response:
+    """GET /carts/{id}; return the raw response."""
+    return self.client.get(
+      self.get_shopping_url(f"/carts/{cart_id}"), headers=self.get_headers()
+    )
+
+  def cancel_cart(self, cart_id: str) -> httpx.Response:
+    """POST /carts/{id}/cancel with an empty JSON object; return response."""
+    return self.client.post(
+      self.get_shopping_url(f"/carts/{cart_id}/cancel"),
+      json={},
+      headers=self.get_headers(),
+    )
+
+  def convert_cart(self, cart_id: str, **payload: Any) -> dict[str, Any]:
+    """Create a checkout from a cart; return the checkout.
+
+    cart.md (Cart-to-Checkout Conversion): the platform passes `cart_id` in
+    the Create Checkout request, MUST include `line_items` and SHOULD set it
+    to an empty array. Each call sends a fresh Idempotency-Key, so a second
+    conversion is a new request, not a replay.
+
+    Args:
+      cart_id: The cart to convert.
+      **payload: Further request members, such as the overlapping fields a
+        test wants the business to ignore.
+
+    Returns:
+      The checkout entity, as the server returned it.
+
+    """
+    body: dict[str, Any] = {"cart_id": cart_id, "line_items": []}
+    body.update(payload)
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=body,
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response, [200, 201])
+    checkout_data = response.json()
+    self.assertTrue(
+      checkout_data.get("id"),
+      f"the checkout created from cart {cart_id} has no id: {checkout_data}",
+    )
+    return checkout_data
+
+  @staticmethod
+  def line_item_bag(entity: dict[str, Any]) -> list[tuple[Any, int]]:
+    """Return an entity's line items as a sorted bag of (item id, quantity)."""
+    return line_item_bag(entity)

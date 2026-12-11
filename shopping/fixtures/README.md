@@ -34,6 +34,8 @@ run them, declare the key.
 | `free_shipping_min_subtotal`     | The subtotal, in major units, above which shipping is free                                                                                                                                                                           | `fulfillment_test.test_free_shipping_on_expensive_order`                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `free_shipping_item_sku`         | The SKU of an item that ships free on its own                                                                                                                                                                                        | `fulfillment_test.test_free_shipping_for_specific_item`                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `dynamic_fulfillment`            | `{"domestic": {"destination", "expected_option_id"}, "international": {...}}`: a destination each, and the fulfillment option the server offers for it                                                                               | `fulfillment_test.test_dynamic_fulfillment`                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `action_item_sku`                | The SKU or item ID of an item (distinct from `valid_item.sku`) whose presence in a cart surfaces an outstanding Action in `actions`; pass `--agent_profile_url` advertising the extension that declares the Action                   | `cart_test.test_outstanding_action_does_not_block_unrelated_cart_update`                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `order_update_request`           | `{"method", "url", "headers": {...}, "body"}`: a request that makes the server update a completed order, such as by shipping it, with `{order_id}` and `{simulation_secret}` filled in (see below)                                   | `webhook_test.test_webhook_event_stream`, `webhook_structure_test.test_update_event_is_full_order_entity`; with `{simulation_secret}` in it: `simulation_url_security_test.test_simulation_endpoint_missing_header`, `simulation_url_security_test.test_simulation_endpoint_incorrect_secret`, `simulation_url_security_test.test_simulation_endpoint_correct_secret`                                                                                                                   |
 
 A test that needs more of a declared trigger than its presence, such as a
 `known_customer` with two stored addresses, checks that itself and skips
@@ -63,6 +65,47 @@ and fails if any of those addresses comes back.
 each (`get_known_customer` and so on); a getter returns `None` for a key
 that is absent or malformed, which is what makes `require_trigger` skip. A
 new trigger is one entry there, one getter, and a row in this table.
+
+`order_update_request` is how the suite gets an order updated. A business
+updates an order by its own means, a shipment or a refund, and the
+specification defines no operation for it, so the server declares the request
+that makes it happen. The sample server's is a hook that ships the order:
+
+```json
+{
+  "test_fixtures": {
+    "order_update_request": {
+      "method": "POST",
+      "url": "/testing/simulate-shipping/{order_id}",
+      "headers": { "Simulation-Secret": "{simulation_secret}" }
+    }
+  }
+}
+```
+
+`url` is a full URL, or a path on `--server_url`. `method` is `POST` unless
+given. `headers` go out with the suite's usual request headers and replace
+any of the same name, and a `body`, when declared, is sent as JSON.
+`{order_id}` becomes the order's ID and `{simulation_secret}` the value of
+`--simulation_secret`, wherever they appear in the URL, the header values or
+the strings of the body, so the secret itself stays out of the file. It stays
+out of the run's output as well: the `--verbose_http` log and the last
+exchange a failure reports show it as `<redacted>`.
+
+The request need not ship the order. `webhook_test.test_webhook_event_stream`
+and `webhook_structure_test.test_update_event_is_full_order_entity` ask only
+that the order changes: they read it with Get Order, send the request, and
+wait for a delivery that carries a changed order. They skip with `no trigger
+declared: order_update_request` without the key, with `no trigger declared:
+an order_update_request the server has an endpoint for ...` when the server
+answers the request 404 or 405 (as any server but the sample answers the
+request above), and with `no trigger declared: an order_update_request that
+changes the order ...` when neither Get Order nor a delivery shows a change.
+A 401 or 403 is the run's own credential refused and skips them as an
+environment problem (`pass --simulation_secret matching the server under
+test`). The three `simulation_url_security_test` tests check that a request
+which carries `{simulation_secret}` is refused, with 401 or 403, without the
+right secret; a request that carries none gives them nothing to check.
 
 ## Keys every server declares
 

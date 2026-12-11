@@ -38,9 +38,10 @@ webhooks beyond "an event arrives" (which webhook_test.py already covers):
 
 The signature tests fail when a delivery carries none of the signature
 headers, because order.md states signing as a MUST and a delivery has already
-arrived by then; the update-event test still skips when the server exposes no
-/testing/simulate-shipping path, which is a shape the server does not emit
-rather than an obligation it has missed.
+arrived by then; the update-event test needs the server to update an order,
+which the specification defines no operation for, so it sends the request the
+fixtures declare (`order_update_request`) and skips, naming the trigger,
+without one.
 """
 
 import base64
@@ -280,44 +281,20 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     "REQ-SHOPPING-ORDER-0024",  # full order entity on updates, not deltas
   )
   def test_update_event_is_full_order_entity(self) -> None:
-    """An update delivery is the full current-state snapshot, not a delta."""
+    """An update delivery is the full current-state snapshot, not a delta.
+
+    The order is updated with the request the fixtures declare for it (the
+    sample server's ships the order). Every delivery that shows the order
+    changed is checked as a fully populated order entity, so that a delta
+    followed by the full entity does not pass. What the update is does not
+    matter here: the rule is about the entity an update delivery carries.
+    """
     checkout_id, order_id, _ = self._place_order()
-    headers = self.get_headers()
-    headers["Simulation-Secret"] = FLAGS.simulation_secret
-    ship_response = self.client.post(
-      f"/testing/simulate-shipping/{order_id}",
-      headers=headers,
+    _, updates = self.trigger_order_update(
+      order_id, lambda: self._events_for(order_id)
     )
-    if ship_response.status_code == 403:
-      self.skip_environment(
-        "simulation secret rejected (/testing/simulate-shipping -> 403); "
-        "configure --simulation_secret to match the server under test"
-      )
-    if ship_response.status_code in (404, 405):
-      self.skip_not_exercised(
-        "server exposes no webhook simulation path "
-        f"(/testing/simulate-shipping -> {ship_response.status_code}); "
-        "cannot trigger an order update"
-      )
-    self.assert_response_status(ship_response, 200)
-    events = self._wait_for_events(order_id, 2)
-    self.assertGreaterEqual(
-      len(events),
-      2,
-      "no update webhook delivered after the order shipped "
-      "(order.md: MUST send full order entity on updates)",
-    )
-    for event in events:
-      self._assert_full_order_entity(event["payload"], checkout_id, order_id)
-    fulfillment_events = [
-      fe
-      for event in events
-      for fe in (event["payload"]["fulfillment"].get("events") or [])
-    ]
-    self.assertTrue(
-      any(fe.get("type") == "shipped" for fe in fulfillment_events),
-      "no update delivery reflected the shipped state in the snapshot",
-    )
+    for update in updates:
+      self._assert_full_order_entity(update["payload"], checkout_id, order_id)
 
   # ── order.md "Webhook Signature Verification" ───────────────────────────
   def _signed_event(self) -> dict[str, Any]:
