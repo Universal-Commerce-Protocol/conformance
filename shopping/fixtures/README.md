@@ -59,6 +59,34 @@ checks the rule itself against a server of 2026-08-25 or later: it names a
 `known_customer` with stored addresses by email, leaves the `headers` out,
 and fails if any of those addresses comes back.
 
+The catalog tests have triggers of their own. They run on the search and
+lookup capabilities alone, so a business that offers a catalog and no
+checkout declares these and nothing else; only the last test of
+`unit_price_item_sku` also creates a checkout. The catalog tests' other two
+inputs, a search query and the lookup batch limit, are in the conformance
+input (`catalog`, below).
+
+| Key                                | Shape                                                                                                                                                                                                                                                     | Tests that need it                                                                                                                                                                                    |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `catalog_product_with_options`     | `{"id", "selected": [{"name", "label"}]}`: the ID of a product with configurable options, and a valid non-default selection of them that at least one of its variants matches, each option named at most once (optional `id` per entry must be non-blank) | `catalog_test.test_get_product_includes_effective_selected_options`                                                                                                                                   |
+| `catalog_variant`                  | `{"product_id", "variant_id"}`: the ID of a product and the ID of one of its variants, which differs from it                                                                                                                                              | `catalog_test.test_lookup_and_product_endpoints_are_available`, `catalog_test.test_lookup_supports_product_and_variant_ids`, `catalog_test.test_lookup_returns_product_once_for_multiple_identifiers` |
+| `catalog_unit_price_item_sku`      | The ID of an item whose catalog variant carries a display-comparator `unit_price` (e.g., a 50 m cable spool quoted per meter); checkout lines need not echo it (`CHECKOUT-0020`). Falls back to `unit_price_item_sku` when omitted                        | `catalog_test.test_variant_unit_price_invariants`                                                                                                                                                     |
+| `unit_price_item_sku`              | The ID of an item priced on a different transactional basis than its sale basis (such as catch-weight produce priced per pound and sold each): a checkout takes it as `item.id` and MUST echo `item.unit_price`                                           | `catalog_test.test_line_item_echoes_unit_price_when_pricing_basis_differs`, `catalog_test.test_variant_unit_price_invariants` (fallback)                                                              |
+| `catalog_search_default_page_size` | The page size, a whole number of 1 or more, that `/catalog/search` applies to a request without `pagination.limit`                                                                                                                                        | `catalog_test.test_search_without_limit_applies_default_page_size`                                                                                                                                    |
+
+Three of their tests need more than the key, and skip saying what.
+`catalog_test.test_variant_unit_price_invariants` skips with `no trigger
+declared: catalog_unit_price_item_sku naming an item whose catalog variant
+carries unit_price` (or `unit_price_item_sku ...` when falling back) when the
+lookup returns no such variant: a variant may carry none. `catalog_test.test_line_item_echoes_unit_price_when_pricing_basis_differs`
+skips with `no trigger declared: unit_price_item_sku naming an item a
+checkout can be created with ...` when Create Checkout returns no line for
+the item. `catalog_test.test_search_without_limit_applies_default_page_size`
+needs a `catalog.search_query` that matches more products than the default
+page holds, since only a page that was cut shows the default at work, and
+otherwise skips with `no trigger declared: a catalog.search_query that
+matches more products than catalog_search_default_page_size ...`.
+
 `DynamicFixtureContext.TRIGGERS` lists the keys with the getter that reads
 each (`get_known_customer` and so on); a getter returns `None` for a key
 that is absent or malformed, which is what makes `require_trigger` skip. A
@@ -90,6 +118,7 @@ top-level:
 | `items`                  | A fallback for `valid_item` when `test_fixtures.json` lacks it                 |
 | `out_of_stock_item`      | `validation_test`: an item the server has none of, by `id`                     |
 | `non_existent_item`      | `validation_test`: an `id` the server doesn't sell                             |
+| `catalog`                | `catalog_test`: `search_query` and `max_lookup_ids`, the lookup batch limit    |
 
 ## Checking a target folder
 
