@@ -18,6 +18,7 @@ import contextlib
 from unittest import mock
 
 from absl.testing import absltest
+from framework.base_test import FLAGS
 from framework.decorators import (
   no_rule,
   requires_capability,
@@ -581,6 +582,131 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       words=self.TERMINAL_WORDS,
       terminal="canceled",
     )
+
+  NOT_READY_RULE = (
+    "checkout/index.md, Complete Checkout: a Business MUST NOT place an "
+    "order unless the Checkout is ready_for_complete when the request is "
+    "received, and returns the current Checkout with an error Message; "
+    "proposed in Universal-Commerce-Protocol/ucp#1181, not yet in the catalog"
+  )
+
+  def _assert_unready_complete_refused(
+    self, response, checkout_id: str
+  ) -> None:
+    """Assert Complete placed no order and returned the Checkout with an error.
+
+    ucp#1181 fixes the posture: the current Checkout with an error Message,
+    so a bare 4xx or a resourceless Error Response does not pass.
+    """
+    body = self._json_object(response)
+    self.assertIsNone(
+      placed_order(body) if body is not None else None,
+      "Complete Checkout placed an order from a Checkout that was not "
+      "ready_for_complete",
+    )
+    self.assertEqual(
+      response.status_code,
+      200,
+      "A refused Complete must return the current Checkout with an error "
+      f"Message (ucp#1181), not HTTP {response.status_code}: "
+      f"{response.text[:500]}",
+    )
+    self.assertEqual(
+      (body or {}).get("id"),
+      checkout_id,
+      "A refused Complete must return the current Checkout (ucp#1181); got: "
+      f"{response.text[:500]}",
+    )
+    self.assert_business_error(
+      response,
+      about="completing a checkout that is not ready_for_complete",
+      paths=("$.status", "$.fulfillment"),
+      codes=self.TERMINAL_CODES | {"fulfillment_required", "missing"},
+      words=(
+        "fulfillment",
+        "hold",
+        "not ready",
+        "ready_for_complete",
+        "required",
+      ),
+    )
+
+    after = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(after, 200)
+    self.assertNotEqual(
+      after.json().get("status"),
+      "completed",
+      "A refused Complete Checkout left the session completed",
+    )
+    self.assertIsNone(
+      placed_order(after.json()),
+      "A refused Complete Checkout left an order on the session",
+    )
+
+  @no_rule(NOT_READY_RULE)
+  def test_cannot_complete_before_ready_for_complete(self):
+    """Test that Complete Checkout places no order before readiness.
+
+    Given a checkout session with a buyer but no fulfillment selection,
+    which is not 'ready_for_complete',
+    When a complete request is sent,
+    Then no order is placed, the response is the current Checkout with an
+    error Message, and a later read shows the session still not completed.
+    """
+    created = self.create_checkout_session(
+      buyer=self.DEFAULT_BUYER, select_fulfillment=False
+    )
+    checkout_id = checkout.Checkout(**created).id
+    if created.get("status") == "ready_for_complete":
+      self.skipTest(
+        "the business reports ready_for_complete without a fulfillment "
+        "selection, so this path has no unready checkout to complete"
+      )
+
+    response = self.attempt_complete_checkout(checkout_id)
+    self._assert_unready_complete_refused(response, checkout_id)
+
+  @no_rule(NOT_READY_RULE)
+  def test_cannot_complete_after_hold_since_last_ready(self):
+    """Test that readiness is judged when Complete is received.
+
+    Given a checkout the Platform last saw as 'ready_for_complete',
+    When the Business then places a hold on it (through the server's
+    /testing/simulate-hold hook) and a complete request is sent,
+    Then no order is placed and the response is the current Checkout with
+    an error Message, although the Platform's last view said ready.
+    """
+    created = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
+    checkout_id = checkout.Checkout(**created).id
+    if created.get("status") != "ready_for_complete":
+      self.skipTest(
+        "the checkout did not reach ready_for_complete, so there is no "
+        "ready view for a later hold to contradict"
+      )
+
+    headers = self.get_headers()
+    headers["Simulation-Secret"] = FLAGS.simulation_secret
+    hold = self.client.post(
+      f"/testing/simulate-hold/{checkout_id}", headers=headers
+    )
+    if hold.status_code == 403:
+      self.skipTest(
+        "simulation secret rejected (/testing/simulate-hold -> 403); "
+        "configure --simulation_secret to match the server under test"
+      )
+    if hold.status_code in (404, 405):
+      self.skipTest(
+        "server exposes no hold simulation path "
+        f"(/testing/simulate-hold -> {hold.status_code}); cannot change "
+        "readiness after the Platform last saw ready_for_complete"
+      )
+    self.assert_response_status(hold, 200)
+
+    response = self.attempt_complete_checkout(checkout_id)
+    self._assert_unready_complete_refused(response, checkout_id)
 
   @no_rule(
     "checkout/index.md: Complete Checkout places the order 'from "
