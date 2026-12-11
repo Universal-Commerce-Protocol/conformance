@@ -56,7 +56,12 @@ SPLIT_ENTRIES_PROFILE = {
     "version": "2026-08-25",
     "capabilities": {
       "dev.ucp.shopping.discount": [
-        {"version": "2026-04-08", "extends": "dev.ucp.shopping.checkout"},
+        {
+          "version": "2026-08-25",
+          "spec": "https://example.com/spec",
+          "schema": "https://example.com/schema.json",
+          "extends": "dev.ucp.shopping.checkout",
+        },
         {
           "version": "2026-08-25",
           "extends": ["dev.ucp.shopping.cart", "dev.ucp.shopping.checkout"],
@@ -91,16 +96,19 @@ class ExtendsTest(unittest.TestCase):
       ("dev.ucp.shopping.checkout",),
     )
 
-  def test_multiple_entries_merge_extends_without_duplicates(self) -> None:
-    """Separate entries for one extension combine their `extends` targets."""
+  def test_multiple_same_version_entries_merge_extends_and_keep_metadata(
+    self,
+  ) -> None:
+    """Same-version entries merge `extends` and keep existing spec/schema."""
     profile = UcpProfile(SPLIT_ENTRIES_PROFILE)
+    discount = profile.capabilities["dev.ucp.shopping.discount"]
     self.assertEqual(
-      profile.capabilities["dev.ucp.shopping.discount"].extends,
+      discount.extends,
       ("dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"),
     )
-    self.assertEqual(
-      profile.capabilities["dev.ucp.shopping.discount"].version, "2026-08-25"
-    )
+    self.assertEqual(discount.version, "2026-08-25")
+    self.assertEqual(discount.spec, "https://example.com/spec")
+    self.assertEqual(discount.schema_url, "https://example.com/schema.json")
     self.assertTrue(
       profile.extension_extends(
         "dev.ucp.shopping.discount", "dev.ucp.shopping.checkout"
@@ -112,10 +120,52 @@ class ExtendsTest(unittest.TestCase):
       )
     )
 
-  def test_newer_version_first_preserves_version_and_merges_extends(
-    self,
-  ) -> None:
-    """A trailing older entry keeps latest version and merges extends."""
+  def test_older_version_extends_do_not_leak_onto_newer_version(self) -> None:
+    """Only the latest version's `extends` apply, in either entry order."""
+    for order in (
+      [
+        {
+          "version": "2026-08-25",
+          "schema": "https://example.com/2026-08-25.json",
+          "extends": "dev.ucp.shopping.cart",
+        },
+        {
+          "version": "2026-04-08",
+          "schema": "https://example.com/2026-04-08.json",
+          "extends": "dev.ucp.shopping.checkout",
+        },
+      ],
+      [
+        {
+          "version": "2026-04-08",
+          "schema": "https://example.com/2026-04-08.json",
+          "extends": "dev.ucp.shopping.checkout",
+        },
+        {
+          "version": "2026-08-25",
+          "schema": "https://example.com/2026-08-25.json",
+          "extends": "dev.ucp.shopping.cart",
+        },
+      ],
+    ):
+      with self.subTest(first_version=order[0]["version"]):
+        profile = UcpProfile(
+          {
+            "ucp": {
+              "version": "2026-08-25",
+              "capabilities": {"dev.ucp.shopping.discount": order},
+            }
+          }
+        )
+        discount = profile.capabilities["dev.ucp.shopping.discount"]
+        self.assertEqual(discount.version, "2026-08-25")
+        self.assertEqual(
+          discount.schema_url, "https://example.com/2026-08-25.json"
+        )
+        self.assertEqual(discount.extends, ("dev.ucp.shopping.cart",))
+
+  def test_non_string_and_blank_extends_entries_are_ignored(self) -> None:
+    """Whitespace-only and non-string entries are filtered out of `extends`."""
     profile = UcpProfile(
       {
         "ucp": {
@@ -124,25 +174,28 @@ class ExtendsTest(unittest.TestCase):
             "dev.ucp.shopping.discount": [
               {
                 "version": "2026-08-25",
-                "schema": "https://example.com/2026-08-25.json",
-                "extends": "dev.ucp.shopping.cart",
-              },
-              {
-                "version": "2026-04-08",
-                "schema": "https://example.com/2026-04-08.json",
-                "extends": "dev.ucp.shopping.checkout",
-              },
-            ]
+                "extends": [
+                  123,
+                  True,
+                  "   ",
+                  "",
+                  " dev.ucp.shopping.cart ",
+                ],
+              }
+            ],
+            "dev.ucp.shopping.fulfillment": [
+              {"version": "2026-08-25", "extends": "   "}
+            ],
           },
         }
       }
     )
-    discount = profile.capabilities["dev.ucp.shopping.discount"]
-    self.assertEqual(discount.version, "2026-08-25")
-    self.assertEqual(discount.schema_url, "https://example.com/2026-08-25.json")
     self.assertEqual(
-      discount.extends,
-      ("dev.ucp.shopping.cart", "dev.ucp.shopping.checkout"),
+      profile.capabilities["dev.ucp.shopping.discount"].extends,
+      ("dev.ucp.shopping.cart",),
+    )
+    self.assertEqual(
+      profile.capabilities["dev.ucp.shopping.fulfillment"].extends, ()
     )
 
   def test_extension_extends(self) -> None:

@@ -40,12 +40,15 @@ class Capability:
 
 
 def _extends(cap: dict[str, Any]) -> tuple[str, ...]:
-  """Return a capability entry's `extends` as a tuple of names."""
+  """Return a capability entry's `extends` as a tuple of non-blank names."""
   value = cap.get("extends")
   if isinstance(value, str):
-    return (value,) if value else ()
+    stripped = value.strip()
+    return (stripped,) if stripped else ()
   if isinstance(value, list):
-    return tuple(str(name) for name in value if name)
+    return tuple(
+      name.strip() for name in value if isinstance(name, str) and name.strip()
+    )
   return ()
 
 
@@ -140,30 +143,28 @@ class UcpProfile:
         )
 
   def _record_capability(self, name: str, cap: dict[str, Any]) -> None:
-    """Keep the latest advertised version and merged `extends` for each name."""
+    """Keep the latest advertised version and same-version merged `extends`."""
     version = cap.get("version")
     if isinstance(version, dict):
       version = version.get("root")
     version_str = "" if version is None else str(version)
     current = self.capabilities.get(name)
-    merged_extends = _merge_extends(
-      current.extends if current else (), _extends(cap)
-    )
-    if current is None or version_str >= current.version:
+    cap_extends = _extends(cap)
+    if current is None or version_str > current.version:
       self.capabilities[name] = Capability(
         name=name,
         version=version_str,
         spec=cap.get("spec"),
         schema_url=cap.get("schema"),
-        extends=merged_extends,
+        extends=tuple(dict.fromkeys(cap_extends)),
       )
-    elif merged_extends != current.extends:
+    elif version_str == current.version:
       self.capabilities[name] = Capability(
-        name=current.name,
-        version=current.version,
-        spec=current.spec,
-        schema_url=current.schema_url,
-        extends=merged_extends,
+        name=name,
+        version=version_str,
+        spec=cap.get("spec") or current.spec,
+        schema_url=cap.get("schema") or current.schema_url,
+        extends=_merge_extends(current.extends, cap_extends),
       )
 
   def supports_capability(

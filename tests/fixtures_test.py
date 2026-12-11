@@ -49,6 +49,9 @@ README = ROOT / "shopping" / "fixtures" / "README.md"
 FLOWER_SHOP = json.loads(Path(DEFAULT_FIXTURE_CONFIG).read_text("utf-8"))
 
 
+UNSUPPORTED_BY_FLOWER_SHOP = frozenset({"action_item_sku"})
+
+
 class TriggerTest(unittest.TestCase):
   """Tests for DynamicFixtureContext.TRIGGERS and trigger()."""
 
@@ -64,7 +67,10 @@ class TriggerTest(unittest.TestCase):
     declared = set(FLOWER_SHOP.get("test_fixtures", {})) & set(
       DynamicFixtureContext.TRIGGERS
     )
-    self.assertTrue(declared)
+    self.assertEqual(
+      declared,
+      set(DynamicFixtureContext.TRIGGERS) - UNSUPPORTED_BY_FLOWER_SHOP,
+    )
     for key in DynamicFixtureContext.TRIGGERS:
       with self.subTest(key=key):
         if key in declared:

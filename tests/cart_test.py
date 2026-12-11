@@ -19,6 +19,7 @@ import json
 from typing import Any
 import unittest
 
+from absl.testing import flagsaver
 from framework.discovery import UcpProfile
 from framework.outcomes import CAPABILITY, NO_TRIGGER, NOT_EXERCISED
 import httpx
@@ -29,25 +30,26 @@ from tests.strict_store import ENDPOINT, ORIGIN, failure, skipped
 
 def _profile(
   *,
+  version: str = "2026-08-25",
   discount_extends: list[str] | None = None,
   embedded: bool = False,
 ) -> UcpProfile:
   """Build a discovery profile for cart suite unit tests."""
-  services = [{"version": "2026-08-25", "transport": "rest"}]
+  services = [{"version": version, "transport": "rest"}]
   if embedded:
-    services.append({"version": "2026-08-25", "transport": "embedded"})
+    services.append({"version": version, "transport": "embedded"})
   capabilities: dict[str, list[dict[str, Any]]] = {
-    "dev.ucp.shopping.checkout": [{"version": "2026-08-25"}],
-    "dev.ucp.shopping.cart": [{"version": "2026-08-25"}],
+    "dev.ucp.shopping.checkout": [{"version": version}],
+    "dev.ucp.shopping.cart": [{"version": version}],
   }
   if discount_extends is not None:
     capabilities["dev.ucp.shopping.discount"] = [
-      {"version": "2026-08-25", "extends": discount_extends}
+      {"version": version, "extends": discount_extends}
     ]
   return UcpProfile(
     {
       "ucp": {
-        "version": "2026-08-25",
+        "version": version,
         "services": {"dev.ucp.shopping": services},
         "capabilities": capabilities,
       }
@@ -65,19 +67,26 @@ class _CartStore:
     split_and_expand_bundle: bool = False,
     keep_cart_buyer: bool = True,
     use_payload_buyer: bool = False,
+    merge_payload_first_name: bool = False,
+    empty_cart_lines: bool = False,
+    get_cart_error_envelope: bool = False,
     idempotent_convert: bool = True,
-    first_checkout_status: str = "incomplete",
+    first_checkout_status: str | None = "incomplete",
     cancel_tamper: bool = False,
     apply_discount_on_cart: bool = True,
     carry_discount_mode: str = "applied",
     action_sku: str | None = "warranty_sku",
     block_action_update: bool = False,
     embedded_delegate: list[str] | None = None,
+    embedded_without_delegate: bool = False,
   ) -> None:
     self.use_payload_lines = use_payload_lines
     self.split_and_expand_bundle = split_and_expand_bundle
     self.keep_cart_buyer = keep_cart_buyer
     self.use_payload_buyer = use_payload_buyer
+    self.merge_payload_first_name = merge_payload_first_name
+    self.empty_cart_lines = empty_cart_lines
+    self.get_cart_error_envelope = get_cart_error_envelope
     self.idempotent_convert = idempotent_convert
     self.first_checkout_status = first_checkout_status
     self.cancel_tamper = cancel_tamper
@@ -86,6 +95,7 @@ class _CartStore:
     self.action_sku = action_sku
     self.block_action_update = block_action_update
     self.embedded_delegate = embedded_delegate
+    self.embedded_without_delegate = embedded_without_delegate
     self.carts: dict[str, dict[str, Any]] = {}
     self.cart_checkouts: dict[str, dict[str, Any]] = {}
     self.requests: list[httpx.Request] = []
@@ -103,7 +113,13 @@ class _CartStore:
 
   def _ucp_envelope(self) -> dict[str, Any]:
     ucp: dict[str, Any] = {"version": "2026-08-25"}
-    if self.embedded_delegate is not None:
+    if self.embedded_without_delegate:
+      ucp["services"] = {
+        "dev.ucp.shopping": [
+          {"version": "2026-08-25", "transport": "embedded", "config": {}}
+        ]
+      }
+    elif self.embedded_delegate is not None:
       ucp["services"] = {
         "dev.ucp.shopping": [
           {
@@ -154,6 +170,14 @@ class _CartStore:
       if cart is None:
         return httpx.Response(404, json={"detail": "not found"})
       if request.method == "GET":
+        if self.get_cart_error_envelope:
+          return httpx.Response(
+            200,
+            json={
+              "ucp": {"version": "2026-08-25", "status": "error"},
+              "messages": [{"type": "error", "content": "unavailable"}],
+            },
+          )
         view = copy.deepcopy(cart)
         view["expires_at"] = "2026-12-31T00:00:00Z"
         return httpx.Response(200, json=view)
@@ -179,7 +203,11 @@ class _CartStore:
 
   def _create_cart(self, body: dict[str, Any]) -> httpx.Response:
     cart_id = self._next_id("cart")
-    lines = self._build_lines(body.get("line_items") or [])
+    lines = (
+      []
+      if self.empty_cart_lines
+      else self._build_lines(body.get("line_items") or [])
+    )
     cart: dict[str, Any] = {
       "ucp": self._ucp_envelope(),
       "id": cart_id,
@@ -261,6 +289,12 @@ class _CartStore:
     }
     if self.use_payload_buyer and body.get("buyer"):
       checkout["buyer"] = dict(body["buyer"])
+    elif (
+      self.merge_payload_first_name and cart.get("buyer") and body.get("buyer")
+    ):
+      merged = dict(cart["buyer"])
+      merged["first_name"] = body["buyer"]["first_name"]
+      checkout["buyer"] = merged
     elif cart.get("buyer"):
       checkout["buyer"] = dict(cart["buyer"])
     if cart.get("discounts"):
@@ -398,6 +432,30 @@ class CartHelpersTest(unittest.TestCase):
         "SAVE10",
       )
     )
+    self.assertFalse(
+      cart_test._discount_applied(
+        {
+          "discounts": {
+            "codes": ["SAVE10"],
+            "applied": [{"title": "Storewide 10%", "amount": 100}],
+          },
+          "totals": [{"type": "discount", "amount": -100}],
+        },
+        "SAVE10",
+      )
+    )
+    self.assertFalse(
+      cart_test._discount_applied(
+        {
+          "discounts": {"codes": ["SAVE10"]},
+          "totals": [{"type": "discount", "amount": -100}],
+          "messages": [{"type": "warning", "code": "discount_code_invalid"}],
+        },
+        "SAVE10",
+      )
+    )
+    self.assertFalse(cart_test._discount_applied({"discounts": "bad"}, "SAVE"))
+    self.assertFalse(cart_test._names_code({"discounts": ["bad"]}, "SAVE"))
     self.assertTrue(
       cart_test._message_names_code(
         {
@@ -412,9 +470,24 @@ class CartHelpersTest(unittest.TestCase):
         "save10",
       )
     )
+    self.assertTrue(
+      cart_test._message_names_code(
+        {
+          "messages": [
+            {
+              "type": "warning",
+              "code": "discount_code_expired",
+              "content": "This promotion has ended",
+            }
+          ]
+        },
+        "SAVE10",
+      )
+    )
     self.assertFalse(
       cart_test._message_names_code(
-        {"messages": [{"type": "info", "content": "Free shipping"}]}, "SAVE10"
+        {"messages": [{"type": "info", "content": "Save on shipping"}]},
+        "SAVE",
       )
     )
 
@@ -452,6 +525,14 @@ class CartHelpersTest(unittest.TestCase):
         }
       )
     )
+    self.assertTrue(
+      base.outstanding_actions_problems(
+        {
+          "id": "cart_1",
+          "actions": {"com.example.missing_id": [{"description": "No id"}]},
+        }
+      )
+    )
 
   def test_cart_action_non_blocking_problems(self) -> None:
     """cart_action_non_blocking_problems checks unrelated Cart updates."""
@@ -461,26 +542,48 @@ class CartHelpersTest(unittest.TestCase):
         {"id": "li_1", "item": {"id": "action_sku"}, "quantity": 1}
       ],
       "actions": {
-        "com.example.age_attestation": [{"description": "Confirm buyer is 21+"}]
+        "com.example.age_attestation": [
+          {"id": "act_1", "description": "Confirm buyer is 21+"}
+        ]
       },
     }
     after_cart = {
       "id": "cart_1",
       "line_items": [
         {"id": "li_1", "item": {"id": "action_sku"}, "quantity": 1},
-        {"id": "li_2", "item": {"id": "bouquet_roses"}, "quantity": 2},
+        {"id": "li_2", "item": {"id": "bouquet_roses"}, "quantity": 1},
       ],
       "actions": {
-        "com.example.age_attestation": [{"description": "Confirm buyer is 21+"}]
+        "com.example.age_attestation": [
+          {"id": "act_1", "description": "Confirm buyer is 21+"}
+        ]
       },
     }
-    expected_bag = [("action_sku", 1), ("bouquet_roses", 2)]
+    expected_bag = [("action_sku", 1), ("bouquet_roses", 1)]
     self.assertEqual(
       base.cart_action_non_blocking_problems(
         before_cart, after_cart, expected_bag=expected_bag
       ),
       [],
     )
+    # A pre-existing recoverable error carried forward while the update applied
+    # must not false-positive.
+    preexisting = {"type": "error", "code": "needs_attestation"}
+    self.assertEqual(
+      base.cart_action_non_blocking_problems(
+        {**before_cart, "messages": [preexisting]},
+        {**after_cart, "messages": [preexisting]},
+        expected_bag=expected_bag,
+      ),
+      [],
+    )
+    # An explicit ucp.status='error' fails even if line_items match.
+    status_err = base.cart_action_non_blocking_problems(
+      before_cart,
+      {**after_cart, "ucp": {"version": "2026-08-25", "status": "error"}},
+      expected_bag=expected_bag,
+    )
+    self.assertTrue(any("ucp.status" in p for p in status_err))
     blocked = {
       **before_cart,
       "messages": [{"type": "error", "content": "Action required"}],
@@ -489,6 +592,30 @@ class CartHelpersTest(unittest.TestCase):
       before_cart, blocked, expected_bag=expected_bag
     )
     self.assertTrue(any("CART-0010" in p for p in problems))
+
+  def test_update_and_cancel_cart_payload_shapes(self) -> None:
+    """update_cart omits `id` on 2026-08-25+ and cancel_cart sends `{}`."""
+    for version, expect_id in (("2026-04-08", True), ("2026-08-25", False)):
+      with self.subTest(version=version):
+        store = _CartStore()
+        test = _wired_cart_test(
+          "test_cancel_returns_the_cart_state_before_deletion",
+          store,
+          profile=_profile(version=version),
+        )
+        cart = test.create_cart()
+        resp = test.update_cart(
+          cart["id"],
+          line_items=[{"item": {"id": "bouquet_roses"}, "quantity": 2}],
+        )
+        self.assertEqual(resp.status_code, 200)
+        put_req = next(r for r in store.requests if r.method == "PUT")
+        put_body = json.loads(put_req.content)
+        self.assertEqual("id" in put_body, expect_id)
+        cancel_resp = test.cancel_cart(cart["id"])
+        self.assertEqual(cancel_resp.status_code, 200)
+        cancel_req = store.requests[-1]
+        self.assertEqual(json.loads(cancel_req.content), {})
 
   def test_embedded_service_binding_helpers(self) -> None:
     """Embedded transport detection and `config.delegate` validation."""
@@ -559,6 +686,15 @@ class CartSuiteTestsTest(unittest.TestCase):
     message = failure(test.test_conversion_uses_cart_contents_over_payload)
     self.assertIn("must come from the cart", message)
 
+    empty = _wired_cart_test(
+      "test_conversion_uses_cart_contents_over_payload",
+      _CartStore(empty_cart_lines=True),
+    )
+    self.assertIn(
+      "non-empty line_items",
+      failure(empty.test_conversion_uses_cart_contents_over_payload),
+    )
+
   def test_conversion_buyer_pass_skip_and_fail(self) -> None:
     """CART-0003/0004 buyer check passes, skips if unstored, or fails."""
     test = _wired_cart_test(
@@ -578,7 +714,16 @@ class CartSuiteTestsTest(unittest.TestCase):
       _CartStore(use_payload_buyer=True),
     )
     message = failure(wrong_buyer.test_conversion_uses_cart_buyer_over_payload)
-    self.assertIn("checkout's buyer must be the cart's", message)
+    self.assertIn("must be the cart's", message)
+
+    partial_merge = _wired_cart_test(
+      "test_conversion_uses_cart_buyer_over_payload",
+      _CartStore(merge_payload_first_name=True),
+    )
+    self.assertIn(
+      "buyer.first_name",
+      failure(partial_merge.test_conversion_uses_cart_buyer_over_payload),
+    )
 
   def test_second_conversion_idempotency_and_fresh_keys(self) -> None:
     """CART-0005 passes on reused id with distinct keys and fails on new id."""
@@ -606,6 +751,15 @@ class CartSuiteTestsTest(unittest.TestCase):
     )
     self.assertIn("must return the existing checkout", message)
 
+    no_status = _wired_cart_test(
+      "test_second_conversion_returns_the_existing_checkout",
+      _CartStore(first_checkout_status=None),
+    )
+    self.assertIn(
+      "must return a checkout with a status",
+      failure(no_status.test_second_conversion_returns_the_existing_checkout),
+    )
+
   def test_cart_action_non_blocking_pass_skip_and_fail(self) -> None:
     """CART-0010 skips without trigger, passes on update, fails when blocked."""
     no_trigger = _wired_cart_test(
@@ -619,12 +773,63 @@ class CartSuiteTestsTest(unittest.TestCase):
       (NO_TRIGGER, "action_item_sku"),
     )
 
-    ok = _wired_cart_test(
+    same_sku = _wired_cart_test(
       "test_outstanding_action_does_not_block_unrelated_cart_update",
       _CartStore(),
+      fixtures={"action_item_sku": "bouquet_roses"},
+    )
+    self.assertEqual(
+      skipped(
+        same_sku.test_outstanding_action_does_not_block_unrelated_cart_update
+      ),
+      (NO_TRIGGER, "action_item_sku distinct from valid_item.sku"),
+    )
+
+    # Under the default agent profile, omitting actions skips as NOT_EXERCISED;
+    # with an explicit --agent_profile_url, omitting actions fails.
+    no_actions_default = _wired_cart_test(
+      "test_outstanding_action_does_not_block_unrelated_cart_update",
+      _CartStore(action_sku=None),
+      fixtures={"action_item_sku": "warranty_sku"},
+    )
+    with flagsaver.flagsaver(agent_profile_url=""):
+      category, _ = skipped(
+        no_actions_default.test_outstanding_action_does_not_block_unrelated_cart_update
+      )
+    self.assertEqual(category, NOT_EXERCISED)
+
+    no_actions_custom = _wired_cart_test(
+      "test_outstanding_action_does_not_block_unrelated_cart_update",
+      _CartStore(action_sku=None),
+      fixtures={"action_item_sku": "warranty_sku"},
+    )
+    with flagsaver.flagsaver(
+      agent_profile_url="https://agent.example/profile.json"
+    ):
+      self.assertIn(
+        "created cart.actions",
+        failure(
+          no_actions_custom.test_outstanding_action_does_not_block_unrelated_cart_update
+        ),
+      )
+
+    ok_store = _CartStore()
+    ok = _wired_cart_test(
+      "test_outstanding_action_does_not_block_unrelated_cart_update",
+      ok_store,
       fixtures={"action_item_sku": "warranty_sku"},
     )
     ok.test_outstanding_action_does_not_block_unrelated_cart_update()
+    put_body = json.loads(
+      next(r for r in ok_store.requests if r.method == "PUT").content
+    )
+    self.assertEqual(
+      put_body["line_items"],
+      [
+        {"item": {"id": "warranty_sku"}, "quantity": 1},
+        {"item": {"id": "bouquet_roses"}, "quantity": 1},
+      ],
+    )
 
     blocked = _wired_cart_test(
       "test_outstanding_action_does_not_block_unrelated_cart_update",
@@ -652,6 +857,15 @@ class CartSuiteTestsTest(unittest.TestCase):
     )
     self.assertIn("differences from the cart read just before", message)
     self.assertIn("Get Cart", message)
+
+    error_get = _wired_cart_test(
+      "test_cancel_returns_the_cart_state_before_deletion",
+      _CartStore(get_cart_error_envelope=True),
+    )
+    self.assertIn(
+      "Get Cart must return",
+      failure(error_get.test_cancel_returns_the_cart_state_before_deletion),
+    )
 
   def test_discount_continuity_pass_skip_and_fail(self) -> None:
     """DISCOUNT-0003 checks extends, cart application, and carried code."""
@@ -720,13 +934,23 @@ class CartSuiteTestsTest(unittest.TestCase):
     )
     ok.test_embedded_cart_response_includes_config_delegate()
 
-    missing = _wired_cart_test(
+    omitted = _wired_cart_test(
       "test_embedded_cart_response_includes_config_delegate",
       _CartStore(embedded_delegate=None),
       profile=_profile(embedded=True),
     )
+    category, _ = skipped(
+      omitted.test_embedded_cart_response_includes_config_delegate
+    )
+    self.assertEqual(category, NOT_EXERCISED)
+
+    missing_delegate = _wired_cart_test(
+      "test_embedded_cart_response_includes_config_delegate",
+      _CartStore(embedded_without_delegate=True),
+      profile=_profile(embedded=True),
+    )
     message = failure(
-      missing.test_embedded_cart_response_includes_config_delegate
+      missing_delegate.test_embedded_cart_response_includes_config_delegate
     )
     self.assertIn("CART-0030", message)
 
