@@ -16,6 +16,7 @@
 
 import unittest
 
+from framework.outcomes import ENVIRONMENT, skip_category
 import httpx
 from shopping.checkout import escalation_test
 
@@ -36,7 +37,11 @@ _VALID = {
 }
 
 
-def _run(escalated_body: dict, created_status: str = "incomplete") -> None:
+def _run(
+  escalated_body: dict,
+  created_status: str = "incomplete",
+  base_url: str = "https://store.example",
+) -> None:
   """Run the conformance test with Complete returning `escalated_body`."""
   created = {"id": "chk_1", "status": created_status}
 
@@ -66,6 +71,7 @@ def _run(escalated_body: dict, created_status: str = "incomplete") -> None:
       return {}
 
   probe = Probe()
+  probe.base_url = base_url
   with httpx.Client(transport=httpx.MockTransport(handler)) as client:
     probe.client = client
     getattr(probe, _TEST_NAME)()
@@ -91,6 +97,14 @@ class EscalationAssertionsTest(unittest.TestCase):
       "http continue_url": {**_VALID, "continue_url": "http://store.example/c"},
       "relative continue_url": {**_VALID, "continue_url": "/c/chk_1"},
       "hostless continue_url": {**_VALID, "continue_url": "https://:443/c"},
+      "invalid port continue_url": {
+        **_VALID,
+        "continue_url": "https://store.example:port/c",
+      },
+      "whitespace continue_url": {
+        **_VALID,
+        "continue_url": "https://store.example/c /chk_1",
+      },
       "messages not a list": {**_VALID, "messages": {}},
       "messages empty string": {**_VALID, "messages": ""},
       "no messages": {**_VALID, "messages": []},
@@ -106,6 +120,18 @@ class EscalationAssertionsTest(unittest.TestCase):
     for name, body in broken.items():
       with self.subTest(name), self.assertRaises(AssertionError):
         _run(body)
+
+  def test_local_http_continue_url_skips_on_local_http_server(self):
+    """Plain HTTP loopback continue_url skips as environment on local HTTP."""
+    local_body = {
+      **_VALID,
+      "continue_url": "http://localhost:8182/checkout/chk_1",
+    }
+    with self.assertRaises(unittest.SkipTest) as skipped:
+      _run(local_body, base_url="http://localhost:8182")
+    self.assertEqual(skip_category(str(skipped.exception))[0], ENVIRONMENT)
+    with self.assertRaises(AssertionError):
+      _run(local_body, base_url="https://store.example")
 
 
 if __name__ == "__main__":

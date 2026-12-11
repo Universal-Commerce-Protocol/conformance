@@ -25,6 +25,7 @@ from framework.decorators import (
 )
 import httpx
 from shopping.base import (
+  absolute_https_url_problems,
   completion_problem,
   error_messages,
   get_valid_payment_payload,
@@ -730,6 +731,88 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       words=self.CANCEL_COMPLETED_WORDS,
       terminal="completed",
     )
+
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0094",  # continue_url MUST be absolute HTTPS
+  )
+  def test_continue_url_is_absolute_https_url(self):
+    """Test that a checkout's continue_url is an absolute HTTPS URL.
+
+    Given two checkouts that are not handed off to the buyer, one without
+    a fulfillment selection and one with a buyer and a fulfillment option,
+    When either carries a `continue_url`, which a business SHOULD provide
+    on a checkout in any non-terminal status,
+    Then it is an absolute HTTPS URL. (`CheckoutEscalationTest` checks the
+    same of a `requires_escalation` checkout, where the URL is required.)
+    A server that leaves the URL out of both gives the rule nothing to
+    check, and the test is skipped.
+
+    A server on this machine that is reached over plain HTTP builds its
+    `continue_url` from that address, so the URL is `http://localhost...`
+    by the run's arrangement, as the server's own endpoints are. Such a URL
+    is checked for everything but its scheme, and the test is then skipped
+    as a limit of the environment: it neither fails the server for the
+    arrangement nor passes a rule it could not check. An `http://` URL on
+    any other host, or from a server reached over HTTPS, fails.
+    """
+    local_http = self.reached_over_local_http()
+    statuses = []
+    checked = 0
+    unchecked = []
+
+    def judge_url(
+      label: str, body: dict, *, record_status: bool = True
+    ) -> None:
+      nonlocal checked
+      if record_status:
+        statuses.append(body.get("status"))
+      url = body.get("continue_url")
+      if url is None:
+        return
+      checked += 1
+      where = f"the continue_url of {label}"
+      self.assert_no_problems(
+        absolute_https_url_problems(url, where=where, local_http_ok=local_http),
+        "A continue_url MUST be an absolute HTTPS URL (checkout/index.md, "
+        "Continue URL)",
+      )
+      if absolute_https_url_problems(url, where=where):
+        # Let through for being plain HTTP on this machine, and only that.
+        unchecked.append(url)
+
+    # Bare checkout without a fulfillment selection (raw response, no SDK).
+    judge_url(
+      "a checkout without a fulfillment selection",
+      self.create_checkout_session(select_fulfillment=False),
+    )
+
+    # Checkout with buyer and fulfillment: inspect the raw POST response first
+    # so a malformed continue_url is reported by absolute_https_url_problems
+    # instead of raising an unhandled Pydantic ValidationError inside
+    # ensure_fulfillment_ready.
+    request = self.create_checkout_payload(buyer=self.DEFAULT_BUYER)
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=request.model_dump(mode="json", by_alias=True, exclude_none=True),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response, [200, 201])
+    created = response.json()
+    judge_url("a checkout with a buyer (created)", created, record_status=False)
+    ready = self.ensure_fulfillment_ready(created["id"])
+    judge_url("a checkout with a buyer and a fulfillment option", ready)
+    if not checked:
+      self.skip_not_exercised(
+        "neither checkout carries a continue_url, which is optional in "
+        f"their statuses ({statuses})"
+      )
+    if unchecked:
+      self.skip_environment(
+        f"the server is reached over plain HTTP on this machine "
+        f"({self.base_url}) and builds its continue_url from that address "
+        f"({unchecked[0]}), so the HTTPS the URL MUST use can't be checked: "
+        "serve the server over HTTPS, or test a deployed one"
+      )
 
 
 if __name__ == "__main__":
