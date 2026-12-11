@@ -39,6 +39,7 @@ from framework.outcomes import (
   CAPABILITY,
   NO_TRIGGER,
   NOT_APPLICABLE,
+  NOT_EXERCISED,
   PASSED,
   SKIPPED,
   Outcome,
@@ -85,10 +86,23 @@ UNIT_PRICE = {
   "reference": {"value": 1, "unit": "MTR", "display_text": "m"},
 }
 
-# The four triggers, as a server with this catalog declares them.
+# Catch-weight produce priced per pound ($2.99/lb) and sold each at an
+# estimated $0.80: checkout/index.md's Pricing basis example.
+APPLES_PRODUCT = "prod_apples"
+APPLES = "var_apples_lb"
+APPLES_ESTIMATE = {"amount": 80, "currency": "USD"}
+APPLES_UNIT_PRICE = {
+  "amount": 299,
+  "currency": "USD",
+  "measure": {"value": 1, "unit": "LBR", "display_text": "lb"},
+  "reference": {"value": 1, "unit": "LBR", "display_text": "lb"},
+}
+
+# The five triggers, as a server with this catalog declares them.
 VARIANT = {"catalog_variant": {"product_id": RUNNER, "variant_id": BLUE_10}}
-OPTIONS = {"catalog_product_with_options": {"id": RUNNER, "selected": [BLUE]}}
-PRICED = {"unit_price_item_sku": SPOOL}
+OPTIONS = {"catalog_product_with_options": {"id": RUNNER, "selected": [RED]}}
+CATALOG_PRICED = {"catalog_unit_price_item_sku": SPOOL}
+PRICED = {"unit_price_item_sku": APPLES}
 PAGE = {"catalog_search_default_page_size": 10}
 
 # Stands for "what the lookup returns" where get product may differ.
@@ -127,6 +141,8 @@ class Business:
     matches: int = 25,
     page_size: int | None = 10,
     page_fill: int | None = None,
+    has_next_page_override: Any = None,
+    search_unit_price: Any = None,
     empty_search: str = "400",
     missing: tuple[str, ...] = (),
     resolves_variant_ids: bool = True,
@@ -136,8 +152,11 @@ class Business:
     detail_unit_price: Any = SAME,
     lookup_status: int = 200,
     sells: bool = True,
+    checkout_status: int = 201,
     echoes_unit_price: bool = True,
-    line_unit: str = "MTR",
+    line_unit_price_override: Any = None,
+    prepend_bonus_line: bool = False,
+    line_unit: str = "LBR",
   ) -> None:
     """Configure the business.
 
@@ -147,6 +166,8 @@ class Business:
         it applies none and returns every match.
       page_fill: How many products it puts on a page, when fewer than the
         page size: a Business MAY return fewer.
+      has_next_page_override: Explicit `pagination.has_next_page` value.
+      search_unit_price: Optional `unit_price` attached to search variants.
       empty_search: How it answers a search without a query or filters.
         "400" and "422": that status. "error_response": HTTP 200 with
         `ucp.status` "error". "error_message": HTTP 200 with an error
@@ -169,12 +190,17 @@ class Business:
       sells: Whether a checkout can be created; if not, Create Checkout
         answers with an error response and no line.
       echoes_unit_price: Whether a checkout line carries `item.unit_price`.
+      checkout_status: HTTP status returned by `POST /checkout-sessions`.
+      line_unit_price_override: Explicit `item.unit_price` on the checkout line.
+      prepend_bonus_line: Prepend an unrelated line before the requested item.
       line_unit: The unit that line's `unit_price` is quoted per.
 
     """
     self.matches = matches
     self.page_size = page_size
     self.page_fill = page_fill
+    self.has_next_page_override = has_next_page_override
+    self.search_unit_price = search_unit_price
     self.empty_search = empty_search
     self.missing = missing
     self.resolves_variant_ids = resolves_variant_ids
@@ -186,7 +212,10 @@ class Business:
     )
     self.lookup_status = lookup_status
     self.sells = sells
+    self.checkout_status = checkout_status
     self.echoes_unit_price = echoes_unit_price
+    self.line_unit_price_override = line_unit_price_override
+    self.prepend_bonus_line = prepend_bonus_line
     self.line_unit = line_unit
     # Every request received: its path below the endpoint, and its body.
     self.requests: list[tuple[str, dict[str, Any]]] = []
@@ -285,6 +314,11 @@ class Business:
             "title": f"Cable {number}",
             "description": {"plain": f"Cable number {number}."},
             "price": SPOOL_PRICE,
+            **(
+              {"unit_price": self.search_unit_price}
+              if self.search_unit_price is not None
+              else {}
+            ),
           }
         ],
       }
@@ -293,10 +327,17 @@ class Business:
     if size is None:
       return self._ok(SEARCH, products=found)
     more = len(found) > size
-    pagination = {"has_next_page": more}
+    pagination: dict[str, Any] = {
+      "has_next_page": (
+        self.has_next_page_override
+        if self.has_next_page_override is not None
+        else more
+      )
+    }
     if more:
       pagination["cursor"] = "page-2"
-    page = found[: min(size, self.page_fill or size)]
+    fill = size if self.page_fill is None else self.page_fill
+    page = found[: min(size, fill)]
     return self._ok(SEARCH, products=page, pagination=pagination)
 
   def _search_without_input(self) -> httpx.Response:
@@ -333,6 +374,8 @@ class Business:
       return RUNNER, identifier, "exact"
     if identifier == SPOOL:
       return CABLE, SPOOL, "exact"
+    if identifier == APPLES:
+      return APPLES_PRODUCT, APPLES, "exact"
     return None
 
   def _lookup(self, body: dict[str, Any]) -> httpx.Response:
@@ -362,6 +405,21 @@ class Business:
     return self._ok(LOOKUP, products=listed)
 
   def _variant(self, variant_id: str, spool_unit_price: Any) -> dict[str, Any]:
+    if variant_id == APPLES:
+      variant: dict[str, Any] = {
+        "id": APPLES,
+        "title": "Organic Apples",
+        "description": {"plain": "Priced per pound, sold each."},
+        "price": dict(APPLES_ESTIMATE),
+      }
+      up = (
+        APPLES_UNIT_PRICE
+        if self.lookup_unit_price is UNIT_PRICE
+        else self.lookup_unit_price
+      )
+      if up is not None:
+        variant["unit_price"] = copy.deepcopy(up)
+      return variant
     if variant_id == SPOOL:
       variant = {
         "id": SPOOL,
@@ -456,6 +514,8 @@ class Business:
       product["selected"] = [f"{s['name']}: {s['label']}" for s in chosen]
     elif self.selected == "not_featured":
       product["selected"] = [RED, {"name": "Size", "label": "10"}]
+    elif self.selected == "duplicate_axis":
+      product["selected"] = [BLUE, RED]
     elif self.selected != "omitted":
       product["selected"] = chosen
     return self._ok(LOOKUP, product=product)
@@ -463,30 +523,49 @@ class Business:
   # -- checkout -------------------------------------------------------------
 
   def _create_checkout(self, body: dict[str, Any]) -> httpx.Response:
+    if self.checkout_status != 201:
+      return httpx.Response(
+        self.checkout_status,
+        json={"code": "invalid_item", "content": "Item unavailable"},
+      )
     if not self.sells:
       return httpx.Response(
         200, json=self._error(CHECKOUT, "not_found", "No such item.")
       )
-    item = {
-      "id": body["line_items"][0]["item"]["id"],
-      "title": "Cable, 50 m",
-      "price": SPOOL_PRICE["amount"],
+    requested_id = body["line_items"][0]["item"]["id"]
+    item: dict[str, Any] = {
+      "id": requested_id,
+      "title": "Organic Apples",
+      "price": APPLES_ESTIMATE["amount"],
     }
-    if self.echoes_unit_price:
-      unit = {"unit": self.line_unit}
-      item["unit_price"] = unit_price(measure=unit, reference=unit)
+    if self.line_unit_price_override is not None:
+      item["unit_price"] = self.line_unit_price_override
+    elif self.echoes_unit_price:
+      up = copy.deepcopy(APPLES_UNIT_PRICE)
+      up["measure"]["unit"] = self.line_unit
+      up["reference"]["unit"] = self.line_unit
+      item["unit_price"] = up
     totals = [
-      {"type": "subtotal", "amount": SPOOL_PRICE["amount"]},
-      {"type": "total", "amount": SPOOL_PRICE["amount"]},
+      {"type": "subtotal", "amount": APPLES_ESTIMATE["amount"]},
+      {"type": "total", "amount": APPLES_ESTIMATE["amount"]},
     ]
+    line_items = [{"id": "li_1", "item": item, "quantity": 1, "totals": totals}]
+    if self.prepend_bonus_line:
+      line_items.insert(
+        0,
+        {
+          "id": "li_bonus",
+          "item": {"id": "bonus_bag", "title": "Free Bag", "price": 0},
+          "quantity": 1,
+          "totals": [{"type": "total", "amount": 0}],
+        },
+      )
     checkout = {
       "ucp": {"version": RELEASE},
       "id": "chk_1",
       "status": "incomplete",
       "currency": "USD",
-      "line_items": [
-        {"id": "li_1", "item": item, "quantity": 1, "totals": totals}
-      ],
+      "line_items": line_items,
       "totals": totals,
       "links": [],
     }
@@ -645,8 +724,8 @@ class UnitPriceProblemsTest(unittest.TestCase):
           self.assertIn("CATALOG-0003", problems[0])
 
   def test_the_currency_is_the_price_currency(self) -> None:
-    """CATALOG-0004 and -0007: another currency, or none, is refused."""
-    for currency in ("EUR", "usd", "", None, 840):
+    """CATALOG-0004 and -0007: another currency, blank, or none is refused."""
+    for currency in ("EUR", "usd", "", "   ", None, 840):
       with self.subTest(currency=currency):
         (problem,) = self.problems(unit_price(currency=currency))
         self.assertIn("expected `price.currency` 'USD'", problem)
@@ -656,7 +735,7 @@ class UnitPriceProblemsTest(unittest.TestCase):
 
   def test_both_measures_use_one_unit(self) -> None:
     """CATALOG-0005 and -0007: meters are not compared with centimeters."""
-    for unit in ("CMT", "", None):
+    for unit in ("CMT", "", "   ", None):
       with self.subTest(unit=unit):
         problems = self.problems(unit_price(reference={"unit": unit}))
         self.assertEqual(len(problems), 1, problems)
@@ -664,14 +743,25 @@ class UnitPriceProblemsTest(unittest.TestCase):
         self.assertIn(f"got 'MTR' and {unit!r}", problems[0])
         self.assertIn("CATALOG-0005", problems[0])
         self.assertIn("CATALOG-0007", problems[0])
+    self.assertTrue(
+      self.problems(
+        unit_price(measure={"unit": "  "}, reference={"unit": "  "})
+      )
+    )
 
   def test_the_amount_is_an_integer_of_minor_units(self) -> None:
-    """CATALOG-0009: text, a fraction or nothing is not an amount."""
-    for amount in ("50", 50.5, None, True):
+    """CATALOG-0009: text, fraction, negative, or nothing is not an amount."""
+    for amount in ("50", 50.5, -50, None, True):
       with self.subTest(amount=amount):
         (problem,) = self.problems(unit_price(amount=amount))
-        self.assertIn("amount: expected an integer of minor units", problem)
+        self.assertIn(
+          "amount: expected a non-negative integer of minor units", problem
+        )
         self.assertIn("CATALOG-0009", problem)
+    (problem,) = self.problems(
+      unit_price(amount=50), {"amount": -2500, "currency": "USD"}
+    )
+    self.assertIn("non-negative integer of minor units", problem)
 
   def test_a_number_without_a_fraction_is_an_integer(self) -> None:
     """JSON Schema counts 5000.0 as an integer, so it is no problem."""
@@ -684,16 +774,35 @@ class UnitPriceProblemsTest(unittest.TestCase):
     self.assertEqual(self.problems(declared, price), [])
 
   def test_scale_is_optional_and_bounded(self) -> None:
-    """An absent or null scale is 0; one out of range leaves no result."""
-    declared = unit_price(reference={"scale": None})
-    self.assertEqual(self.problems(declared), [])
-    for scale in (-1, 16, 0.5, "2", True):
+    """An omitted scale is 0; null or out-of-range scales are rejected."""
+    for scale in (None, -1, 16, 0.5, "2", True):
       with self.subTest(scale=scale):
         (problem,) = self.problems(unit_price(measure={"scale": scale}))
         self.assertIn(
           "measure.scale: expected an integer from 0 to 15", problem
         )
         self.assertIn(f"got {scale!r}", problem)
+
+  def test_huge_price_amount_formats_without_overflow(self) -> None:
+    """An arbitrarily large JSON integer does not raise OverflowError."""
+    huge_price = {"amount": 10**400, "currency": "USD"}
+    (problem,) = self.problems(unit_price(amount=0), huge_price)
+    self.assertIn("CATALOG-0008", problem)
+
+  def test_line_unit_price_problems_checks_required_fields(self) -> None:
+    """line_unit_price_problems validates shape without ratio-checking price."""
+    self.assertEqual(
+      base.line_unit_price_problems(APPLES_UNIT_PRICE, currency="USD"), []
+    )
+    self.assertTrue(base.line_unit_price_problems({}, currency="USD"))
+    self.assertTrue(
+      base.line_unit_price_problems(
+        {"reference": {"unit": "LBR"}}, currency="USD"
+      )
+    )
+    self.assertTrue(
+      base.line_unit_price_problems(APPLES_UNIT_PRICE, currency="EUR")
+    )
 
   def test_a_malformed_object_is_one_problem(self) -> None:
     """What isn't an object is reported once, without its members."""
@@ -837,7 +946,14 @@ class ResponseHelpersTest(unittest.TestCase):
   def test_reference_unit(self) -> None:
     """The unit a unit price is quoted per, or None when it names none."""
     self.assertEqual(catalog_test.reference_unit(UNIT_PRICE), "MTR")
-    for nothing in (None, 50, {}, {"reference": "m"}, {"reference": {}}):
+    for nothing in (
+      None,
+      50,
+      {},
+      {"reference": "m"},
+      {"reference": {}},
+      {"reference": {"unit": "   "}},
+    ):
       with self.subTest(unit_price=nothing):
         self.assertIsNone(catalog_test.reference_unit(nothing))
     self.assertIsNone(catalog_test.reference_unit({"reference": {"unit": 1}}))
@@ -1085,6 +1201,7 @@ class SearchTestsTest(CatalogCase):
       Business(matches=3, page_size=10),
       Business(matches=3, page_size=None),
       Business(matches=0, page_size=10),
+      Business(matches=8, page_size=10, has_next_page_override="false"),
     ):
       with self.subTest(matches=business.matches, page=business.page_size):
         test = self.search_test(self.PAGE_SIZE, business, fixtures=PAGE)
@@ -1098,6 +1215,33 @@ class SearchTestsTest(CatalogCase):
           "catalog_search_default_page_size (10): the search returned "
           f"{business.matches} and reports no next page",
         )
+
+  def test_empty_page_claiming_next_page_fails(self) -> None:
+    """Returning 0 products while claiming has_next_page=True fails."""
+    business = Business(matches=25, page_size=10, page_fill=0)
+    test = self.search_test(self.PAGE_SIZE, business, fixtures=PAGE)
+    self.assertIn(
+      "non-empty default page",
+      failure(test.test_search_without_limit_applies_default_page_size),
+    )
+
+  def test_search_unit_price_invariants_pass_skip_and_fail(self) -> None:
+    """Search-only unit_price check skips if absent, passes valid, fails bad."""
+    method = "test_search_variant_unit_price_invariants"
+    skip_test = self.search_test(method, Business(search_unit_price=None))
+    self.assertEqual(
+      self.skip_of(getattr(skip_test, method)),
+      (
+        NOT_EXERCISED,
+        "no variant returned by /catalog/search carries `unit_price`",
+      ),
+    )
+    ok_test = self.search_test(method, Business(search_unit_price=UNIT_PRICE))
+    getattr(ok_test, method)()
+    bad_test = self.search_test(
+      method, Business(search_unit_price=unit_price(amount=99))
+    )
+    self.assertIn("CATALOG-0008", failure(getattr(bad_test, method)))
 
 
 class LookupTestsTest(CatalogCase):
@@ -1122,7 +1266,7 @@ class LookupTestsTest(CatalogCase):
       (self.BY_ID, "catalog_variant"),
       (self.ONCE, "catalog_variant"),
       (self.SELECTED, "catalog_product_with_options"),
-      (self.UNIT_PRICE, "unit_price_item_sku"),
+      (self.UNIT_PRICE, "catalog_unit_price_item_sku or unit_price_item_sku"),
     ):
       with self.subTest(test=method):
         self.assertEqual(
@@ -1200,6 +1344,12 @@ class LookupTestsTest(CatalogCase):
     self.assertIn("MUST return the product once", message)
     self.assertIn(f"it returned ['{RUNNER}', '{RUNNER}']", message)
 
+    dropped_variant = Business(resolves_variant_ids=False)
+    self.assertIn(
+      BLUE_10,
+      failure(self.lookup_test(self.ONCE, dropped_variant, VARIANT)),
+    )
+
     absent = Business(missing=("/catalog/lookup",))
     self.assertIn(
       "got 404", failure(self.lookup_test(self.ONCE, absent, VARIANT))
@@ -1213,7 +1363,7 @@ class LookupTestsTest(CatalogCase):
         self.lookup_test(self.SELECTED, business, OPTIONS)()
         self.assertEqual(
           business.bodies("/catalog/product"),
-          [{"id": RUNNER}, {"id": RUNNER, "selected": [BLUE]}],
+          [{"id": RUNNER}, {"id": RUNNER, "selected": [RED]}],
         )
     # A selection of both options, and one the featured variant lacks.
     for wanted in ([BLUE, {"name": "Size", "label": "12"}], [RED]):
@@ -1229,6 +1379,7 @@ class LookupTestsTest(CatalogCase):
       ("empty", "MUST include a non-empty `product.selected`"),
       ("strings", "are not distinct `{name, label}` selections"),
       ("not_featured", "MUST reflect the featured variant's selections"),
+      ("duplicate_axis", "duplicate option names"),
     ):
       with self.subTest(selected=mode):
         business = Business(selected=mode)
@@ -1251,9 +1402,9 @@ class LookupTestsTest(CatalogCase):
     self.assertIn("MUST reflect the selections sent", message)
 
   def test_a_unit_price_that_follows_the_rules_passes(self) -> None:
-    """The spool is read from lookup, then from get product by its own ID."""
+    """Catalog and fallback unit-price triggers both pass when valid."""
     business = Business()
-    self.lookup_test(self.UNIT_PRICE, business, PRICED)()
+    self.lookup_test(self.UNIT_PRICE, business, CATALOG_PRICED)()
     self.assertEqual(
       business.requests,
       [
@@ -1263,15 +1414,18 @@ class LookupTestsTest(CatalogCase):
     )
     # An item named by its product ID or by a SKU resolves to the variant,
     # and get product is asked for the variant, which is what it takes.
-    for identifier in (CABLE, SPOOL_SKU):
-      with self.subTest(identifier=identifier):
+    for fixtures in (
+      {"catalog_unit_price_item_sku": CABLE},
+      {"catalog_unit_price_item_sku": SPOOL_SKU},
+      {"unit_price_item_sku": SPOOL},
+    ):
+      with self.subTest(fixtures=fixtures):
         business = Business()
-        fixtures = {"unit_price_item_sku": identifier}
         self.lookup_test(self.UNIT_PRICE, business, fixtures)()
         self.assertEqual(business.bodies("/catalog/product"), [{"id": SPOOL}])
     # Get product may leave the unit price out: a variant MAY carry none.
     self.lookup_test(
-      self.UNIT_PRICE, Business(detail_unit_price=None), PRICED
+      self.UNIT_PRICE, Business(detail_unit_price=None), CATALOG_PRICED
     )()
 
   def test_a_unit_price_that_breaks_a_rule_fails(self) -> None:
@@ -1286,7 +1440,9 @@ class LookupTestsTest(CatalogCase):
     ):
       with self.subTest(rule=rule):
         business = Business(lookup_unit_price=broken)
-        message = failure(self.lookup_test(self.UNIT_PRICE, business, PRICED))
+        message = failure(
+          self.lookup_test(self.UNIT_PRICE, business, CATALOG_PRICED)
+        )
         self.assertIn(f"/catalog/lookup: variant {SPOOL!r} unit_price", message)
         self.assertIn(rule, message)
         self.assertIn(sent, message)
@@ -1294,7 +1450,9 @@ class LookupTestsTest(CatalogCase):
   def test_a_unit_price_broken_in_get_product_alone_fails(self) -> None:
     """The lookup's is right and get product's is not: it is still caught."""
     business = Business(detail_unit_price=unit_price(currency="EUR"))
-    message = failure(self.lookup_test(self.UNIT_PRICE, business, PRICED))
+    message = failure(
+      self.lookup_test(self.UNIT_PRICE, business, CATALOG_PRICED)
+    )
     self.assertIn(f"/catalog/product: variant {SPOOL!r} unit_price", message)
     self.assertNotIn("/catalog/lookup", message)
     self.assertIn("CATALOG-0004", message)
@@ -1302,8 +1460,8 @@ class LookupTestsTest(CatalogCase):
   def test_an_item_without_a_unit_price_skips(self) -> None:
     """A variant MAY carry none, so there is nothing to hold to the rules."""
     needed = (
-      "unit_price_item_sku naming an item whose catalog variant carries "
-      "unit_price"
+      "catalog_unit_price_item_sku naming an item whose catalog variant "
+      "carries unit_price"
     )
     for business, item in (
       (Business(lookup_unit_price=None), SPOOL),
@@ -1311,7 +1469,7 @@ class LookupTestsTest(CatalogCase):
       (Business(), "var_gone"),
     ):
       with self.subTest(item=item):
-        fixtures = {"unit_price_item_sku": item}
+        fixtures = {"catalog_unit_price_item_sku": item}
         self.assertEqual(
           self.skip_of(self.lookup_test(self.UNIT_PRICE, business, fixtures)),
           (NO_TRIGGER, needed),
@@ -1342,55 +1500,98 @@ class LineItemTestTest(CatalogCase):
 
   def test_a_line_that_echoes_the_unit_price_passes(self) -> None:
     """The checkout is created with the item, then the catalog is read."""
-    business = Business()
-    self.line_test(business, PRICED)()
-    (created,) = business.bodies("/checkout-sessions")
-    self.assertEqual(created["line_items"][0]["item"], {"id": SPOOL})
-    self.assertEqual(business.bodies("/catalog/lookup"), [{"ids": [SPOOL]}])
+    for bonus in (False, True):
+      with self.subTest(bonus=bonus):
+        business = Business(prepend_bonus_line=bonus)
+        self.line_test(business, PRICED)()
+        (created,) = business.bodies("/checkout-sessions")
+        self.assertEqual(created["line_items"][0]["item"], {"id": APPLES})
+        self.assertEqual(
+          business.bodies("/catalog/lookup"), [{"ids": [APPLES]}]
+        )
 
   def test_a_line_without_the_unit_price_fails(self) -> None:
     """The item is declared as priced on another basis: the line must say so."""
     business = Business(echoes_unit_price=False)
     message = failure(self.line_test(business, PRICED))
     self.assertIn("its checkout line MUST carry `item.unit_price`", message)
-    self.assertIn(f"declares {SPOOL!r}", message)
-    self.assertIn("'title': 'Cable, 50 m'", message)
+    self.assertIn(f"declares {APPLES!r}", message)
+    self.assertIn("'title': 'Organic Apples'", message)
     # The line decides; the catalog is not asked.
     self.assertEqual(business.bodies("/catalog/lookup"), [])
 
+  def test_a_line_with_malformed_unit_price_fails(self) -> None:
+    """Empty or partial `item.unit_price` objects fail shape validation."""
+    for bad in (
+      {},
+      {"reference": {"unit": "LBR"}},
+      {**APPLES_UNIT_PRICE, "currency": "EUR"},
+    ):
+      with self.subTest(unit_price=bad):
+        business = Business(line_unit_price_override=bad)
+        self.assertIn(
+          "item.unit_price", failure(self.line_test(business, PRICED))
+        )
+
   def test_an_item_no_checkout_takes_skips(self) -> None:
-    """Without a line there is nothing to carry the unit price."""
+    """Without a line or on a 4xx create refusal, the test skips."""
     business = Business(sells=False)
     self.assertEqual(
       self.skip_of(self.line_test(business, PRICED)),
       (
         NO_TRIGGER,
         "unit_price_item_sku naming an item a checkout can be created with: "
-        f"Create Checkout returned no line item for {SPOOL!r}",
+        f"Create Checkout returned no line item for {APPLES!r}",
       ),
     )
     self.assertEqual(business.bodies("/catalog/lookup"), [])
 
+    for status in (400, 404, 422):
+      with self.subTest(status=status):
+        refusing = Business(checkout_status=status)
+        self.assertEqual(
+          self.skip_of(self.line_test(refusing, PRICED)),
+          (
+            NO_TRIGGER,
+            "unit_price_item_sku naming an item a checkout can be created "
+            f"with: Create Checkout returned HTTP {status} for {APPLES!r}",
+          ),
+        )
+
   def test_a_line_quoted_per_another_unit_than_the_catalog_fails(self) -> None:
-    """The catalog quotes per meter; a line per centimeter is not its echo."""
-    business = Business(line_unit="CMT")
+    """The catalog quotes per pound; a line per kilogram is not its echo."""
+    business = Business(line_unit="KGM")
     message = failure(self.line_test(business, PRICED))
-    self.assertIn("MUST echo the catalog's, which is per 'MTR'", message)
-    self.assertIn("the line's is per 'CMT'", message)
+    self.assertIn("MUST echo the catalog's, which is per 'LBR'", message)
+    self.assertIn("the line's is per 'KGM'", message)
 
   def test_a_catalog_that_quotes_none_leaves_the_line_to_check(self) -> None:
     """Without a unit price to compare with, the line's presence decides."""
     for label, business in (
-      ("no unit price", Business(lookup_unit_price=None, line_unit="CMT")),
-      ("not an object", Business(lookup_unit_price=50, line_unit="CMT")),
-      ("lookup refused", Business(lookup_status=401, line_unit="CMT")),
-      ("no lookup", Business(missing=("/catalog/lookup",), line_unit="CMT")),
+      ("no unit price", Business(lookup_unit_price=None, line_unit="KGM")),
+      ("not an object", Business(lookup_unit_price=50, line_unit="KGM")),
+      ("lookup refused", Business(lookup_status=401, line_unit="KGM")),
+      ("no lookup", Business(missing=("/catalog/lookup",), line_unit="KGM")),
     ):
       with self.subTest(catalog=label):
         self.line_test(business, PRICED)()
         self.assertEqual(len(business.bodies("/catalog/lookup")), 1)
     business = Business(lookup_unit_price=None, echoes_unit_price=False)
     self.assertIn("MUST carry", failure(self.line_test(business, PRICED)))
+
+  def test_scope_gated_lookup_is_not_called(self) -> None:
+    """When LOOKUP is scope-gated, quoted_unit skips /catalog/lookup."""
+    business = Business(line_unit="KGM")
+    test = wired(
+      catalog_test.CatalogLineItemTest, self.METHOD, business, PRICED
+    )
+    raw = Business.discovery((LOOKUP, CHECKOUT), RELEASE)
+    raw["ucp"]["capabilities"]["dev.ucp.common.identity_linking"] = [
+      {"version": RELEASE, "config": {"scopes": {f"{LOOKUP}:read": {}}}}
+    ]
+    test.server_profile = UcpProfile(raw)
+    getattr(test, self.METHOD)()
+    self.assertEqual(business.bodies("/catalog/lookup"), [])
 
 
 if __name__ == "__main__":

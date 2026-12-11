@@ -31,11 +31,11 @@ these tests send no user token.
 
 A test that needs a particular product takes it from a fixture trigger
 (`shopping/fixtures/README.md`): `catalog_variant`,
-`catalog_product_with_options`, `unit_price_item_sku` or
-`catalog_search_default_page_size`. It skips, naming the key, on a server
-that declares none. `CatalogLineItemTest` checks the one catalog rule about
-transaction lines: it creates a checkout, so it builds on the checkout tests'
-base and needs that capability too.
+`catalog_product_with_options`, `catalog_unit_price_item_sku`,
+`unit_price_item_sku` or `catalog_search_default_page_size`. It skips,
+naming the key, on a server that declares none. `CatalogLineItemTest` checks
+the one catalog rule about transaction lines: it creates a checkout, so it
+builds on the checkout tests' base and needs that capability too.
 """
 
 import re
@@ -52,6 +52,7 @@ from shopping.base import (
   DynamicFixtureContext,
   ShoppingIntegrationTestBase,
   fixture_paths,
+  line_unit_price_problems,
   unit_price_problems,
 )
 
@@ -151,12 +152,12 @@ def resolved_variant(products, identifier: str) -> dict | None:
 
 
 def reference_unit(unit_price) -> str | None:
-  """Return the unit a `unit_price` is quoted per, if it names one."""
+  """Return the non-blank unit a `unit_price` is quoted per, if it names one."""
   reference = (
     unit_price.get("reference") if isinstance(unit_price, dict) else None
   )
   unit = reference.get("unit") if isinstance(reference, dict) else None
-  return unit if isinstance(unit, str) else None
+  return unit if isinstance(unit, str) and unit.strip() else None
 
 
 class CatalogTestBase(BaseIntegrationTest):
@@ -300,13 +301,21 @@ class CatalogTestBase(BaseIntegrationTest):
       msg=f"Get product {request} MUST include a non-empty `product.selected` "
       f"for a product with configurable options; got {selected!r}",
     )
+    pairs = selections(selected)
+    names = {name for name, _ in pairs}
     self.assertEqual(
-      len(selections(selected)),
+      len(pairs),
       len(selected),
       msg=f"Get product {request} returned a `product.selected` whose entries"
       f" are not distinct `{{name, label}}` selections: {selected!r}",
     )
-    return selections(selected)
+    self.assertEqual(
+      len(names),
+      len(selected),
+      msg=f"Get product {request} returned duplicate option names in "
+      f"`product.selected`: {selected!r}",
+    )
+    return pairs
 
 
 @requires_capability(SEARCH)
@@ -444,12 +453,58 @@ class CatalogSearchTest(CatalogTestBase):
       "products",
     )
     pagination = body.get("pagination")
-    if not (isinstance(pagination, dict) and pagination.get("has_next_page")):
+    if not (
+      isinstance(pagination, dict) and pagination.get("has_next_page") is True
+    ):
       self.skip_no_trigger(
         "a catalog.search_query that matches more products than "
         f"catalog_search_default_page_size ({default}): the search returned "
         f"{count} and reports no next page"
       )
+    if not body.get("actions"):
+      self.assertGreater(
+        count,
+        0,
+        msg="A search without `limit` that reports `has_next_page: true` "
+        "without `actions` must return a non-empty default page; got 0 "
+        "products",
+      )
+
+  @spec_assert(
+    "REQ-SHOPPING-CATALOG-0003",  # positive integer measure values
+    "REQ-SHOPPING-CATALOG-0004",  # same currency as `price`
+    "REQ-SHOPPING-CATALOG-0005",  # same unit for measure and reference
+    "REQ-SHOPPING-CATALOG-0007",  # no cross-unit or currency conversion
+    "REQ-SHOPPING-CATALOG-0008",  # comparator computed from `price.amount`
+    "REQ-SHOPPING-CATALOG-0009",  # rounded once to minor units
+  )
+  def test_search_variant_unit_price_invariants(self) -> None:
+    """Any variant with `unit_price` in search results satisfies the rules.
+
+    Search and Lookup may be adopted independently (`catalog/rest.md`), so
+    this validates `unit_price` on variants returned by `/catalog/search`
+    even when Lookup is not advertised. Skips as not exercised when no
+    returned variant carries `unit_price`.
+    """
+    body = self.search()
+    checked = 0
+    problems: list[str] = []
+    for product in self.products_of(body):
+      for variant in self.variants_of(product):
+        if variant.get("unit_price") is None:
+          continue
+        checked += 1
+        variant_id = variant.get("id")
+        problems += unit_price_problems(
+          variant["unit_price"],
+          variant.get("price"),
+          where=f"/catalog/search: variant {variant_id!r} unit_price",
+        )
+    if not checked:
+      self.skip_not_exercised(
+        "no variant returned by /catalog/search carries `unit_price`"
+      )
+    self.assertFalse(problems, msg="\n".join(problems))
 
 
 @requires_capability(LOOKUP)
@@ -713,13 +768,39 @@ class CatalogLookupTest(CatalogTestBase):
     pair = self.require_trigger("catalog_variant")
     product_id, variant_id = pair["product_id"], pair["variant_id"]
 
-    returned = [p.get("id") for p in self.lookup([product_id, variant_id])]
+    products = self.lookup([product_id, variant_id])
+    returned = [p.get("id") for p in products]
     self.assertEqual(
       returned.count(product_id),
       1,
       msg=f"A lookup by {product_id!r} and its variant {variant_id!r} MUST "
       f"return the product once; it returned {returned}",
     )
+    matched = next(p for p in products if p.get("id") == product_id)
+    variants = self.variants_of(matched)
+    variant_ids = [v.get("id") for v in variants]
+    self.assertIn(
+      variant_id,
+      variant_ids,
+      msg=f"A lookup by {product_id!r} and {variant_id!r} MUST return variant "
+      f"{variant_id!r}; the product's variants are {variant_ids}",
+    )
+    correlated = {
+      entry.get("id")
+      for variant in variants
+      for entry in (
+        variant.get("inputs") if isinstance(variant.get("inputs"), list) else []
+      )
+      if isinstance(entry, dict)
+    }
+    for wanted in (product_id, variant_id):
+      self.assertIn(
+        wanted,
+        correlated,
+        msg=f"A lookup by {product_id!r} and {variant_id!r} MUST resolve both "
+        f"identifiers in `variants[*].inputs[*].id`; missing {wanted!r} in "
+        f"{sorted(str(c) for c in correlated)}",
+      )
 
   @spec_assert(
     partly(
@@ -786,12 +867,17 @@ class CatalogLookupTest(CatalogTestBase):
     gives nothing to check and the test skips. The variant is read from
     lookup and again from get product, by its own ID.
     """
-    item_id = self.require_trigger("unit_price_item_sku")
+    item_id = self.fixture_ctx.trigger("catalog_unit_price_item_sku")
+    key = "catalog_unit_price_item_sku"
+    if item_id is None:
+      item_id = self.fixture_ctx.trigger("unit_price_item_sku")
+      key = "unit_price_item_sku"
+    if item_id is None:
+      self.skip_no_trigger("catalog_unit_price_item_sku or unit_price_item_sku")
     variant = resolved_variant(self.lookup([item_id]), item_id)
     if variant is None or variant.get("unit_price") is None:
       self.skip_no_trigger(
-        "unit_price_item_sku naming an item whose catalog variant carries "
-        "unit_price"
+        f"{key} naming an item whose catalog variant carries unit_price"
       )
     variant_id = variant.get("id")
     problems = unit_price_problems(
@@ -820,7 +906,10 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
   """
 
   @spec_assert(
-    "REQ-SHOPPING-CATALOG-0011",  # `unit_price` echoed on transaction lines
+    partly(
+      "REQ-SHOPPING-CATALOG-0011",  # `unit_price` echoed on transaction lines
+      "Create Checkout only; cart and order lines are not checked",
+    ),
   )
   def test_line_item_echoes_unit_price_when_pricing_basis_differs(self) -> None:
     """A line priced on another basis than its sale basis has `unit_price`.
@@ -828,17 +917,38 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
     Catalog, Distinction from unit price: on transaction lines the Business
     MUST echo `unit_price` on any line whose pricing basis differs from its
     sale basis. The server names such an item under `unit_price_item_sku`,
-    so a checkout line for it must carry `item.unit_price`. When the
+    so a checkout line for it must carry a valid `item.unit_price`. When the
     catalog quotes a `unit_price` for the item too, the line's must be per
     the same unit. The lookup is read for that comparison alone: a response
     that gives none leaves only the line to check.
     """
     item_id = self.require_trigger("unit_price_item_sku")
-    checkout = self.create_checkout_session(
-      item_id=item_id, select_fulfillment=False
+    request = self.create_checkout_payload(item_id=item_id)
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=request.model_dump(mode="json", by_alias=True, exclude_none=True),
+      headers=self.get_headers(),
     )
+    if response.status_code in (400, 404, 422):
+      self.skip_no_trigger(
+        "unit_price_item_sku naming an item a checkout can be created with: "
+        f"Create Checkout returned HTTP {response.status_code} for {item_id!r}"
+      )
+    self.assert_response_status(response, [200, 201])
+    checkout = response.json()
     lines = checkout.get("line_items")
-    line = lines[0] if isinstance(lines, list) and lines else None
+    line = None
+    if isinstance(lines, list) and lines:
+      line = next(
+        (
+          entry
+          for entry in lines
+          if isinstance(entry, dict)
+          and isinstance(entry.get("item"), dict)
+          and entry["item"].get("id") == item_id
+        ),
+        lines[0],
+      )
     item = line.get("item") if isinstance(line, dict) else None
     if not isinstance(item, dict):
       self.skip_no_trigger(
@@ -853,6 +963,10 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
       "other than its sale basis, so its checkout line MUST carry "
       f"`item.unit_price`; the line's item is {item!r}",
     )
+    problems = line_unit_price_problems(
+      echoed, currency=checkout.get("currency"), where="item.unit_price"
+    )
+    self.assertFalse(problems, msg="\n".join(problems))
     quoted = self.quoted_unit(item_id)
     if quoted is not None:
       self.assertEqual(
@@ -865,10 +979,15 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
   def quoted_unit(self, item_id: str) -> str | None:
     """Return the unit the catalog quotes an item's `unit_price` per.
 
-    None when a lookup gives none: it answers another status than 200, it
-    resolves the item to no variant, or the variant has no `unit_price`
-    that names a unit.
+    None when Lookup is scope-gated, when a lookup answers another status
+    than 200, when it resolves the item to no variant, or when the variant
+    has no `unit_price` that names a non-blank unit.
     """
+    if self.server_profile is not None and any(
+      scope.startswith(f"{LOOKUP}:")
+      for scope in gated_scopes(self.server_profile)
+    ):
+      return None
     response = self.client.post(
       self.get_shopping_url("/catalog/lookup"),
       json={"ids": [item_id]},

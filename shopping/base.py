@@ -350,6 +350,7 @@ class DynamicFixtureContext:
     "dynamic_fulfillment": "get_dynamic_fulfillment",
     "catalog_product_with_options": "get_catalog_product_with_options",
     "catalog_variant": "get_catalog_variant",
+    "catalog_unit_price_item_sku": "get_catalog_unit_price_item_sku",
     "unit_price_item_sku": "get_unit_price_item_sku",
     "catalog_search_default_page_size": "get_catalog_search_default_page_size",
   }
@@ -741,6 +742,8 @@ class DynamicFixtureContext:
       name = self._non_blank_string(entry.get("name"))
       if name is None or self._non_blank_string(entry.get("label")) is None:
         return None
+      if "id" in entry and self._non_blank_string(entry.get("id")) is None:
+        return None
       names.append(name)
     if len(set(names)) != len(names):
       return None
@@ -762,12 +765,23 @@ class DynamicFixtureContext:
       return None
     return CatalogVariantFixture(product_id=product_id, variant_id=variant_id)
 
-  def get_unit_price_item_sku(self) -> str | None:
-    """Get the ID of an item priced on a basis other than its sale basis.
+  def get_catalog_unit_price_item_sku(self) -> str | None:
+    """Get the ID of an item whose catalog variant carries `unit_price`.
 
-    Its catalog variant carries `unit_price`, and so must a checkout line
-    for it. Returns None when the server under test declares none, or one
-    that isn't a non-blank string.
+    Covers catalog display comparators (CATALOG-0003..0009), which a server
+    MAY omit on checkout lines (CHECKOUT-0020). Returns None when undeclared
+    or not a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("catalog_unit_price_item_sku")
+    )
+
+  def get_unit_price_item_sku(self) -> str | None:
+    """Get the ID of an item whose transactional pricing basis differs.
+
+    Covers items priced on a different basis than their sale basis (such as
+    catch-weight produce), whose checkout lines MUST echo `item.unit_price`
+    (CATALOG-0011). Returns None when undeclared or not a non-blank string.
     """
     return self._non_blank_string(self._get_test_fixture("unit_price_item_sku"))
 
@@ -956,6 +970,71 @@ def _json_integer(value: Any) -> int | None:
   return None
 
 
+def _unit_price_shape_problems(
+  unit_price: Any, *, where: str = "unit_price"
+) -> tuple[
+  list[str],
+  dict[str, dict[str, Any]],
+  dict[str, int],
+  dict[str, int],
+  int | None,
+]:
+  """Validate fields common to catalog and line-level `unit_price` objects."""
+  problems: list[str] = []
+  parts: dict[str, dict[str, Any]] = {}
+  for name in ("measure", "reference"):
+    part = unit_price.get(name)
+    if isinstance(part, dict):
+      parts[name] = part
+    else:
+      problems.append(f"{where}.{name}: expected an object, got {part!r}")
+
+  values: dict[str, int] = {}
+  scales: dict[str, int] = {}
+  for name, part in parts.items():
+    value = _json_integer(part.get("value"))
+    if value is not None and value >= 1:
+      values[name] = value
+    else:
+      problems.append(
+        f"{where}.{name}.value: expected a positive integer, got "
+        f"{part.get('value')!r} (CATALOG-0003)"
+      )
+    # `scale` is optional (default 0 when omitted) and non-nullable.
+    scale = 0 if "scale" not in part else _json_integer(part["scale"])
+    if scale is not None and 0 <= scale <= MAX_UNIT_SCALE:
+      scales[name] = scale
+    else:
+      problems.append(
+        f"{where}.{name}.scale: expected an integer from 0 to "
+        f"{MAX_UNIT_SCALE}, got {part.get('scale')!r}, so the comparator of "
+        "CATALOG-0008 is undefined"
+      )
+
+  if len(parts) == 2:
+    unit = parts["measure"].get("unit")
+    other = parts["reference"].get("unit")
+    if (
+      not (isinstance(unit, str) and unit.strip())
+      or not (isinstance(other, str) and other.strip())
+      or unit != other
+    ):
+      problems.append(
+        f"{where}: expected `measure.unit` and `reference.unit` to be "
+        f"identical, got {unit!r} and {other!r} (CATALOG-0005, CATALOG-0007)"
+      )
+
+  amount = _json_integer(unit_price.get("amount"))
+  if amount is None or amount < 0:
+    problems.append(
+      f"{where}.amount: expected a non-negative integer of minor units, got "
+      f"{unit_price.get('amount')!r} (CATALOG-0009)"
+    )
+    amount = None
+
+  return problems, parts, values, scales, amount
+
+
 def unit_price_problems(
   unit_price: Any, price: Any, where: str = "unit_price"
 ) -> list[str]:
@@ -992,69 +1071,31 @@ def unit_price_problems(
   if not isinstance(price, dict):
     return [f"{where}: the `price` beside it is not an object: {price!r}"]
 
-  problems: list[str] = []
-  parts: dict[str, dict[str, Any]] = {}
-  for name in ("measure", "reference"):
-    part = unit_price.get(name)
-    if isinstance(part, dict):
-      parts[name] = part
-    else:
-      problems.append(f"{where}.{name}: expected an object, got {part!r}")
-
-  values: dict[str, int] = {}
-  scales: dict[str, int] = {}
-  for name, part in parts.items():
-    value = _json_integer(part.get("value"))
-    if value is not None and value >= 1:
-      values[name] = value
-    else:
-      problems.append(
-        f"{where}.{name}.value: expected a positive integer, got "
-        f"{part.get('value')!r} (CATALOG-0003)"
-      )
-    # `scale` is optional: one that is absent, or null, counts as 0.
-    scale = 0 if part.get("scale") is None else _json_integer(part["scale"])
-    if scale is not None and 0 <= scale <= MAX_UNIT_SCALE:
-      scales[name] = scale
-    else:
-      problems.append(
-        f"{where}.{name}.scale: expected an integer from 0 to "
-        f"{MAX_UNIT_SCALE}, got {part['scale']!r}, so the comparator of "
-        "CATALOG-0008 is undefined"
-      )
+  problems, parts, values, scales, amount = _unit_price_shape_problems(
+    unit_price, where=where
+  )
 
   currency = unit_price.get("currency")
-  if not (isinstance(currency, str) and currency) or currency != price.get(
-    "currency"
+  price_currency = price.get("currency")
+  if (
+    not (isinstance(currency, str) and currency.strip())
+    or not (isinstance(price_currency, str) and price_currency.strip())
+    or currency != price_currency
   ):
     problems.append(
       f"{where}.currency: expected `price.currency` "
-      f"{price.get('currency')!r}, got {currency!r} (CATALOG-0004, "
+      f"{price_currency!r}, got {currency!r} (CATALOG-0004, "
       "CATALOG-0007)"
     )
 
-  if len(parts) == 2:
-    unit = parts["measure"].get("unit")
-    other = parts["reference"].get("unit")
-    if not (isinstance(unit, str) and unit) or unit != other:
-      problems.append(
-        f"{where}: expected `measure.unit` and `reference.unit` to be "
-        f"identical, got {unit!r} and {other!r} (CATALOG-0005, CATALOG-0007)"
-      )
-
-  amount = _json_integer(unit_price.get("amount"))
   price_amount = _json_integer(price.get("amount"))
-  if amount is None:
+  if price_amount is None or price_amount < 0:
     problems.append(
-      f"{where}.amount: expected an integer of minor units, got "
-      f"{unit_price.get('amount')!r} (CATALOG-0009)"
+      f"{where}.amount: `price.amount` is {price.get('amount')!r}, not a "
+      "non-negative integer of minor units, so the comparator of CATALOG-0008 "
+      "is undefined"
     )
-  elif price_amount is None:
-    problems.append(
-      f"{where}.amount: `price.amount` is {price.get('amount')!r}, not an "
-      "integer of minor units, so the comparator of CATALOG-0008 is undefined"
-    )
-  elif len(values) == 2 and len(scales) == 2:
+  elif amount is not None and len(values) == 2 and len(scales) == 2:
     exact = (
       Fraction(price_amount)
       / Fraction(values["measure"], 10 ** scales["measure"])
@@ -1062,13 +1103,50 @@ def unit_price_problems(
     )
     rounded = sorted({math.floor(exact), math.ceil(exact)})
     if amount not in rounded:
+      try:
+        exact_text = f"{float(exact):.4f}"
+      except OverflowError:
+        exact_text = f"{exact.numerator}/{exact.denominator}"
       problems.append(
         f"{where}.amount: expected {' or '.join(map(str, rounded))} "
-        f"({float(exact):.4f} rounded once to minor units, from "
+        f"({exact_text} rounded once to minor units, from "
         f"`price.amount` {price_amount}, measure {parts['measure']!r} and "
         f"reference {parts['reference']!r}), got {amount} (CATALOG-0007, "
         "CATALOG-0008, CATALOG-0009)"
       )
+  return problems
+
+
+def line_unit_price_problems(
+  unit_price: Any,
+  *,
+  currency: str | None = None,
+  where: str = "item.unit_price",
+) -> list[str]:
+  """Validate required fields of a transactional line-level `unit_price`.
+
+  Checks `unit_price.json` required members (`amount`, `currency`, `measure`,
+  `reference`) and unit consistency without applying the catalog
+  display-comparator ratio formula against `item.price` (catch-weight line
+  estimates are derived from `unit_price`, not vice versa).
+  """
+  if not isinstance(unit_price, dict):
+    return [f"{where}: expected an object, got {unit_price!r}"]
+
+  problems, _, _, _, _ = _unit_price_shape_problems(unit_price, where=where)
+  got_currency = unit_price.get("currency")
+  if not (isinstance(got_currency, str) and got_currency.strip()):
+    problems.append(
+      f"{where}.currency: expected a non-blank currency string, got "
+      f"{got_currency!r}"
+    )
+  elif (
+    isinstance(currency, str) and currency.strip() and got_currency != currency
+  ):
+    problems.append(
+      f"{where}.currency: expected checkout currency {currency!r}, got "
+      f"{got_currency!r}"
+    )
   return problems
 
 

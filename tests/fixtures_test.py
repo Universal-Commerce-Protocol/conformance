@@ -49,6 +49,17 @@ README = ROOT / "shopping" / "fixtures" / "README.md"
 FLOWER_SHOP = json.loads(Path(DEFAULT_FIXTURE_CONFIG).read_text("utf-8"))
 
 
+CATALOG_TRIGGERS = frozenset(
+  {
+    "catalog_product_with_options",
+    "catalog_variant",
+    "catalog_unit_price_item_sku",
+    "unit_price_item_sku",
+    "catalog_search_default_page_size",
+  }
+)
+
+
 class TriggerTest(unittest.TestCase):
   """Tests for DynamicFixtureContext.TRIGGERS and trigger()."""
 
@@ -64,7 +75,9 @@ class TriggerTest(unittest.TestCase):
     declared = set(FLOWER_SHOP.get("test_fixtures", {})) & set(
       DynamicFixtureContext.TRIGGERS
     )
-    self.assertTrue(declared)
+    self.assertEqual(
+      declared, set(DynamicFixtureContext.TRIGGERS) - CATALOG_TRIGGERS
+    )
     for key in DynamicFixtureContext.TRIGGERS:
       with self.subTest(key=key):
         if key in declared:
@@ -90,7 +103,8 @@ class TriggerTest(unittest.TestCase):
           "product_id": "prod_runner",
           "variant_id": "prod_runner_blue_10",
         },
-        "unit_price_item_sku": "cable_50m",
+        "catalog_unit_price_item_sku": "cable_50m",
+        "unit_price_item_sku": "apples_lb",
         "catalog_search_default_page_size": 10,
       }
     )
@@ -142,6 +156,7 @@ class TriggerTest(unittest.TestCase):
         "valid_discount_code_2",
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
+        "catalog_unit_price_item_sku",
         "unit_price_item_sku",
       ):
         with self.subTest(key=key, value=blank):
