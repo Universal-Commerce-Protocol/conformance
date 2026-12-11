@@ -573,17 +573,16 @@ def outstanding_actions_problems(
         problems.append(f"{label}: must be a JSON object, got {inst!r}")
         continue
       inst_id = inst.get("id")
-      if inst_id is not None:
-        if not isinstance(inst_id, str) or not inst_id.strip():
-          problems.append(
-            f"{label}.id: must be a non-empty string, got {inst_id!r}"
-          )
-        elif inst_id in seen_ids:
-          problems.append(
-            f"{label}.id: duplicate Action instance id {inst_id!r} in response"
-          )
-        else:
-          seen_ids.add(inst_id)
+      if not isinstance(inst_id, str) or not inst_id.strip():
+        problems.append(
+          f"{label}.id: must be a non-empty string, got {inst_id!r}"
+        )
+      elif inst_id in seen_ids:
+        problems.append(
+          f"{label}.id: duplicate Action instance id {inst_id!r} in response"
+        )
+      else:
+        seen_ids.add(inst_id)
   return problems
 
 
@@ -626,15 +625,33 @@ def cart_action_non_blocking_problems(
       f"{actual_bag!r} (CART-0010)"
     )
 
-  error_msgs = [
+  after_ucp = after_cart.get("ucp")
+  if isinstance(after_ucp, dict) and after_ucp.get("status") == "error":
+    problems.append(
+      f"{where}.ucp.status: MUST NOT reject an unrelated cart operation "
+      "because of an outstanding Action, got status='error' (CART-0010)"
+    )
+
+  before_errors = [
     m
-    for m in (after_cart.get("messages") or [])
+    for m in (
+      before_cart.get("messages") if isinstance(before_cart, dict) else None
+    )
+    or []
     if isinstance(m, dict) and m.get("type") == "error"
   ]
-  if error_msgs:
+  remaining = list(before_errors)
+  new_errors = []
+  for m in after_cart.get("messages") or []:
+    if isinstance(m, dict) and m.get("type") == "error":
+      if m in remaining:
+        remaining.remove(m)
+      else:
+        new_errors.append(m)
+  if new_errors:
     problems.append(
       f"{where}.messages: MUST NOT reject an unrelated cart operation because "
-      f"of an outstanding Action, got error messages {error_msgs!r} (CART-0010)"
+      f"of an outstanding Action, got error messages {new_errors!r} (CART-0010)"
     )
 
   return problems
@@ -2575,8 +2592,15 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     line_items: list[dict[str, Any]],
     **extra: Any,
   ) -> httpx.Response:
-    """PUT /carts/{id} with full replacement payload; return raw response."""
-    payload: dict[str, Any] = {"id": cart_id, "line_items": line_items}
+    """PUT /carts/{id} with full replacement payload; return raw response.
+
+    cart.json marks `id` as `"ucp_request": "omit"` starting in 2026-08-25
+    (it was required in 2026-04-08), so `id` is omitted when the server
+    implements 2026-08-25 or later.
+    """
+    payload: dict[str, Any] = {"line_items": line_items}
+    if not self.server_implements("2026-08-25", "dev.ucp.shopping.cart"):
+      payload["id"] = cart_id
     payload.update(extra)
     return self.client.put(
       self.get_shopping_url(f"/carts/{cart_id}"),
@@ -2591,9 +2615,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
   def cancel_cart(self, cart_id: str) -> httpx.Response:
-    """POST /carts/{id}/cancel; return the raw response."""
+    """POST /carts/{id}/cancel with an empty JSON object; return response."""
     return self.client.post(
       self.get_shopping_url(f"/carts/{cart_id}/cancel"),
+      json={},
       headers=self.get_headers(),
     )
 
