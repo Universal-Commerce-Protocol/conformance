@@ -252,7 +252,7 @@ class SubLinesHelpersTest(unittest.TestCase):
   """The helpers that find itemized totals, and add their lines up."""
 
   def test_entries_with_lines_are_found_with_their_index(self):
-    """An empty breakdown is one; a null `lines` is none."""
+    """Only non-empty `lines` arrays count as an exercised breakdown."""
     empty = {"type": "fee", "amount": 0, "lines": []}
     totals = [
       {"type": "subtotal", "amount": 4999},
@@ -261,9 +261,7 @@ class SubLinesHelpersTest(unittest.TestCase):
       "not an entry",
       empty,
     ]
-    self.assertEqual(
-      base.itemized_total_entries(totals), [(1, FEES), (4, empty)]
-    )
+    self.assertEqual(base.itemized_total_entries(totals), [(1, FEES)])
 
   def test_lines_that_add_up_are_no_problem(self):
     """The specification's example, negative lines, and no lines for 0."""
@@ -634,8 +632,12 @@ class CreateCheckoutPayloadDestinationTest(unittest.TestCase):
     )
 
   def test_no_field_of_it_is_defaulted_or_renamed(self):
-    """The address decides what the business does; it goes out as it is."""
-    destination = {"address_country": "CA", "postal_code": "H2Y 1C6"}
+    """The address decides what the business does; type stays shipping."""
+    destination = {
+      "address_country": "CA",
+      "postal_code": "H2Y 1C6",
+      "type": "stray_type",
+    }
 
     self.assertEqual(
       self._payload(destination=destination)["fulfillment"]["methods"][0][
@@ -643,6 +645,25 @@ class CreateCheckoutPayloadDestinationTest(unittest.TestCase):
       ],
       [{**destination, "id": "dest_1", "type": "shipping_address"}],
     )
+
+  def test_require_any_trigger_with_no_names_raises(self):
+    """Passing zero trigger names raises ValueError instead of skipping."""
+    test = totals_test.TotalsTest("test_sub_lines_sum_equals_parent_amount")
+    test.fixture_ctx = base.DynamicFixtureContext({})
+    with self.assertRaises(ValueError):
+      test.require_any_trigger()
+
+  def test_empty_default_lines_does_not_skip_trigger_lookup(self):
+    """An empty `lines: []` on default checkout still checks the trigger."""
+    empty_tax = {"type": "tax", "amount": 0, "lines": []}
+    bad_fees = {"type": "fee", "amount": 550, "lines": FEES["lines"]}
+    message = failure(
+      run,
+      LINES_TEST,
+      {"total_lines_item_sku": "shipping_fee_item"},
+      by_item={"item_1": [empty_tax], "shipping_fee_item": [bad_fees]},
+    )
+    self.assertIn("549", message)
 
   def test_without_one_the_default_destination_is_sent_as_before(self):
     """The fixtures' destination, with the fields the helper fills in."""

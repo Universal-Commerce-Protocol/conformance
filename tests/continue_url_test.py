@@ -334,6 +334,27 @@ class ContinueUrlFormatSuiteTest(unittest.TestCase):
           "their statuses (['incomplete', 'ready_for_complete'])",
         )
 
+  def test_loopback_variants_are_recognized_as_local(self):
+    """127.0.0.0/8, trailing-dot localhost, and uncompressed ::1 are local."""
+    for url in (
+      "http://127.0.0.2:8182/c/1",
+      "http://localhost.:8182/c/1",
+      "http://[0:0:0:0:0:0:0:1]:8182/c/1",
+    ):
+      with self.subTest(url=url):
+        self.assertTrue(is_local_http_url(url))
+
+  def test_relative_url_on_buyer_post_is_reported_not_pydantic_error(self):
+    """A relative continue_url on buyer POST fails cleanly without crashing."""
+    message = failure(
+      suite_test(
+        DEPLOYED,
+        continue_url="/relative/{id}",
+        statuses={"ready_for_complete"},
+      )
+    )
+    self.assertIn("one that names a host", message)
+
 
 if __name__ == "__main__":
   unittest.main()

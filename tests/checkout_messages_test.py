@@ -482,6 +482,16 @@ class QuantityRevisionSuiteTest(SkipMixin, unittest.TestCase):
       {"type": "info", "code": "updated", "path": "$.line_items[0]"},
       {"type": "warning", "code": "quantity_adjusted", "content": "Changed"},
       {"type": "warning", "code": "limited", "content": "Not enough stock."},
+      {
+        "type": "info",
+        "code": "increment",
+        "content": (
+          "This item is sold in 0.25 lb increments. "
+          "Your requested 1.37 lb was adjusted to 1.25 lb."
+        ),
+      },
+      {"type": "info", "code": "inventory_limit", "content": "Max reached."},
+      {"type": "warning", "code": "notice", "content": "Too many units."},
     ):
       with self.subTest(explanation=explanation):
         run(
@@ -551,7 +561,7 @@ class QuantityRevisionSuiteTest(SkipMixin, unittest.TestCase):
 
   def test_a_quantity_that_is_no_integer_fails(self):
     """A revision is returned as a line quantity, which is an integer."""
-    for quantity in ("100", 99.5):
+    for quantity in ("100", 99.5, True):
       with self.subTest(quantity=quantity):
         message = failure(
           run,
@@ -565,6 +575,43 @@ class QuantityRevisionSuiteTest(SkipMixin, unittest.TestCase):
           f" {ASKED} units; got {quantity!r}",
           message,
         )
+
+  def test_in_band_rejection_keeping_original_quantity_is_no_revision(self):
+    """HTTP 200 with unchanged quantity=1 and an error skips as not revised."""
+    for error in (
+      {
+        "type": "error",
+        "code": "out_of_stock",
+        "path": "$.line_items[0]",
+        "content": "Out of stock.",
+        "severity": "recoverable",
+      },
+      {
+        "type": "error",
+        "code": "inventory_exceeded",
+        "content": "Only 50 available.",
+        "severity": "recoverable",
+      },
+    ):
+      with self.subTest(code=error["code"]):
+        category, detail = self.skip_of(
+          REVISION_TEST,
+          over_stock_quantity=1,
+          over_stock_messages=[error],
+        )
+        self.assertEqual(category, NOT_EXERCISED)
+        self.assertIn("rejected a quantity", detail)
+
+  def test_preexisting_line_message_does_not_excuse_silent_revision(self):
+    """A baseline allergen disclosure on $.line_items[0] cannot mask silence."""
+    message = failure(
+      run,
+      REVISION_TEST,
+      messages_by_item={"item_1": [ALLERGENS]},
+      over_stock_quantity=100,
+      over_stock_messages=[ALLERGENS],
+    )
+    self.assertIn("returned 100 with no messages[] entry", message)
 
   def test_a_refused_update_is_no_revision(self):
     """A 4xx refuses the quantity; there is nothing revised to explain."""
