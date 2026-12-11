@@ -326,7 +326,7 @@ class OrderTest(ShoppingIntegrationTestBase):
         for li in order_obj.line_items
       ],
       tracking_number="TRACK123",
-      tracking_url=AnyUrl("http://track.me/123"),
+      tracking_url=AnyUrl("https://track.me/123"),
       description="Shipped via FedEx",
     )
 
