@@ -47,12 +47,16 @@ from ucp_sdk.models.schemas.ucp import PlatformSchema
 
 
 def run_main(
-  *argv: str, names: tuple[str, ...] = (), dry_run: bool = True
+  *argv: str,
+  names: tuple[str, ...] = (),
+  dry_run: bool = True,
+  default_input: str | None = None,
 ) -> dict:
   """Run the runner on one trivial test with the discovery fetch failing.
 
   A dry run lists the test and returns before contacting the server; a real
-  run fetches the discovery profile first. Flags and environment variables
+  run fetches the discovery profile first. The test falls back to
+  `default_input` as a vertical's tests do. Flags and environment variables
   are restored afterwards.
 
   Returns:
@@ -67,6 +71,8 @@ def run_main(
     Defined here, not at module level, so that pytest does not collect it
     as a test of its own.
     """
+
+    default_conformance_input = default_input
 
     def test_nothing(self):
       """Pass."""
@@ -612,6 +618,53 @@ class FixturePathsTest(unittest.TestCase):
     self.assertEqual(run["code"], 0, run["output"])
     self.assertEqual(run["fixture_config"], fixture)
     self.assertEqual(run["test_data_dir"], DEFAULT_SHOPPING_FIXTURES)
+
+  def test_runner_gives_every_test_the_default_input(self):
+    """Test that without --conformance_input every test reads the bundled one.
+
+    The shopping tests fall back to it themselves; the core tests do not,
+    and used to read no input at all.
+    """
+    default = f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json"
+    with no_fixture_options():
+      run = run_main(names=("conformance_input",), default_input=default)
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], default)
+
+  def test_runner_gives_a_core_run_no_input(self):
+    """Test that a run without a vertical's tests reads no bundled input.
+
+    --suite=core is for servers without the shopping vertical, so it must
+    not require the flower shop's capabilities.
+    """
+    with no_fixture_options():
+      run = run_main(names=("conformance_input",))
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertIsNone(run["conformance_input"])
+
+  def test_runner_keeps_a_given_input(self):
+    """Test that a --conformance_input given on the command line wins."""
+    given = f"{DEFAULT_SHOPPING_FIXTURES}/test_fixtures.json"
+    with no_fixture_options():
+      run = run_main(
+        f"--conformance_input={given}",
+        names=("conformance_input",),
+        default_input=f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+      )
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], given)
+
+  def test_runner_keeps_an_input_from_the_environment(self):
+    """Test that FLAGS_conformance_input wins over the bundled input."""
+    given = f"{DEFAULT_SHOPPING_FIXTURES}/test_fixtures.json"
+    with no_fixture_options():
+      os.environ["FLAGS_conformance_input"] = given  # noqa: SIM112
+      run = run_main(
+        names=("conformance_input",),
+        default_input=f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+      )
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], given)
 
   def test_runner_stops_on_missing_paths(self):
     """Test that paths that name nothing stop the run before it starts."""
