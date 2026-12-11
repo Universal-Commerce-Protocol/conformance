@@ -18,10 +18,13 @@ from typing import Any
 
 from absl.testing import absltest
 from framework.decorators import (
+  partly,
   requires_capability,
   spec_assert,
 )
 import httpx
+from shopping.base import _is_int
+from shopping.base import error_messages
 from shopping.base import explains
 from shopping.base import get_valid_payment_payload
 from shopping.base import rfc9535_jsonpath_problems
@@ -44,18 +47,67 @@ from ucp_sdk.models.schemas.shopping.types import line_item_update_request
 checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
-def _explains_line(message: Any) -> bool:
+def _new_messages(baseline: Any, after: Any) -> list[dict[str, Any]]:
+  """Return `messages[]` entries newly introduced in `after` vs `baseline`."""
+  after_list = [
+    m for m in (after if isinstance(after, list) else []) if isinstance(m, dict)
+  ]
+  remaining = [
+    m
+    for m in (baseline if isinstance(baseline, list) else [])
+    if isinstance(m, dict)
+  ]
+  added: list[dict[str, Any]] = []
+  for msg in after_list:
+    if msg in remaining:
+      remaining.remove(msg)
+    else:
+      added.append(msg)
+  return added
+
+
+def _explains_line(
+  message: Any, *, asked: int | None = None, quantity: int | None = None
+) -> bool:
   """Return whether a `messages[]` entry speaks of a line or its quantity.
 
   The spec asks for "an explanatory `messages[]` entry" with a revised
-  quantity and fixes neither its type nor its code nor its path, so an
-  entry counts when its `path` points into `line_items`, or when its code
-  or content mentions the quantity or stock.
+  quantity and fixes neither its type, code, nor path. An entry counts
+  when its `path` points into `line_items`, or when its code or content
+  mentions quantity, stock, inventory, availability, limit, adjustment,
+  increment, or quotes the requested or revised quantity.
   """
   if not isinstance(message, dict):
     return False
-  return "line_items" in str(message.get("path") or "") or explains(
-    message, words=("quantity", "stock")
+  path = str(message.get("path") or "")
+  if "line_items" in path:
+    return True
+  words = [
+    "quantity",
+    "stock",
+    "inventory",
+    "available",
+    "availability",
+    "limit",
+    "adjust",
+    "increment",
+  ]
+  if asked is not None:
+    words.append(str(asked))
+  if quantity is not None:
+    words.append(str(quantity))
+  return explains(message, words=tuple(words))
+
+
+def _is_new_pathless_warning(message: dict[str, Any]) -> bool:
+  """Return whether a newly added warning without `path` has non-blank text."""
+  content = message.get("content")
+  return (
+    not message.get("path")
+    and message.get("type") == "warning"
+    and message.get("presentation") != "disclosure"
+    and isinstance(content, str)
+    and bool(content.strip())
   )
 
 
@@ -215,8 +267,17 @@ class ValidationTest(ShoppingIntegrationTestBase):
     )
 
   @spec_assert(
-    "REQ-SHOPPING-CHECKOUT-0010",  # a revision MUST come with a message
-    "REQ-SHOPPING-CHECKOUT-0011",  # MUST NOT silently reinterpret quantity
+    partly(
+      "REQ-SHOPPING-CHECKOUT-0010",  # a revision MUST come with a message
+      "excessive-quantity PUT updates only; POST creation and "
+      "ordering-increment revisions are not checked",
+    ),
+    partly(
+      "REQ-SHOPPING-CHECKOUT-0011",  # MUST NOT silently reinterpret quantity
+      "excessive-quantity PUT updates that change line.quantity only; "
+      "silent pricing/fulfillment reinterpretation, POST creation, and "
+      "ordering-increment requests are not checked",
+    ),
   )
   def test_quantity_revision_is_explained(self) -> None:
     """Test that a revised line quantity comes with a message explaining it.
@@ -224,23 +285,19 @@ class ValidationTest(ShoppingIntegrationTestBase):
     Given an existing checkout session,
     When its line is updated to more units than a store stocks,
     Then a server that answers with another quantity on that line, lower or
-    higher, also returns a `messages[]` entry about the line or its
-    quantity: "A revision MUST be returned as a revised line `quantity`
+    higher, also returns a newly introduced `messages[]` entry explaining
+    the revision: "A revision MUST be returned as a revised line `quantity`
     with an explanatory `messages[]` entry; the Business MUST NOT silently
     reinterpret the requested quantity" (checkout/index.md, Quantity and
     sale basis).
 
-    The paragraph speaks of a quantity that is off the item's ordering
-    increment, and lets the business "also revise a quantity for its own
-    reasons (for example, limited stock)". Stock is the reason this test
-    can give any server. The spec fixes neither the type nor the code of
-    the message, so any entry counts that points into `line_items`, or
-    whose code or content mentions the quantity or stock.
-
-    A server that refuses the request, or keeps the quantity it was asked
-    for, has revised nothing, and the test is skipped.
+    A server that refuses the request (HTTP non-2xx or an in-band `error`
+    keeping the initial quantity), or keeps the quantity it was asked for,
+    has revised nothing, and the test is skipped.
     """
-    checkout_obj = checkout.Checkout(**self.create_checkout_session())
+    initial = self.create_checkout_session()
+    baseline_messages = initial.get("messages")
+    checkout_obj = checkout.Checkout(**initial)
     asked_line = checkout_obj.line_items[0]
     asked = self._EXCESSIVE_QUANTITY
     response = self._request_line_quantity(checkout_obj, asked)
@@ -273,9 +330,8 @@ class ValidationTest(ShoppingIntegrationTestBase):
         "the item, so it shows no revised quantity to explain"
       )
     quantity = same[0].get("quantity")
-    self.assertIsInstance(
-      quantity,
-      int,
+    self.assertTrue(
+      _is_int(quantity),
       f"Expected the line's quantity as an integer after asking for {asked}"
       f" units; got {quantity!r} in {same[0]!r}",
     )
@@ -284,16 +340,26 @@ class ValidationTest(ShoppingIntegrationTestBase):
         f"the server kept the quantity of {asked} it was asked for, so it "
         "made no revision to explain"
       )
+    if quantity == asked_line.quantity and error_messages(data):
+      self.skip_not_exercised(
+        f"the server rejected a quantity of {asked} in-band with an error "
+        f"while keeping the original quantity ({quantity}), so it made no "
+        "revision to explain"
+      )
     messages = data.get("messages")
+    added = _new_messages(baseline_messages, messages)
     self.assertTrue(
-      isinstance(messages, list) and any(map(_explains_line, messages)),
+      any(
+        _explains_line(m, asked=asked, quantity=quantity)
+        or _is_new_pathless_warning(m)
+        for m in added
+      ),
       f"The server was asked for {asked} units of line {asked_line.id!r} and"
       f" returned {quantity} with no messages[] entry that explains it. A"
       " revision MUST come with an explanatory message, and a business MUST"
       " NOT silently reinterpret the requested quantity (checkout/index.md,"
-      " Quantity and sale basis). Expected an entry whose path points into"
-      " line_items, or whose code or content mentions the quantity or"
-      f" stock; got messages: {messages!r}",
+      f" Quantity and sale basis); got messages: {messages!r}"
+      f" (new messages: {added!r})",
     )
 
   @spec_assert(

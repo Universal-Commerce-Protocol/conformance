@@ -62,7 +62,10 @@ a disclosure need not be about a policy, and a response does not say which
 kind it carries: an allergen declaration renders none, while the notice on a
 final-sale item renders its return policy and takes the policy's `type` for
 its `code`. Declare the same SKU for both when the item's disclosure does
-render a policy.
+render a policy. Both disclosure tests call Create Checkout with no buyer,
+destination, or `context`, so the declared SKU must emit its disclosure
+unconditionally on bare creation (rather than gating it on a shipping
+address, such as jurisdiction-specific notices).
 
 A known customer's `headers` are the credentials that make a request
 user-authenticated for that buyer: an object of header names and values,

@@ -759,24 +759,16 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     statuses = []
     checked = 0
     unchecked = []
-    for label, arguments in (
-      (
-        "a checkout without a fulfillment selection",
-        {"select_fulfillment": False},
-      ),
-      (
-        "a checkout with a buyer and a fulfillment option",
-        {"buyer": self.DEFAULT_BUYER},
-      ),
-    ):
-      # Each URL is judged before the next checkout is made: selecting a
-      # fulfillment option goes through the SDK's model, which would refuse
-      # a relative URL before this test could report it.
-      body = self.create_checkout_session(**arguments)
-      statuses.append(body.get("status"))
+
+    def judge_url(
+      label: str, body: dict, *, record_status: bool = True
+    ) -> None:
+      nonlocal checked
+      if record_status:
+        statuses.append(body.get("status"))
       url = body.get("continue_url")
       if url is None:
-        continue
+        return
       checked += 1
       where = f"the continue_url of {label}"
       self.assert_no_problems(
@@ -787,6 +779,28 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       if absolute_https_url_problems(url, where=where):
         # Let through for being plain HTTP on this machine, and only that.
         unchecked.append(url)
+
+    # Bare checkout without a fulfillment selection (raw response, no SDK).
+    judge_url(
+      "a checkout without a fulfillment selection",
+      self.create_checkout_session(select_fulfillment=False),
+    )
+
+    # Checkout with buyer and fulfillment: inspect the raw POST response first
+    # so a malformed continue_url is reported by absolute_https_url_problems
+    # instead of raising an unhandled Pydantic ValidationError inside
+    # ensure_fulfillment_ready.
+    request = self.create_checkout_payload(buyer=self.DEFAULT_BUYER)
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=request.model_dump(mode="json", by_alias=True, exclude_none=True),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response, [200, 201])
+    created = response.json()
+    judge_url("a checkout with a buyer (created)", created, record_status=False)
+    ready = self.ensure_fulfillment_ready(created["id"])
+    judge_url("a checkout with a buyer and a fulfillment option", ready)
     if not checked:
       self.skip_not_exercised(
         "neither checkout carries a continue_url, which is optional in "

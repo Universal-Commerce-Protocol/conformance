@@ -16,6 +16,7 @@
 
 import contextlib
 import functools
+import ipaddress
 import json
 import logging
 import os
@@ -187,8 +188,13 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
 def is_local_url(url: str) -> bool:
   """Return whether a URL is on this machine, so it can reach localhost."""
-  host = urlsplit(url).hostname or ""
-  return host in _LOCAL_HOSTS or host.endswith(".localhost")
+  host = (urlsplit(url).hostname or "").rstrip(".")
+  if host in _LOCAL_HOSTS or host.endswith(".localhost"):
+    return True
+  try:
+    return ipaddress.ip_address(host).is_loopback
+  except ValueError:
+    return False
 
 
 def is_local_http_url(url: str) -> bool:
@@ -672,7 +678,8 @@ class BaseIntegrationTest(absltest.TestCase):
     arrangement. What it then cannot show, such as an `https://` URL built
     from its own address, is a limit of the environment, not its failure.
     """
-    return is_local_http_url(self.base_url)
+    base_url = getattr(self, "base_url", None)
+    return isinstance(base_url, str) and is_local_http_url(base_url)
 
   def skip_unless_webhooks_reachable(self) -> None:
     """Skip if the server can't reach the mock webhook server.

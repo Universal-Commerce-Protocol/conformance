@@ -404,6 +404,19 @@ class QueryTest(unittest.TestCase):
       with self.subTest(query=query):
         self.assertFalse(jsonpath.parse(query).singular)
 
+  def test_dot_segment_error_does_not_suggest_bracket(self):
+    """Single-dot errors say member name or '*', while '..' includes '['."""
+    with self.assertRaises(jsonpath.JsonPathError) as single:
+      jsonpath.parse("$.[0]")
+    self.assertIn("expected a member name or '*'", str(single.exception))
+    self.assertNotIn("'['", str(single.exception))
+
+    with self.assertRaises(jsonpath.JsonPathError) as descendant:
+      jsonpath.parse("$..!")
+    self.assertIn(
+      "expected a member name, '*' or '['", str(descendant.exception)
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -153,7 +153,9 @@ class TotalsTest(ShoppingIntegrationTestBase):
     self.assert_response_status(response, [200, 201])
     created = response.json()
     self.assert_no_problems(problems_of(created.get("totals")), about)
-    ready = self.ensure_fulfillment_ready(created["id"])
+    ready = self.ensure_fulfillment_ready(
+      created["id"], destination=payload.get("destination")
+    )
     self.assert_no_problems(problems_of(ready.get("totals")), about)
     return any(entries_of(body.get("totals")) for body in (created, ready))
 

@@ -169,7 +169,7 @@ def _segments(text: str, pos: int) -> tuple[int, bool, str | None]:
       elif text.startswith("*", start + 2):
         pos = start + 3
       else:
-        pos, _ = _member_name_shorthand(text, start + 2)
+        pos, _ = _member_name_shorthand(text, start + 2, allow_bracket=True)
     elif text.startswith(".", start):
       tight = True
       if text.startswith("*", start + 1):
@@ -187,11 +187,16 @@ def _segments(text: str, pos: int) -> tuple[int, bool, str | None]:
     singular = singular and tight and selection[0] in ("name", "index")
 
 
-def _member_name_shorthand(text: str, pos: int) -> tuple[int, str]:
+def _member_name_shorthand(
+  text: str, pos: int, *, allow_bracket: bool = False
+) -> tuple[int, str]:
   """Read `member-name-shorthand`, the name after a dot."""
   name = _NAME_RE.match(text, pos)
   if name is None:
-    raise JsonPathError(f"expected a member name, '*' or '[' at offset {pos}")
+    expected = (
+      "a member name, '*' or '['" if allow_bracket else "a member name or '*'"
+    )
+    raise JsonPathError(f"expected {expected} at offset {pos}")
   return name.end(), name.group()
 
 
@@ -330,8 +335,11 @@ def _logical_expr(text: str, pos: int) -> tuple[int, str]:
 
   """
   pos, kind = _basic_expr(text, pos)
-  while text.startswith(("&&", "||"), _blank(text, pos)):
-    pos, _ = _basic_expr(text, _blank(text, _blank(text, pos) + 2))
+  while True:
+    after = _blank(text, pos)
+    if not text.startswith(("&&", "||"), after):
+      break
+    pos, _ = _basic_expr(text, _blank(text, after + 2))
     kind = "expression"
   return pos, kind
 

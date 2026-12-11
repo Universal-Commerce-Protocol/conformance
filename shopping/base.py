@@ -182,16 +182,20 @@ def unknown_total_type_problems(
 
 
 def itemized_total_entries(totals: Any) -> list[tuple[int, dict[str, Any]]]:
-  """Return the `totals[]` entries that carry a `lines` breakdown.
+  """Return the `totals[]` entries that carry a non-empty `lines` breakdown.
 
-  Each comes with its index in `totals[]`.
+  Each comes with its index in `totals[]`. An empty `"lines": []` on a
+  zero-amount total does not count as exercising a breakdown (while
+  `total_sub_lines_problems` still validates all non-`None` `lines`).
   """
   if not isinstance(totals, list):
     return []
   return [
     (index, entry)
     for index, entry in enumerate(totals)
-    if isinstance(entry, dict) and entry.get("lines") is not None
+    if isinstance(entry, dict)
+    and isinstance(entry.get("lines"), list)
+    and len(entry["lines"]) > 0
   ]
 
 
@@ -208,8 +212,12 @@ def total_sub_lines_problems(
   Totals without a breakdown have nothing to report: a caller that expects
   one looks for it with `itemized_total_entries`.
   """
+  if not isinstance(totals, list):
+    return []
   problems = []
-  for index, entry in itemized_total_entries(totals):
+  for index, entry in enumerate(totals):
+    if not isinstance(entry, dict) or entry.get("lines") is None:
+      continue
     lines = entry["lines"]
     amounts = [entry.get("amount")]
     if isinstance(lines, list):
@@ -1265,6 +1273,8 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       The first declared key and its value, as its getter reads it.
 
     """
+    if not names:
+      raise ValueError("require_any_trigger requires at least one trigger name")
     declared = {name: self.fixture_ctx.trigger(name) for name in names}
     for name, value in declared.items():
       if value is not None:
@@ -1465,7 +1475,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
           {
             "type": "shipping",
             "destinations": [
-              {"type": "shipping_address", **destination, "id": "dest_1"}
+              {**destination, "id": "dest_1", "type": "shipping_address"}
             ],
             "selected_destination_id": "dest_1",
           }
@@ -1778,7 +1788,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
   def ensure_fulfillment_ready(
-    self, checkout_id: str, context: Any | None = None
+    self,
+    checkout_id: str,
+    context: Any | None = None,
+    destination: dict[str, Any] | None = None,
   ) -> Any:
     """Ensure a fulfillment option is selected for the checkout.
 
@@ -1790,6 +1803,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         `context` back, and without this the updates below would rebuild
         their bodies from a response that does not carry it and would
         silently rescind it.
+      destination: Optional destination address to send if the checkout has no
+        destinations yet (preserves a fixture-declared destination instead of
+        falling back to the default test address).
 
     """
     response = self.client.get(
@@ -1820,16 +1836,23 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
     if not has_destinations:
-      destination = self.fixture_ctx.get_test_destination()
-      address = {
-        "id": "dest_default",
-        "type": "shipping_address",
-        "street_address": destination["street_address"],
-        "address_locality": destination["address_locality"],
-        "address_region": destination["address_region"],
-        "postal_code": destination["postal_code"],
-        "address_country": destination["address_country"],
-      }
+      if destination is not None:
+        address = {
+          **destination,
+          "id": "dest_default",
+          "type": "shipping_address",
+        }
+      else:
+        default_dest = self.fixture_ctx.get_test_destination()
+        address = {
+          "id": "dest_default",
+          "type": "shipping_address",
+          "street_address": default_dest["street_address"],
+          "address_locality": default_dest["address_locality"],
+          "address_region": default_dest["address_region"],
+          "postal_code": default_dest["postal_code"],
+          "address_country": default_dest["address_country"],
+        }
       methods = (checkout_data.get("fulfillment") or {}).get("methods") or [{}]
       method = methods[0]
       method_payload = {
