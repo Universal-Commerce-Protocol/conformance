@@ -63,6 +63,30 @@ import uuid
 _FULFILLMENT_CAPABILITY = "dev.ucp.shopping.fulfillment"
 
 
+def _normalize(text: str) -> str:
+  """Casefold text and collapse whitespace, for comparing labels."""
+  return " ".join(text.split()).casefold()
+
+
+def _total_texts(option: dict) -> set[str]:
+  """Return the ways an option's total may be written as text.
+
+  Amounts are integers in the currency's minor units. A description that
+  repeats the total could write the minor-unit integer ("599") or the
+  major-unit amount with two decimals ("5.99"), so both are returned.
+  """
+  texts = set()
+  for total in option.get("totals") or []:
+    if not isinstance(total, dict) or total.get("type") != "total":
+      continue
+    amount = total.get("amount")
+    if isinstance(amount, bool) or not isinstance(amount, int):
+      continue
+    texts.add(str(amount))
+    texts.add(f"{amount / 100:.2f}")
+  return texts
+
+
 def _methods(response_json: dict) -> list[dict]:
   """Return the fulfillment ``methods[]`` from a raw checkout response.
 
@@ -159,6 +183,63 @@ class FulfillmentStructureTest(ShoppingIntegrationTestBase):
         )
 
     if groups_with_options == 0:
+      self.skip_no_trigger(
+        "a shipping_locations.domestic_destination the server generates "
+        "fulfillment options for"
+      )
+
+  @spec_assert(
+    "REQ-SHOPPING-FULFILLMENT-0021",  # description MUST NOT repeat title/total
+  )
+  def test_option_descriptions_do_not_repeat_title_or_total(self) -> None:
+    """FUL: ``options[].description`` adds to the title and total.
+
+    Given a checkout whose business has generated fulfillment options,
+    When an option carries a ``description``,
+    Then the description is not just the option's ``title`` again, and not
+    just its total, compared without regard to case, surrounding
+    whitespace, or repeated spaces (fulfillment.md, ``options[].description``:
+    "MUST NOT repeat `title` or `total`").
+
+    Only a description that is nothing but the title or the total is
+    treated as a repeat. A description that mentions the title and adds
+    detail, such as a delivery window, is supplementary context and passes.
+    Options without a description have nothing to check.
+    """
+    response_json = self._checkout_with_options()
+
+    options_seen = 0
+    for method in _methods(response_json):
+      for group in method.get("groups") or []:
+        for opt in group.get("options") or []:
+          options_seen += 1
+          description = opt.get("description")
+          if not isinstance(description, str):
+            continue
+          normalized = _normalize(description)
+          if not normalized:
+            continue
+          title = opt.get("title")
+          if isinstance(title, str):
+            self.assertNotEqual(
+              normalized,
+              _normalize(title),
+              msg=(
+                f"Option {opt.get('id')!r} description repeats its title:"
+                f" {description!r}"
+              ),
+            )
+          for total in _total_texts(opt):
+            self.assertNotEqual(
+              normalized,
+              total,
+              msg=(
+                f"Option {opt.get('id')!r} description repeats its total:"
+                f" {description!r}"
+              ),
+            )
+
+    if options_seen == 0:
       self.skip_no_trigger(
         "a shipping_locations.domestic_destination the server generates "
         "fulfillment options for"
