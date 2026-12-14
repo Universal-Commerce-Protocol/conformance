@@ -153,6 +153,7 @@ class Business:
     lookup_status: int = 200,
     sells: bool = True,
     checkout_status: int = 201,
+    checkout_raw_response: httpx.Response | None = None,
     echoes_unit_price: bool = True,
     line_unit_price_override: Any = None,
     prepend_bonus_line: bool = False,
@@ -191,6 +192,7 @@ class Business:
         answers with an error response and no line.
       echoes_unit_price: Whether a checkout line carries `item.unit_price`.
       checkout_status: HTTP status returned by `POST /checkout-sessions`.
+      checkout_raw_response: Explicit response returned by Create Checkout.
       line_unit_price_override: Explicit `item.unit_price` on the checkout line.
       prepend_bonus_line: Prepend an unrelated line before the requested item.
       line_unit: The unit that line's `unit_price` is quoted per.
@@ -213,6 +215,7 @@ class Business:
     self.lookup_status = lookup_status
     self.sells = sells
     self.checkout_status = checkout_status
+    self.checkout_raw_response = checkout_raw_response
     self.echoes_unit_price = echoes_unit_price
     self.line_unit_price_override = line_unit_price_override
     self.prepend_bonus_line = prepend_bonus_line
@@ -523,6 +526,8 @@ class Business:
   # -- checkout -------------------------------------------------------------
 
   def _create_checkout(self, body: dict[str, Any]) -> httpx.Response:
+    if self.checkout_raw_response is not None:
+      return self.checkout_raw_response
     if self.checkout_status != 201:
       return httpx.Response(
         self.checkout_status,
@@ -1070,6 +1075,10 @@ class TriggersTest(CatalogCase):
     for case, method in (
       (catalog_test.CatalogLookupTest, "test_variant_unit_price_invariants"),
       (
+        catalog_test.CatalogSearchTest,
+        "test_search_variant_unit_price_invariants",
+      ),
+      (
         catalog_test.CatalogLineItemTest,
         "test_line_item_echoes_unit_price_when_pricing_basis_differs",
       ),
@@ -1266,7 +1275,7 @@ class LookupTestsTest(CatalogCase):
       (self.BY_ID, "catalog_variant"),
       (self.ONCE, "catalog_variant"),
       (self.SELECTED, "catalog_product_with_options"),
-      (self.UNIT_PRICE, "catalog_unit_price_item_sku or unit_price_item_sku"),
+      (self.UNIT_PRICE, "catalog_unit_price_item_sku"),
     ):
       with self.subTest(test=method):
         self.assertEqual(
@@ -1402,7 +1411,7 @@ class LookupTestsTest(CatalogCase):
     self.assertIn("MUST reflect the selections sent", message)
 
   def test_a_unit_price_that_follows_the_rules_passes(self) -> None:
-    """Catalog and fallback unit-price triggers both pass when valid."""
+    """Catalog unit-price trigger passes when valid, without falling back."""
     business = Business()
     self.lookup_test(self.UNIT_PRICE, business, CATALOG_PRICED)()
     self.assertEqual(
@@ -1417,12 +1426,16 @@ class LookupTestsTest(CatalogCase):
     for fixtures in (
       {"catalog_unit_price_item_sku": CABLE},
       {"catalog_unit_price_item_sku": SPOOL_SKU},
-      {"unit_price_item_sku": SPOOL},
     ):
       with self.subTest(fixtures=fixtures):
         business = Business()
         self.lookup_test(self.UNIT_PRICE, business, fixtures)()
         self.assertEqual(business.bodies("/catalog/product"), [{"id": SPOOL}])
+    # Catch-weight unit_price_item_sku alone does not trigger lookup invariants.
+    self.assertEqual(
+      self.skip_of(self.lookup_test(self.UNIT_PRICE, Business(), PRICED)),
+      (NO_TRIGGER, "catalog_unit_price_item_sku"),
+    )
     # Get product may leave the unit price out: a variant MAY carry none.
     self.lookup_test(
       self.UNIT_PRICE, Business(detail_unit_price=None), CATALOG_PRICED
@@ -1506,9 +1519,20 @@ class LineItemTestTest(CatalogCase):
         self.line_test(business, PRICED)()
         (created,) = business.bodies("/checkout-sessions")
         self.assertEqual(created["line_items"][0]["item"], {"id": APPLES})
+        self.assertNotIn("fulfillment", created)
         self.assertEqual(
           business.bodies("/catalog/lookup"), [{"ids": [APPLES]}]
         )
+
+  def test_malformed_checkout_json_fails_cleanly(self) -> None:
+    """A non-JSON or non-object 200/201 checkout response fails cleanly."""
+    for label, response, expected in (
+      ("non-JSON", httpx.Response(201, text="not json"), "non-JSON body"),
+      ("non-object", httpx.Response(201, json=["bad"]), "non-object JSON body"),
+    ):
+      with self.subTest(response=label):
+        business = Business(checkout_raw_response=response)
+        self.assertIn(expected, failure(self.line_test(business, PRICED)))
 
   def test_a_line_without_the_unit_price_fails(self) -> None:
     """The item is declared as priced on another basis: the line must say so."""

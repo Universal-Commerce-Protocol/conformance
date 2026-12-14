@@ -346,6 +346,14 @@ class TriggerTest(unittest.TestCase):
           {"id": "prod_runner", "selected": [{"name": "Color", "label": 3}]},
           {
             "id": "prod_runner",
+            "selected": [{"name": "Color", "label": "Blue", "id": "  "}],
+          },
+          {
+            "id": "prod_runner",
+            "selected": [{"name": "Color", "label": "Blue", "id": 123}],
+          },
+          {
+            "id": "prod_runner",
             "selected": [blue, {"name": "Color", "label": "Red"}],
           },
         ),

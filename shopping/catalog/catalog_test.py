@@ -863,21 +863,16 @@ class CatalogLookupTest(CatalogTestBase):
     both measures use one unit, and the amount is the formula's result
     rounded once, with no conversion on the way (see `unit_price_problems`).
     The server names an item whose variant carries `unit_price` under
-    `unit_price_item_sku`. A variant MAY carry none, so an item without one
-    gives nothing to check and the test skips. The variant is read from
-    lookup and again from get product, by its own ID.
+    `catalog_unit_price_item_sku`. A variant MAY carry none, so an item
+    without one gives nothing to check and the test skips. The variant is
+    read from lookup and again from get product, by its own ID.
     """
-    item_id = self.fixture_ctx.trigger("catalog_unit_price_item_sku")
-    key = "catalog_unit_price_item_sku"
-    if item_id is None:
-      item_id = self.fixture_ctx.trigger("unit_price_item_sku")
-      key = "unit_price_item_sku"
-    if item_id is None:
-      self.skip_no_trigger("catalog_unit_price_item_sku or unit_price_item_sku")
+    item_id = self.require_trigger("catalog_unit_price_item_sku")
     variant = resolved_variant(self.lookup([item_id]), item_id)
     if variant is None or variant.get("unit_price") is None:
       self.skip_no_trigger(
-        f"{key} naming an item whose catalog variant carries unit_price"
+        "catalog_unit_price_item_sku naming an item whose catalog variant "
+        "carries unit_price"
       )
     variant_id = variant.get("id")
     problems = unit_price_problems(
@@ -923,7 +918,9 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
     that gives none leaves only the line to check.
     """
     item_id = self.require_trigger("unit_price_item_sku")
-    request = self.create_checkout_payload(item_id=item_id)
+    request = self.create_checkout_payload(
+      item_id=item_id, include_fulfillment=False
+    )
     response = self.client.post(
       self.get_shopping_url("/checkout-sessions"),
       json=request.model_dump(mode="json", by_alias=True, exclude_none=True),
@@ -935,7 +932,18 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
         f"Create Checkout returned HTTP {response.status_code} for {item_id!r}"
       )
     self.assert_response_status(response, [200, 201])
-    checkout = response.json()
+    try:
+      checkout = response.json()
+    except ValueError:
+      self.fail(
+        "Create Checkout returned a non-JSON body with HTTP "
+        f"{response.status_code}: {response.text!r}"
+      )
+    self.assertIsInstance(
+      checkout,
+      dict,
+      f"Create Checkout returned a non-object JSON body: {checkout!r}",
+    )
     lines = checkout.get("line_items")
     line = None
     if isinstance(lines, list) and lines:
