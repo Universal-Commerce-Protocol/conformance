@@ -14,17 +14,21 @@
 
 """Unit tests for reading an in-band refusal as a refusal, not a checkout.
 
-A business may refuse a create or an update with HTTP 200 and an Error
-Response: `ucp.status: "error"`, `messages[]` and no resource. The suite's
-create and update helpers returned that body as the checkout, so three tests
-that check a value is absent passed when the business refused the very call
-they test:
+A business may refuse a call with HTTP 200 and an Error Response:
+`ucp.status: "error"`, `messages[]` and no resource. The suite read that body
+as the checkout, so four tests that check a value is absent passed when the
+business refused the very call they test:
 
 * DiscountTest.test_unknown_discount_code: the update with an unknown code;
 * DiscountSemanticsTest.test_empty_codes_removes_discount: the update that
   clears the codes;
 * CheckoutFieldOwnershipTest, the omit-members create test: the create
-  that carries the omit-only members.
+  that carries the omit-only members;
+* CheckoutFieldOwnershipTest, the omit-members persistence test: the GET
+  that reads the created checkout back.
+
+A 200 or 201 body that is not JSON at all fails the same way, as an assertion
+and not as a decoding error.
 
 Each runs here against the scripted store, which refuses that one call
 in-band and answers every other call as before. No server is needed.
@@ -51,30 +55,48 @@ OMIT_MEMBERS_TEST = (
   field_ownership_test.CheckoutFieldOwnershipTest,
   "test_create_does_not_adopt_caller_supplied_omit_members",
 )
+GET_TEST = (
+  field_ownership_test.CheckoutFieldOwnershipTest,
+  "test_create_does_not_persist_caller_supplied_omit_members",
+)
 
 
-def _unknown_code(store: StrictStore, checkout: Any, body: dict) -> bool:
+def _unknown_code(
+  store: StrictStore, operation: str, checkout: Any, body: dict
+) -> bool:
   """Refuse an update that submits a code the store does not take."""
-  if checkout is None:
+  if operation != "update":
     return False
   codes = (body.get("discounts") or {}).get("codes") or []
   known = {code.upper() for code in store.discount_codes or {}}
   return any(code.upper() not in known for code in codes)
 
 
-def _clearing(store: StrictStore, checkout: Any, body: dict) -> bool:
+def _clearing(
+  store: StrictStore, operation: str, checkout: Any, body: dict
+) -> bool:
   """Refuse an update that clears the codes the checkout carries."""
   del store
-  if checkout is None:
+  if operation != "update":
     return False
   had = (checkout.get("discounts") or {}).get("codes")
   return bool(had) and (body.get("discounts") or {}).get("codes") == []
 
 
-def _omit_members(store: StrictStore, checkout: Any, body: dict) -> bool:
+def _omit_members(
+  store: StrictStore, operation: str, checkout: Any, body: dict
+) -> bool:
   """Refuse a create that carries a member no request may carry."""
-  del store
-  return checkout is None and "order" in body
+  del store, checkout
+  return operation == "create" and "order" in body
+
+
+def _get_refused(
+  store: StrictStore, operation: str, checkout: Any, body: dict
+) -> bool:
+  """Refuse a read of the checkout."""
+  del store, checkout, body
+  return operation == "get"
 
 
 class RefusingStore(StrictStore):
@@ -82,12 +104,13 @@ class RefusingStore(StrictStore):
 
   def __init__(
     self,
-    refuses: Callable[[StrictStore, Any, dict], bool],
+    refuses: Callable[[StrictStore, str, Any, dict], bool],
     **options: Any,
   ) -> None:
-    """Refuse a call when `refuses(store, checkout, body)` is true.
+    """Refuse a call when `refuses(store, operation, checkout, body)` is true.
 
-    `checkout` is None for a create and the stored checkout for an update.
+    `operation` is "create", "update" or "get". `checkout` is None for a
+    create and the stored checkout otherwise; `body` is empty for a get.
     """
     super().__init__(**options)
     self.refuses = refuses
@@ -100,21 +123,26 @@ class RefusingStore(StrictStore):
     )
 
   def _create(self, body: dict[str, Any]) -> httpx.Response:
-    if self.refuses(self, None, body):
+    if self.refuses(self, "create", None, body):
       return self._refusal()
     return super()._create(body)
 
   def _update(
     self, checkout: dict[str, Any], body: dict[str, Any]
   ) -> httpx.Response:
-    if self.refuses(self, checkout, body):
+    if self.refuses(self, "update", checkout, body):
       return self._refusal()
     return super()._update(checkout, body)
+
+  def _get(self, checkout: dict[str, Any]) -> httpx.Response:
+    if self.refuses(self, "get", checkout, {}):
+      return self._refusal()
+    return super()._get(checkout)
 
 
 def run(
   suite_test: tuple[type, str],
-  refuses: Callable[[StrictStore, Any, dict], bool],
+  refuses: Callable[[StrictStore, str, Any, dict], bool],
   store: RefusingStore | None = None,
 ) -> RefusingStore:
   """Run a suite test against a store that refuses the call `refuses` names."""
@@ -127,8 +155,10 @@ def run(
   return store
 
 
-def _never(store: StrictStore, checkout: Any, body: dict) -> bool:
-  del store, checkout, body
+def _never(
+  store: StrictStore, operation: str, checkout: Any, body: dict
+) -> bool:
+  del store, operation, checkout, body
   return False
 
 
@@ -136,6 +166,7 @@ CASES = (
   (UNKNOWN_CODE_TEST, _unknown_code, "Update Checkout"),
   (CLEARING_TEST, _clearing, "Update Checkout"),
   (OMIT_MEMBERS_TEST, _omit_members, "Create Checkout"),
+  (GET_TEST, _get_refused, "Get Checkout"),
 )
 
 
@@ -186,16 +217,16 @@ class RefusalProblemTest(unittest.TestCase):
   def test_a_body_that_is_not_an_object_is_named(self):
     """A list or a string is reported as it is."""
     self.assertIn(
-      "returned no JSON object",
+      "Create Checkout answered HTTP 200 with no JSON object: ['chk_1']",
       base.refusal_problem(["chk_1"], "Create Checkout"),
     )
 
 
 class InBandRefusalTest(unittest.TestCase):
-  """The three tests fail a business that refuses the call they test."""
+  """The four tests fail a business that refuses the call they test."""
 
   def test_they_pass_a_store_that_accepts_the_call(self):
-    """The control: a store that refuses nothing passes all three."""
+    """The control: a store that refuses nothing passes all four."""
     for suite_test, _, _ in CASES:
       with self.subTest(test=suite_test[1]):
         store = run(suite_test, _never)
@@ -216,8 +247,103 @@ class InBandRefusalTest(unittest.TestCase):
         self.assertIn(
           "invalid_parameter at $: The request was refused", message
         )
-        # The store refused the call under test and answered every other.
+        # One call was refused; the message above names which.
         self.assertEqual(store.refused, 1)
+
+  def test_the_get_that_prepares_a_checkout_is_read_as_a_refusal_too(self):
+    """create_checkout_session reads the checkout back to select fulfillment.
+
+    A store that refuses that GET fails the test with the business's words,
+    not with a validation error from a body that is no checkout.
+    """
+    store = RefusingStore(_get_refused, discount_codes={CODE: 500})
+
+    message = failure(run, UNKNOWN_CODE_TEST, _get_refused, store)
+
+    self.assertIn(
+      "Get Checkout answered HTTP 200 with an Error Response", message
+    )
+    self.assertEqual(store.refused, 1)
+
+  def test_the_get_fails_a_store_that_answers_not_found_in_band(self):
+    """The GET answers HTTP 200 and `not_found`, as for a missing id.
+
+    Every omit member is absent from such a body, so a test that only
+    checks they are absent would pass on it.
+    """
+    case, method = GET_TEST
+
+    class MissingStore(StrictStore):
+      def _get(self, checkout: dict[str, Any]) -> httpx.Response:
+        return self._not_found(checkout["id"])
+
+    test = wired(case, method, MissingStore())
+
+    message = failure(getattr(test, method))
+
+    self.assertIn(
+      "Get Checkout answered HTTP 200 with an Error Response", message
+    )
+    self.assertIn("not_found: Checkout", message)
+
+
+class NonJsonBodyTest(unittest.TestCase):
+  """A 200 or 201 body that is not JSON fails the test as an assertion."""
+
+  def _test(self) -> base.ShoppingIntegrationTestBase:
+    case, method = GET_TEST
+    return wired(case, method, StrictStore())
+
+  def test_a_body_that_is_not_json_is_a_failure_not_a_decoding_error(self):
+    """The 200 and the 201 the helpers accept, with a page and with nothing."""
+    for status in (200, 201):
+      for text in ("<html>Bad Gateway</html>", ""):
+        with self.subTest(status=status, text=text):
+          response = httpx.Response(status, text=text)
+
+          message = failure(
+            self._test().checkout_from, response, "Get Checkout"
+          )
+
+          self.assertEqual(
+            message,
+            f"Get Checkout answered HTTP {status} with no JSON object: "
+            f"{text!r}",
+          )
+
+  def test_the_body_is_quoted_up_to_500_characters(self):
+    """A long page does not flood the report."""
+    response = httpx.Response(200, text="x" * 2000)
+
+    message = failure(self._test().checkout_from, response, "Get Checkout")
+
+    self.assertEqual(len(message.split(": ", 1)[1]), 500)
+
+  def test_a_json_body_that_is_no_object_is_quoted_up_to_500_characters(self):
+    """The same limit holds for valid JSON that is not an object."""
+    response = httpx.Response(200, json=["x" * 2000])
+
+    message = failure(self._test().checkout_from, response, "Get Checkout")
+
+    self.assertEqual(len(message.split(": ", 1)[1]), 500)
+
+  def test_the_get_fails_a_store_that_answers_with_a_page(self):
+    """End to end: the GET behind the persistence test answers with a page."""
+    case, method = GET_TEST
+
+    class PageStore(StrictStore):
+      def _get(self, checkout: dict[str, Any]) -> httpx.Response:
+        return httpx.Response(200, text="<html>Bad Gateway</html>")
+
+    test = wired(case, method, PageStore())
+
+    message = failure(getattr(test, method))
+
+    self.assertIn(
+      "Get Checkout answered HTTP 200 with no JSON object: "
+      "'<html>Bad Gateway</html>'",
+      message,
+    )
 
 
 if __name__ == "__main__":

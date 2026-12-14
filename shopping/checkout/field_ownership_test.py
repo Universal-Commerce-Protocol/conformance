@@ -155,7 +155,7 @@ class CheckoutFieldOwnershipTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
     self.assert_response_status(response, 200)
-    stored = response.json()
+    stored = self.checkout_from(response, "Get Checkout")
     self._assert_caller_values_absent(stored, "the stored checkout")
 
   @no_rule(

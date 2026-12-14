@@ -845,16 +845,21 @@ def completion_problem(body: Any) -> str | None:
 
 
 def refusal_problem(body: Any, operation: str, status: int = 200) -> str | None:
-  """Say why an HTTP 200 answer to `operation` is not a checkout, or None.
+  """Say why a 200 or 201 answer to `operation` is not a checkout, or None.
 
-  A business may refuse a create or an update in-band: HTTP 200 with an
-  Error Response, `ucp.status: "error"` and no resource (checkout/index.md:
-  "no resource is included in the response body"). A test that reads the
-  answer as the checkout would then find nothing where it looks for a
-  value, and a test that checks a value is absent would pass.
+  A business may refuse a create, an update or a read in-band: HTTP 200
+  with an Error Response, `ucp.status: "error"` and no resource
+  (checkout/index.md: "no resource is included in the response body"). A test
+  that reads the answer as the checkout would then find nothing where it looks
+  for a value, and a test that checks a value is absent would pass. A body
+  that is not a JSON object, such as a page from a proxy, is no checkout
+  either; it is quoted up to 500 characters.
   """
   if not isinstance(body, dict):
-    return f"{operation} returned no JSON object: {body!r}"
+    return (
+      f"{operation} answered HTTP {status} with no JSON object:"
+      f" {repr(body)[:500]}"
+    )
   if body.get("id") and (body.get("ucp") or {}).get("status") != "error":
     return None
   return (
@@ -1254,7 +1259,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
 
     See `refusal_problem`: an in-band Error Response is not the checkout.
     """
-    body = response.json()
+    try:
+      body = response.json()
+    except ValueError:
+      body = response.text
     problem = refusal_problem(body, operation, response.status_code)
     if problem:
       self.fail(problem)
@@ -1494,7 +1502,8 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
       headers=self.get_headers(),
     )
-    checkout_data = response.json()
+    self.assert_response_status(response, 200)
+    checkout_data = self.checkout_from(response, "Get Checkout")
 
     def is_ready(data):
       if not data.get("fulfillment") or not data["fulfillment"].get("methods"):
