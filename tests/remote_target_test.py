@@ -729,6 +729,32 @@ class FixturePathsTest(unittest.TestCase):
     )
     self.assertEqual(kept["conformance_input"], whole["conformance_input"])
 
+  def test_runner_loads_each_specifier_once_with_a_filter(self):
+    """Test that -k filters the loaded suite instead of loading it again.
+
+    A second load would also log every specifier that does not resolve a
+    second time.
+    """
+    with no_fixture_options(), self.assertLogs(level="ERROR") as logs:
+      run = run_main(
+        "--suite=probes,no_such_module",
+        "-k",
+        "CoreProbe",
+        probes=mixed_probes(),
+      )
+    self.assertEqual(run["code"], 1, run["output"])
+    self.assertIn(
+      "could not load test specifier(s): no_such_module", run["output"]
+    )
+    self.assertEqual(
+      sorted(call.args[1] for call in run["load"].call_args_list),
+      ["no_such_module", "probes"],
+    )
+    self.assertEqual(
+      [record.getMessage() for record in logs.records],
+      ["Unknown test specifier: no_such_module"],
+    )
+
   def test_runner_keeps_a_given_input(self):
     """Test that a --conformance_input given on the command line wins."""
     given = f"{DEFAULT_SHOPPING_FIXTURES}/test_fixtures.json"

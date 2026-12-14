@@ -149,9 +149,7 @@ def _load_specifier(
   return None
 
 
-def _load_tests(
-  specifiers: list[str], filter_pattern: str | None = None
-) -> tuple[unittest.TestSuite, list[str]]:
+def _load_tests(specifiers: list[str]) -> tuple[unittest.TestSuite, list[str]]:
   """Load unittest test cases from module or class specifiers.
 
   Returns the suite and the specifiers that could not be loaded.
@@ -167,15 +165,21 @@ def _load_tests(
     else:
       suite.addTests(tests)
 
-  if filter_pattern:
-    filtered = unittest.TestSuite()
-    pattern = filter_pattern.lower()
-    for test in _iter_tests(suite):
-      if pattern in test.id().lower():
-        filtered.addTest(test)
-    return filtered, unresolved
-
   return suite, unresolved
+
+
+def _filter_tests(
+  suite: unittest.TestSuite, filter_pattern: str | None
+) -> unittest.TestSuite:
+  """Keep the tests whose id contains the pattern, ignoring case."""
+  if not filter_pattern:
+    return suite
+  filtered = unittest.TestSuite()
+  pattern = filter_pattern.lower()
+  for test in _iter_tests(suite):
+    if pattern in test.id().lower():
+      filtered.addTest(test)
+  return filtered
 
 
 # Optional runner options that reach the tests as absl flags of the same
@@ -506,7 +510,8 @@ def main(argv: list[str] | None = None) -> int:
   # Import the test modules first: they register the absl flags that
   # _sync_absl_flags forwards.
   test_specs = _resolve_suites(args.suite)
-  test_suite, unresolved = _load_tests(test_specs, filter_pattern=args.filter)
+  selected, unresolved = _load_tests(test_specs)
+  test_suite = _filter_tests(selected, args.filter)
   total_tests = test_suite.countTestCases()
   # One run checks one server, so every test reads the same conformance
   # input. Tests based on ShoppingIntegrationTestBase fall back to its
@@ -520,7 +525,6 @@ def main(argv: list[str] | None = None) -> int:
   # read the environment only when the flag is unset.
   env_input = os.environ.get("FLAGS_conformance_input")  # noqa: SIM112
   if not (args.conformance_input or env_input):
-    selected, _ = _load_tests(test_specs) if args.filter else (test_suite, [])
     defaults = {
       getattr(test, "default_conformance_input", None)
       for test in _iter_tests(selected)
