@@ -64,6 +64,7 @@ SUITE_REGISTRY: dict[str, list[str]] = {
     "shopping.checkout.protocol_test",
     "shopping.checkout.lifecycle_test",
     "shopping.checkout.business_logic_test",
+    "shopping.checkout.buyer_consent_test",
     "shopping.checkout.idempotency_test",
     "shopping.checkout.totals_test",
     "shopping.checkout.escalation_test",
