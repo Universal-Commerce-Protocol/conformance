@@ -844,6 +844,27 @@ def completion_problem(body: Any) -> str | None:
   return f"{head}; the business reported:\n{describe_messages(errors)}"
 
 
+def refusal_problem(body: Any, operation: str, status: int = 200) -> str | None:
+  """Say why an HTTP 200 answer to `operation` is not a checkout, or None.
+
+  A business may refuse a create or an update in-band: HTTP 200 with an
+  Error Response, `ucp.status: "error"` and no resource (checkout/index.md:
+  "no resource is included in the response body"). A test that reads the
+  answer as the checkout would then find nothing where it looks for a
+  value, and a test that checks a value is absent would pass.
+  """
+  if not isinstance(body, dict):
+    return f"{operation} returned no JSON object: {body!r}"
+  if body.get("id") and (body.get("ucp") or {}).get("status") != "error":
+    return None
+  return (
+    f"{operation} answered HTTP {status} with an Error Response instead of the"
+    " checkout (ucp.status"
+    f" {(body.get('ucp') or {}).get('status')!r}, id {body.get('id')!r});"
+    f" the business reported:\n{describe_messages(error_messages(body))}"
+  )
+
+
 # Every shopping test needs the checkout capability; declaring it here makes
 # BaseIntegrationTest skip before it starts the agent profile server.
 @requires_capability("dev.ucp.shopping.checkout")
@@ -1218,7 +1239,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       headers=request_headers,
     )
     self.assert_response_status(response, [200, 201])
-    checkout_data = response.json()
+    checkout_data = self.checkout_from(response, "Create Checkout")
 
     if select_fulfillment:
       checkout_data = self.ensure_fulfillment_ready(
@@ -1227,6 +1248,17 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     self.note_error_messages(checkout_data, "The new checkout")
 
     return checkout_data
+
+  def checkout_from(self, response: httpx.Response, operation: str) -> Any:
+    """Return the checkout a 200/201 answer carries; fail on a refusal.
+
+    See `refusal_problem`: an in-band Error Response is not the checkout.
+    """
+    body = response.json()
+    problem = refusal_problem(body, operation, response.status_code)
+    if problem:
+      self.fail(problem)
+    return body
 
   def note_error_messages(self, body: Any, where: str) -> None:
     """Log the error messages a response carries, so they are not lost.
@@ -1814,4 +1846,4 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       headers=request_headers,
     )
     self.assert_response_status(response, 200)
-    return response.json()
+    return self.checkout_from(response, "Update Checkout")

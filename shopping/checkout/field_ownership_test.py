@@ -85,7 +85,7 @@ class CheckoutFieldOwnershipTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
     self.assert_response_status(response, [200, 201])
-    return response.json()
+    return self.checkout_from(response, "Create Checkout")
 
   def _assert_caller_values_absent(self, data: dict, where: str) -> None:
     """Assert none of the caller-supplied omit values are present in data."""
