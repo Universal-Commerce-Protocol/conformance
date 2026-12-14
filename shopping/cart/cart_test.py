@@ -15,9 +15,8 @@
 """Conformance tests for the cart capability (cart.md).
 
 Builds on conformance PR #108's four assertions with shared cart helpers,
-full-rule coverage for overlapping fields, cancel state, and discount
-continuity, plus non-blocking Cart Actions and embedded service binding
-delegation:
+coverage for overlapping fields, cancel state, and discount continuity, plus
+non-blocking Cart Actions and embedded service binding delegation:
 
   * CART-0003 and CART-0004: on conversion the business MUST use the cart
     contents and MUST ignore overlapping fields in the checkout payload.
