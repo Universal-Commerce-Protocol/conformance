@@ -53,8 +53,10 @@ Kroger
 levelname
 linenums
 llmstxt
+longrepr
 Lowe's
 Macy's
+makereport
 Malform
 mastercard
 Mastercard
@@ -78,6 +80,7 @@ Queensway
 renderable
 repudiable
 resourceless
+runtest
 schemas
 sdjwt
 Sephora
@@ -92,11 +95,13 @@ superfences
 Target
 terminalreporter
 testpaths
+tryfirst
 UCP
 Ulta
 Villagetown
 Visa
 vulnz
+wasxfail
 Wayfair
 Worldpay
 wumpus
