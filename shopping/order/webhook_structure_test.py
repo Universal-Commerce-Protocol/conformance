@@ -50,10 +50,11 @@ import time
 from typing import Any
 
 from absl.testing import absltest
-from framework.base_test import FLAGS
+from framework.base_test import FLAGS, flag_value
 from framework.decorators import (
+  VERSION_RE,
   no_rule,
-  older_version,
+  outside_catalog,
   partly,
   requires_capability,
   spec_assert,
@@ -392,11 +393,10 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
       "Content-Digest does not match the SHA-256 of the raw delivery body",
     )
 
-  @older_version(
-    "2026-04-08",
-    "ucp#659 made webhook signatures also cover webhook-id and "
-    "webhook-timestamp, and fixed the order example that the ucp-agent skip "
-    "waits on; the rule is in signatures.md, outside the catalog",
+  @outside_catalog(
+    "signatures.md, REST Request Signing, Signed Components (a page the "
+    "catalog doesn't cover): ucp-agent is a required signed component if "
+    "the UCP-Agent header is present (footnote **)"
   )
   def test_signature_covers_ucp_agent(self) -> None:
     """The signed components include ucp-agent (binds signer identity).
@@ -429,15 +429,87 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
         f"(signatures.md signed-component table): {signature_input!r}",
       )
     # signatures.md's component table requires ucp-agent whenever the header
-    # is present, but order.md's own example webhook signature omits it; that
-    # inconsistency has a fix in flight (ucp#659). Until it lands, a merchant
-    # following the example verbatim must not be failed here.
-    if "ucp-agent" not in components:
-      self.skipTest(
-        "webhook signature does not cover ucp-agent; normative text requires "
-        "it but the spec example omits it (fix pending in ucp#659) - not "
-        "graded until the spec is self-consistent"
+    # is present. order.md's example once omitted it; ucp#659 fixed the
+    # example on main, so a missing ucp-agent is no longer let through when
+    # the server is on that text.
+    self._assert_components_covered(components, ("ucp-agent",), signature_input)
+
+  @outside_catalog(
+    "signatures.md, REST Request Signing, Signed Components (a page the "
+    "catalog doesn't cover): webhook-id and webhook-timestamp are required "
+    "signed components if the header is present (footnote ‡), added on main "
+    "by ucp#659 after v2026-08-25 was published"
+  )
+  def test_signature_covers_webhook_event_headers(self) -> None:
+    """The signed components include webhook-id and webhook-timestamp.
+
+    signatures.md, Signed Components, footnote (double dagger): webhook-id
+    and webhook-timestamp are required signed components if the header is
+    present, because webhook deliveries carry no Idempotency-Key and these
+    two headers are the only per-event replay signal. order.md requires both
+    headers on every delivery (checked by
+    test_delivery_carries_standard_webhook_headers), so a conformant
+    signature covers both.
+    """
+    event = self._signed_event()
+    signature_input = event["headers"].get("signature-input", "")
+    match = re.search(r"\(([^)]*)\)", signature_input)
+    self.assertIsNotNone(
+      match,
+      f"Signature-Input has no component list: {signature_input!r}",
+    )
+    components = re.findall(r'"([^"]+)"', match.group(1))
+    required = tuple(
+      header
+      for header in ("webhook-id", "webhook-timestamp")
+      if event["headers"].get(header)
+    )
+    self.assertTrue(
+      required,
+      "delivery carries neither Webhook-Id nor Webhook-Timestamp, so there "
+      "is no event header for the signature to cover",
+    )
+    self._assert_components_covered(components, required, signature_input)
+
+  def _assert_components_covered(
+    self,
+    components: list[str],
+    required: tuple[str, ...],
+    signature_input: str,
+  ) -> None:
+    """Fail if the signature leaves out a required component.
+
+    ucp#659 is on main but in no published release yet, so a server that
+    still implements v2026-08-25 or earlier is not graded against it: the
+    test is skipped as not applicable for that server instead. Only a
+    server that advertises a newer version (or none) is failed. Like
+    skip_unless_server_implements, this stands aside when version gating
+    is off or the server's profile is not known.
+    """
+    missing = [c for c in required if c not in components]
+    if missing and not self._graded_on_ucp659():
+      self.skip_not_applicable(
+        f"webhook signature does not cover {missing}, and the server "
+        f"implements {self.advertised_release(_ORDER_CAPABILITY)}; ucp#659 "
+        "added this coverage on main after v2026-08-25"
       )
+    self.assertFalse(
+      missing,
+      f"webhook signature does not cover {missing} "
+      f"(signatures.md signed-component table): {signature_input!r}",
+    )
+
+  def _graded_on_ucp659(self) -> bool:
+    """Whether the server implements text newer than v2026-08-25."""
+    gating = flag_value("version_gating")
+    if (gating is not None and str(gating).strip().lower() == "off") or (
+      self.server_profile is None
+    ):
+      return True
+    advertised = self.advertised_release(_ORDER_CAPABILITY)
+    if not advertised or not VERSION_RE.match(advertised):
+      return True
+    return advertised > "2026-08-25"
 
 
 if __name__ == "__main__":
