@@ -343,6 +343,23 @@ class MessageHelpersTest(unittest.TestCase):
       with self.subTest(message=message):
         self.assertFalse(validation_test._explains_line(message))
 
+  def test_quantity_numbers_match_only_at_word_boundaries(self):
+    """A single-digit quantity does not match inside unrelated numbers/ids."""
+    self.assertFalse(
+      validation_test._explains_line(
+        {"type": "info", "code": "promo_1", "content": "Save 10% today"},
+        asked=10001,
+        quantity=1,
+      )
+    )
+    self.assertTrue(
+      validation_test._explains_line(
+        {"type": "info", "code": "notice", "content": "Only 1 left."},
+        asked=10001,
+        quantity=1,
+      )
+    )
+
   def test_disclosures_are_the_warnings_presented_as_such(self):
     """Not a notice, and not a message of another type."""
     notice = {**ALLERGENS, "presentation": "notice"}
@@ -612,6 +629,16 @@ class QuantityRevisionSuiteTest(SkipMixin, unittest.TestCase):
       over_stock_messages=[ALLERGENS],
     )
     self.assertIn("returned 100 with no messages[] entry", message)
+
+  def test_preexisting_baseline_error_does_not_skip_silent_clamp(self):
+    """A baseline $.buyer.email error cannot turn silent clamp 10001->1 skip."""
+    message = failure(
+      run,
+      REVISION_TEST,
+      needs_buyer=True,
+      over_stock_quantity=1,
+    )
+    self.assertIn("returned 1 with no messages[] entry", message)
 
   def test_a_refused_update_is_no_revision(self):
     """A 4xx refuses the quantity; there is nothing revised to explain."""

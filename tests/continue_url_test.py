@@ -48,6 +48,7 @@ class ContinueUrlStore(StrictStore):
     *,
     continue_url: Any = None,
     statuses: frozenset[str] | set[str] | None = None,
+    on_buyer_post: bool = False,
     **options: Any,
   ) -> None:
     """Configure the store.
@@ -57,17 +58,24 @@ class ContinueUrlStore(StrictStore):
         ID in place of `{id}` when it is a string. None for none.
       statuses: The statuses of the checkouts that carry it. None for
         every checkout.
+      on_buyer_post: If True, attach `continue_url` only to the Create
+        Checkout POST that carries a `buyer`.
       **options: What `StrictStore` takes.
 
     """
     super().__init__(**options)
     self.continue_url = continue_url
     self.statuses = statuses
+    self.on_buyer_post = on_buyer_post
 
   def handle(self, request: httpx.Request) -> httpx.Response:
     """Answer as `StrictStore` does, with the URL added to a checkout."""
     response = super().handle(request)
     body = json.loads(response.content)
+    if self.on_buyer_post:
+      asked = json.loads(request.content) if request.content else {}
+      if request.method != "POST" or not asked.get("buyer"):
+        return response
     if (
       self.continue_url is None
       or "id" not in body
@@ -345,14 +353,15 @@ class ContinueUrlFormatSuiteTest(unittest.TestCase):
         self.assertTrue(is_local_http_url(url))
 
   def test_relative_url_on_buyer_post_is_reported_not_pydantic_error(self):
-    """A relative continue_url on buyer POST fails cleanly without crashing."""
+    """A relative continue_url on buyer POST fails cleanly before SDK parse."""
     message = failure(
       suite_test(
         DEPLOYED,
         continue_url="/relative/{id}",
-        statuses={"ready_for_complete"},
+        on_buyer_post=True,
       )
     )
+    self.assertIn("a checkout with a buyer (created)", message)
     self.assertIn("one that names a host", message)
 
 

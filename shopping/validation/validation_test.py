@@ -14,6 +14,7 @@
 
 """Validation tests for the UCP SDK Server."""
 
+import re
 from typing import Any
 
 from absl.testing import absltest
@@ -24,9 +25,9 @@ from framework.decorators import (
 )
 import httpx
 from shopping.base import _is_int
-from shopping.base import error_messages
 from shopping.base import explains
 from shopping.base import get_valid_payment_payload
+from shopping.base import message_text
 from shopping.base import rfc9535_jsonpath_problems
 from shopping.base import ShoppingIntegrationTestBase
 from ucp_sdk.models.schemas.shopping import checkout as checkout
@@ -82,21 +83,25 @@ def _explains_line(
   path = str(message.get("path") or "")
   if "line_items" in path:
     return True
-  words = [
-    "quantity",
-    "stock",
-    "inventory",
-    "available",
-    "availability",
-    "limit",
-    "adjust",
-    "increment",
-  ]
-  if asked is not None:
-    words.append(str(asked))
-  if quantity is not None:
-    words.append(str(quantity))
-  return explains(message, words=tuple(words))
+  if explains(
+    message,
+    words=(
+      "quantity",
+      "stock",
+      "inventory",
+      "available",
+      "availability",
+      "limit",
+      "adjust",
+      "increment",
+    ),
+  ):
+    return True
+  numbers = [n for n in (asked, quantity) if n is not None]
+  if not numbers:
+    return False
+  text = message_text(message)
+  return any(re.search(rf"\b{re.escape(str(n))}\b", text) for n in numbers)
 
 
 def _is_new_pathless_warning(message: dict[str, Any]) -> bool:
@@ -340,14 +345,16 @@ class ValidationTest(ShoppingIntegrationTestBase):
         f"the server kept the quantity of {asked} it was asked for, so it "
         "made no revision to explain"
       )
-    if quantity == asked_line.quantity and error_messages(data):
+    messages = data.get("messages")
+    added = _new_messages(baseline_messages, messages)
+    if quantity == asked_line.quantity and any(
+      m.get("type") == "error" for m in added
+    ):
       self.skip_not_exercised(
         f"the server rejected a quantity of {asked} in-band with an error "
         f"while keeping the original quantity ({quantity}), so it made no "
         "revision to explain"
       )
-    messages = data.get("messages")
-    added = _new_messages(baseline_messages, messages)
     self.assertTrue(
       any(
         _explains_line(m, asked=asked, quantity=quantity)

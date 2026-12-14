@@ -133,6 +133,54 @@ class EscalationAssertionsTest(unittest.TestCase):
     with self.assertRaises(AssertionError):
       _run(local_body, base_url="https://store.example")
 
+  def test_local_http_url_with_other_failure_fails_without_skipping(self):
+    """A subTest failure is not followed by skip_environment under unittest."""
+    broken_local = {
+      "id": "chk_1",
+      "status": "requires_escalation",
+      "continue_url": "http://localhost:8182/checkout/chk_1",
+      "messages": [],
+    }
+    created = {"id": "chk_1", "status": "incomplete"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      if request.url.path.endswith("/complete"):
+        return httpx.Response(200, json=broken_local)
+      return httpx.Response(200, json=created)
+
+    class Probe(escalation_test.CheckoutEscalationTest):
+      """The escalation test bound to a mock transport for TestResult.run."""
+
+      def setUp(self) -> None:  # noqa: N802
+        """Skip server/flag setup; client and base_url are wired by the test."""
+
+      def tearDown(self) -> None:  # noqa: N802
+        """Skip teardown; the test manages the mock httpx client."""
+
+      def create_checkout_session(self, **_kwargs):
+        return created
+
+      def get_shopping_url(self, path: str) -> str:
+        return f"https://store.example/{path.lstrip('/')}"
+
+      def get_headers(
+        self,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
+        custom_profile_url: str | None = None,
+      ) -> dict[str, str]:
+        return {}
+
+    probe = Probe(_TEST_NAME)
+    probe.base_url = "http://localhost:8182"
+    result = unittest.TestResult()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+      probe.client = client
+      probe.run(result)
+    self.assertTrue(result.failures)
+    self.assertEqual(result.skipped, [])
+    self.assertEqual(result.errors, [])
+
 
 if __name__ == "__main__":
   unittest.main()
