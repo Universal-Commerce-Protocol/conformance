@@ -51,17 +51,24 @@ def run_main(
   names: tuple[str, ...] = (),
   dry_run: bool = True,
   default_input: str | None = None,
+  probes: tuple[type[unittest.TestCase], ...] = (),
 ) -> dict:
-  """Run the runner on one trivial test with the discovery fetch failing.
+  """Run the runner with the discovery fetch failing.
 
-  A dry run lists the test and returns before contacting the server; a real
-  run fetches the discovery profile first. The test falls back to
-  `default_input` as a vertical's tests do. Flags and environment variables
-  are restored afterwards.
+  By default it runs one trivial test. A dry run lists the test and returns
+  before contacting the server; a real run fetches the discovery profile
+  first. The test falls back to `default_input` as a vertical's tests do.
+  Flags and environment variables are restored afterwards.
+
+  With `probes`, the runner loads and filters those test classes itself, as
+  the specifier `probes` (pass `--suite=probes`), instead of being handed
+  the one trivial test. Any other specifier is loaded as usual.
 
   Returns:
     The exit code, the output, the mock that stood in for the discovery
-    fetch, and what the tests would read for each of the named flags.
+    fetch, what the tests would read for each of the named flags and the
+    mock that wraps the loading of each specifier (`load`, called only with
+    `probes`).
 
   """
 
@@ -77,20 +84,69 @@ def run_main(
     def test_nothing(self):
       """Pass."""
 
+  real_load_specifier = runner._load_specifier
+
+  def load_specifier(loader, spec):
+    if spec == "probes":
+      return unittest.TestSuite(
+        loader.loadTestsFromTestCase(probe) for probe in probes
+      )
+    return real_load_specifier(loader, spec)
+
   out = io.StringIO()
   fetch = mock.Mock(side_effect=OSError("offline"))
   suite = unittest.TestSuite([Probe("test_nothing")])
+  load = mock.Mock(side_effect=load_specifier)
+  loading = (
+    mock.patch.object(runner, "_load_specifier", load)
+    if probes
+    else mock.patch.object(runner, "_load_tests", return_value=(suite, []))
+  )
   with (
     flagsaver.flagsaver(),
     mock.patch.dict(os.environ),
     mock.patch.object(runner, "fetch_server_profile", fetch),
-    mock.patch.object(runner, "_load_tests", return_value=(suite, [])),
+    loading,
     contextlib.redirect_stdout(out),
     contextlib.redirect_stderr(out),
   ):
     code = runner.main([*(["--dry-run"] if dry_run else []), *argv])
     seen = {name: flag_value(name) for name in names}
-  return {"code": code, "output": out.getvalue(), "fetch": fetch, **seen}
+  return {
+    "code": code,
+    "output": out.getvalue(),
+    "fetch": fetch,
+    "load": load,
+    **seen,
+  }
+
+
+def mixed_probes() -> tuple[type[unittest.TestCase], ...]:
+  """Return a test without a bundled input and one with it.
+
+  They stand for the core tests and the shopping tests. Defined in a
+  function, not at module level, so that pytest does not collect them.
+  """
+
+  class CoreProbe(unittest.TestCase):
+    """A test with no bundled input, as the core tests are."""
+
+    default_conformance_input = None
+
+    def test_runs(self):
+      """Pass."""
+
+  class ShopProbe(unittest.TestCase):
+    """A test with a bundled input, as the shopping tests have."""
+
+    default_conformance_input = (
+      f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json"
+    )
+
+    def test_runs(self):
+      """Pass."""
+
+  return CoreProbe, ShopProbe
 
 
 class DiscoveryUrlTest(unittest.TestCase):
@@ -641,6 +697,37 @@ class FixturePathsTest(unittest.TestCase):
       run = run_main(names=("conformance_input",))
     self.assertEqual(run["code"], 0, run["output"])
     self.assertIsNone(run["conformance_input"])
+
+  def test_runner_filter_keeps_the_default_of_the_whole_suite(self):
+    """Test that -k does not change the input a run reads.
+
+    The default comes from the tests --suite selects, not from the ones
+    --filter keeps. Here -k keeps only the test that has no bundled input,
+    and the run still reads the one the other test in the suite has.
+    """
+    probes = mixed_probes()
+    with no_fixture_options():
+      whole = run_main(
+        "--suite=probes", names=("conformance_input",), probes=probes
+      )
+      kept = run_main(
+        "--suite=probes",
+        "-k",
+        "CoreProbe",
+        names=("conformance_input",),
+        probes=probes,
+      )
+    self.assertEqual(whole["code"], 0, whole["output"])
+    self.assertEqual(kept["code"], 0, kept["output"])
+    # -k kept only the test without a bundled input.
+    self.assertIn("CoreProbe.test_runs", kept["output"])
+    self.assertNotIn("ShopProbe", kept["output"])
+    # The input is the one the whole suite has, with or without -k.
+    self.assertEqual(
+      whole["conformance_input"],
+      f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+    )
+    self.assertEqual(kept["conformance_input"], whole["conformance_input"])
 
   def test_runner_keeps_a_given_input(self):
     """Test that a --conformance_input given on the command line wins."""
