@@ -149,9 +149,7 @@ def _load_specifier(
   return None
 
 
-def _load_tests(
-  specifiers: list[str], filter_pattern: str | None = None
-) -> tuple[unittest.TestSuite, list[str]]:
+def _load_tests(specifiers: list[str]) -> tuple[unittest.TestSuite, list[str]]:
   """Load unittest test cases from module or class specifiers.
 
   Returns the suite and the specifiers that could not be loaded.
@@ -167,15 +165,21 @@ def _load_tests(
     else:
       suite.addTests(tests)
 
-  if filter_pattern:
-    filtered = unittest.TestSuite()
-    pattern = filter_pattern.lower()
-    for test in _iter_tests(suite):
-      if pattern in test.id().lower():
-        filtered.addTest(test)
-    return filtered, unresolved
-
   return suite, unresolved
+
+
+def _filter_tests(
+  suite: unittest.TestSuite, filter_pattern: str | None
+) -> unittest.TestSuite:
+  """Keep the tests whose id contains the pattern, ignoring case."""
+  if not filter_pattern:
+    return suite
+  filtered = unittest.TestSuite()
+  pattern = filter_pattern.lower()
+  for test in _iter_tests(suite):
+    if pattern in test.id().lower():
+      filtered.addTest(test)
+  return filtered
 
 
 # Optional runner options that reach the tests as absl flags of the same
@@ -373,7 +377,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     "--conformance_input",
     default=None,
     help="Path to the conformance input JSON describing the merchant under "
-    "test (default: the bundled flower shop input).",
+    "test (default: the bundled flower shop input when the tests selected "
+    "by --suite include one based on ShoppingIntegrationTestBase, even if "
+    "--filter keeps only other tests; otherwise none, as for --suite=core "
+    "and for the catalog and identity linking tests alone, which, like the "
+    "core tests, derive from BaseIntegrationTest).",
   )
   parser.add_argument(
     "--fixture_config",
@@ -504,8 +512,27 @@ def main(argv: list[str] | None = None) -> int:
   # Import the test modules first: they register the absl flags that
   # _sync_absl_flags forwards.
   test_specs = _resolve_suites(args.suite)
-  test_suite, unresolved = _load_tests(test_specs, filter_pattern=args.filter)
+  selected, unresolved = _load_tests(test_specs)
+  test_suite = _filter_tests(selected, args.filter)
   total_tests = test_suite.countTestCases()
+  # One run checks one server, so every test reads the same conformance
+  # input. Tests based on ShoppingIntegrationTestBase fall back to its
+  # bundled input on their own, but the core tests do not, so in a run with
+  # the former they would read an empty input: no allow_unreachable_urls, no
+  # required_capabilities.
+  # A run whose tests have no bundled input (--suite=core) keeps reading
+  # none, so it does not hold a server to a vertical's capabilities. The
+  # selection, not --filter, decides, so a filtered run reads what the full
+  # one does. An input from FLAGS_conformance_input still wins: the tests
+  # read the environment only when the flag is unset.
+  env_input = os.environ.get("FLAGS_conformance_input")  # noqa: SIM112
+  if not (args.conformance_input or env_input):
+    defaults = {
+      getattr(test, "default_conformance_input", None)
+      for test in _iter_tests(selected)
+    } - {None}
+    if len(defaults) == 1:
+      args.conformance_input = defaults.pop()
   _sync_absl_flags(args)
   discovery_url = resolve_discovery_url(args.server_url, args.discovery_url)
 
