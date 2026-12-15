@@ -55,6 +55,10 @@ UPDATE_TESTS = (
     webhook_structure_test.WebhookStructureTest,
     "test_update_event_is_full_order_entity",
   ),
+  (
+    webhook_structure_test.WebhookStructureTest,
+    "test_update_keeps_every_line_item",
+  ),
 )
 SECRET_TESTS = (
   "test_simulation_endpoint_missing_header",
@@ -629,6 +633,7 @@ class OrderUpdateSuiteTestsTest(unittest.TestCase):
           # The stream test checks each delivery names the checkout.
           "None != 'chk_1'",
           "is not a fully populated order entity",
+          "update delivery 1 dropped line items",
         ),
         strict=True,
       ):
@@ -789,6 +794,27 @@ class SecretTestsTest(unittest.TestCase):
 
     self.assertEqual(category, ENVIRONMENT)
     self.assertIn("pass --simulation_secret", detail)
+
+
+class KeepsEveryLineItemTest(unittest.TestCase):
+  """`test_update_keeps_every_line_item` on stores that keep or drop lines."""
+
+  _METHOD = "test_update_keeps_every_line_item"
+
+  def _run(self, **store_options):
+    store = StrictStore(**store_options)
+    test = suite_test(
+      webhook_structure_test.WebhookStructureTest, self._METHOD, store
+    )
+    with flagsaver.flagsaver(simulation_secret=SECRET):
+      getattr(test, self._METHOD)()
+
+  def test_an_exchange_that_drops_the_old_line_fails(self):
+    """A line replaced under a new id is a line the order no longer has."""
+    message = failure(self._run, order_update="exchange")
+
+    self.assertIn("Get Order after the update dropped line items", message)
+    self.assertIn("MUST include all that ever existed", message)
 
 
 if __name__ == "__main__":
