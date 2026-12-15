@@ -49,21 +49,30 @@ def _member(dictionary: str, label: str) -> str | None:
   return match.group(1).strip() if match else None
 
 
-def parse_signature_input(value: str) -> tuple[str, str, list[str], str]:
-  """Return (label, raw params, components, keyid) of the first signature."""
-  match = re.match(r"\s*([a-z*][a-z0-9_.*-]*)=(\(([^)]*)\)[^,]*)", value)
-  if not match:
+def parse_signature_inputs(value: str) -> list[tuple[str, str, str]]:
+  """Return (label, raw params, inner list) for each signature in the header.
+
+  RFC 9421 section 4.3 allows several signatures in one message. A quoted
+  parameter value may contain a comma, so members split on unquoted commas.
+  """
+  members = re.findall(
+    r'(?:^|,)\s*([a-z*][a-z0-9_.*-]*)=(\(([^)]*)\)(?:"[^"]*"|[^,])*)', value
+  )
+  if not members:
     raise ValueError(
       f"Signature-Input is not a signature dictionary: {value!r}"
     )
-  label, raw, inner = match.group(1), match.group(2).strip(), match.group(3)
+  return [(label, raw.strip(), inner) for label, raw, inner in members]
+
+
+def _components_and_keyid(raw: str, inner: str) -> tuple[list[str], str]:
+  """Return the covered components and keyid of one signature."""
   if ";" in inner:
     raise UnsupportedSignatureError(f"component parameters in {inner!r}")
-  components = re.findall(r'"([^"]+)"', inner)
   keyid = re.search(r';keyid="([^"]*)"', raw)
   if not keyid:
-    raise ValueError(f"Signature-Input has no keyid: {value!r}")
-  return label, raw, components, keyid.group(1)
+    raise ValueError(f"signature parameters have no keyid: {raw!r}")
+  return re.findall(r'"([^"]+)"', inner), keyid.group(1)
 
 
 def signature_base(
@@ -123,6 +132,14 @@ def verify(jwk: dict[str, Any], base: bytes, signature: bytes) -> bool:
   return True
 
 
+def _verifies(jwk: Any) -> bool:
+  """Whether a published JWK may verify signatures (RFC 7517 4.2, 4.3)."""
+  if not isinstance(jwk, dict) or jwk.get("use") == "enc":
+    return False
+  ops = jwk.get("key_ops")
+  return ops is None or (isinstance(ops, list) and "verify" in ops)
+
+
 def verify_message(
   method: str,
   authority: str,
@@ -130,18 +147,41 @@ def verify_message(
   headers: dict[str, str],
   keys: list[dict[str, Any]],
 ) -> tuple[bool, str]:
-  """Verify a received message against published keys; return (ok, why)."""
+  """Verify a received message against published keys; return (ok, why).
+
+  Passes if any signature in the message verifies. Malformed headers,
+  signatures or keys fail with the reason. UnsupportedSignatureError is
+  raised only when nothing verified and some signature used a shape this
+  verifier does not implement.
+  """
   lower = {k.lower(): v for k, v in headers.items()}
-  label, raw, components, keyid = parse_signature_input(
-    lower.get("signature-input", "")
-  )
-  value = _member(lower.get("signature", ""), label)
-  if not value or not re.fullmatch(r":[A-Za-z0-9+/=]*:", value):
-    return False, f"Signature has no byte sequence for {label!r}"
-  key = next((k for k in keys if k.get("kid") == keyid), None)
-  if key is None:
-    return False, f"no published signing key has kid {keyid!r}"
-  base = signature_base(method, authority, path, headers, components, raw)
-  if not verify(key, base, base64.b64decode(value[1:-1])):
-    return False, f"signature does not verify with key {keyid!r}"
-  return True, ""
+  usable = [k for k in keys if _verifies(k)]
+  try:
+    members = parse_signature_inputs(lower.get("signature-input", ""))
+  except ValueError as exc:
+    return False, str(exc)
+  failures: list[str] = []
+  unsupported: UnsupportedSignatureError | None = None
+  for label, raw, inner in members:
+    try:
+      components, keyid = _components_and_keyid(raw, inner)
+      value = _member(lower.get("signature", ""), label)
+      if not value or not re.fullmatch(r":[A-Za-z0-9+/=]*:", value):
+        failures.append(f"Signature has no byte sequence for {label!r}")
+        continue
+      key = next((k for k in usable if k.get("kid") == keyid), None)
+      if key is None:
+        failures.append(f"no published signing key has kid {keyid!r}")
+        continue
+      base = signature_base(method, authority, path, headers, components, raw)
+      signature = base64.b64decode(value[1:-1], validate=True)
+      if verify(key, base, signature):
+        return True, ""
+      failures.append(f"signature does not verify with key {keyid!r}")
+    except UnsupportedSignatureError as exc:
+      unsupported = exc
+    except (ValueError, KeyError, TypeError) as exc:
+      failures.append(f"{label}: {type(exc).__name__}: {exc}")
+  if unsupported is not None:
+    raise unsupported
+  return False, "; ".join(failures)

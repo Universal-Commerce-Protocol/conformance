@@ -28,7 +28,8 @@ webhooks beyond "an event arrives" (which webhook_test.py already covers):
     populated".
   * Deliveries MUST be signed. The signing ENVELOPE is checked (headers,
     digest, signed components), and the signature value is verified against
-    the ``signing_keys[]`` of the profile ``UCP-Agent`` names: ``UCP-Agent``
+    the ``keys[]`` (``signing_keys[]`` before 2026-08-25) of the profile
+    ``UCP-Agent`` names: ``UCP-Agent``
     (business profile URL), ``Signature``, ``Signature-Input`` and
     ``Content-Digest`` headers, with
     the SHA-256 ``Content-Digest`` matching the raw body — order.md "Webhook
@@ -380,8 +381,8 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
 
     Given an order-event delivery,
     When its signature base is rebuilt from the covered components and the
-    key whose kid equals keyid is taken from the signing_keys[] of the
-    profile its UCP-Agent names,
+    key whose kid equals keyid is taken from the keys[] (2026-08-25 on) or
+    signing_keys[] (2026-04-08) of the profile its UCP-Agent names,
     Then the signature verifies with that key.
     """
     event = self._signed_event()
@@ -392,10 +393,12 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     )
     profile = self.client.get(match.group(1))
     self.assert_response_status(profile, 200)
-    keys = profile.json().get("signing_keys") or []
+    profile_doc = profile.json()
+    keys = profile_doc.get("keys") or profile_doc.get("signing_keys") or []
     self.assertTrue(
       keys,
-      f"the profile at {match.group(1)} publishes no signing_keys, so no "
+      f"the profile at {match.group(1)} publishes no keys[] or "
+      "signing_keys[], so no "
       "platform can verify its webhooks (order.md Webhook Signature "
       "Verification)",
     )

@@ -132,10 +132,78 @@ class HttpSignaturesTest(absltest.TestCase):
 
   def test_component_parameters_are_unsupported(self):
     """A component with parameters is reported, not guessed at."""
+    headers, jwk = _es256(_headers())
+    headers["Signature-Input"] = (
+      'sig1=("@method" "signature-agent";key="sig1");keyid="k1"'
+    )
     with self.assertRaises(http_signatures.UnsupportedSignatureError):
-      http_signatures.parse_signature_input(
-        'sig1=("@method" "signature-agent";key="sig1");keyid="k1"'
-      )
+      _verify(headers, [jwk])
+
+  def test_any_verifying_signature_passes(self):
+    """An unsupported first signature does not hide a good second one."""
+    headers, jwk = _es256(_headers())
+    good = headers["Signature"].removeprefix("sig1=")
+    headers["Signature-Input"] = (
+      f'other=("@method" "signature-agent";key="x");keyid="z", sig1={_PARAMS}'
+    )
+    headers["Signature"] = f"other=:AAAA:, sig1={good}"
+    self.assertEqual(_verify(headers, [jwk]), (True, ""))
+
+  def test_quoted_comma_in_a_parameter_is_kept(self):
+    """A comma inside a quoted parameter does not end the signature."""
+    params = _PARAMS + ';nonce="a,b"'
+    key = ec.generate_private_key(ec.SECP256R1())
+    headers = dict(_headers(), **{"Signature-Input": f"sig1={params}"})
+    base = http_signatures.signature_base(
+      "POST",
+      "hooks.example:8284",
+      "/webhooks/orders",
+      headers,
+      ["@method", "@authority", "@path", "content-digest", "ucp-agent"],
+      params,
+    )
+    r, s = decode_dss_signature(key.sign(base, ec.ECDSA(hashes.SHA256())))
+    raw = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    numbers = key.public_key().public_numbers()
+    jwk = {
+      "kid": "k1",
+      "kty": "EC",
+      "crv": "P-256",
+      "x": _b64url(numbers.x.to_bytes(32, "big")),
+      "y": _b64url(numbers.y.to_bytes(32, "big")),
+    }
+    headers["Signature"] = f"sig1=:{base64.b64encode(raw).decode()}:"
+    self.assertEqual(_verify(headers, [jwk]), (True, ""))
+
+  def test_non_signing_keys_are_skipped(self):
+    """A key marked for encryption, or without verify, is not used."""
+    headers, jwk = _es256(_headers())
+    for marks in ({"use": "enc"}, {"key_ops": ["encrypt"]}, {"key_ops": "x"}):
+      with self.subTest(marks=marks):
+        ok, why = _verify(headers, [dict(jwk, **marks), "not-a-key"])
+        self.assertFalse(ok)
+        self.assertIn("no published signing key", why)
+    ok, _ = _verify(headers, [dict(jwk, use="sig", key_ops=["verify"])])
+    self.assertTrue(ok)
+
+  def test_malformed_input_fails_instead_of_raising(self):
+    """Bad headers, base64 or keys are a failed check, not a crash."""
+    headers, jwk = _es256(_headers())
+    cases = {
+      "no Signature-Input": (dict(headers, **{"Signature-Input": ""}), jwk),
+      "no keyid": (
+        dict(headers, **{"Signature-Input": 'sig1=("@method")'}),
+        jwk,
+      ),
+      "bad base64": (dict(headers, Signature="sig1=:abc:"), jwk),
+      "key without y": (headers, {k: v for k, v in jwk.items() if k != "y"}),
+      "point off the curve": (headers, dict(jwk, y=jwk["x"])),
+    }
+    for name, (case_headers, key) in cases.items():
+      with self.subTest(case=name):
+        ok, why = _verify(case_headers, [key])
+        self.assertFalse(ok)
+        self.assertTrue(why)
 
 
 if __name__ == "__main__":
