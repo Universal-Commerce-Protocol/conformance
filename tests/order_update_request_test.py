@@ -791,5 +791,32 @@ class SecretTestsTest(unittest.TestCase):
     self.assertIn("pass --simulation_secret", detail)
 
 
+class KeepsEveryLineItemTest(unittest.TestCase):
+  """`test_update_keeps_every_line_item` on stores that keep or drop lines."""
+
+  _METHOD = "test_update_keeps_every_line_item"
+
+  def _run(self, **store_options):
+    store = StrictStore(**store_options)
+    test = suite_test(
+      webhook_structure_test.WebhookStructureTest, self._METHOD, store
+    )
+    with flagsaver.flagsaver(simulation_secret=SECRET):
+      getattr(test, self._METHOD)()
+
+  def test_a_shipment_or_refund_keeps_the_lines(self):
+    """Updates that leave the line items alone pass."""
+    for update in ("ship", "refund"):
+      with self.subTest(update=update):
+        self._run(order_update=update)
+
+  def test_an_exchange_that_drops_the_old_line_fails(self):
+    """A line replaced under a new id is a line the order no longer has."""
+    message = failure(self._run, order_update="exchange")
+
+    self.assertIn("Get Order after the update dropped line items", message)
+    self.assertIn("MUST include all that ever existed", message)
+
+
 if __name__ == "__main__":
   unittest.main()
