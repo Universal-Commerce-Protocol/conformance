@@ -14,4 +14,5 @@ and must stay byte-for-byte reproducible, so they are not secrets.
 paths = [
   '''common/payments/ap2_receipt_fixtures\.py$''',
   '''common/payments/fixtures/ap2_order_receipts/[^/]+\.json$''',
+  '''common/payments/fixtures/processor_reconciliation/[^/]+\.json$''',
 ]
