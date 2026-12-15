@@ -285,6 +285,10 @@ class ProtocolTest(BaseIntegrationTest):
     `no-cache`. The request is unconditional, so the 304 the rule allows
     can't come back.
     """
+    self.skip_unless_server_implements(
+      "2026-04-08",
+      what="that the profile must not redirect and must be cacheable",
+    )
     response = self.client.get("/.well-known/ucp", follow_redirects=False)
     self.assertFalse(
       response.is_redirect,
