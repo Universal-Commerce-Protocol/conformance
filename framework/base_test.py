@@ -55,6 +55,7 @@ __all__ = [
   "BaseIntegrationTest",
   "FLAGS",
   "agent_profile_url",
+  "cart_only_profile_url",
   "flag_value",
   "is_local_url",
   "merged_headers",
@@ -231,6 +232,19 @@ def unsupported_version_profile_url() -> str | None:
   when its path does not end in the suite's profile path (that is, when the
   profile comes from somewhere else).
   """
+  return _suite_profile_url(AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH)
+
+
+def cart_only_profile_url() -> str | None:
+  """Return the URL of the suite's profile whose only capability is cart.
+
+  Built and limited like `unsupported_version_profile_url`.
+  """
+  return _suite_profile_url(AgentProfileServer.CART_ONLY_PROFILE_PATH)
+
+
+def _suite_profile_url(profile_path: str) -> str | None:
+  """Return the agent profile URL with its path swapped for `profile_path`."""
   parsed = urlsplit(agent_profile_url())
   if parsed.query or parsed.fragment:
     return None
@@ -239,10 +253,7 @@ def unsupported_version_profile_url() -> str | None:
     AgentProfileServer.LEGACY_PROFILE_PATH,
   ):
     if parsed.path.endswith(path):
-      new_path = (
-        parsed.path[: -len(path)]
-        + AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH
-      )
+      new_path = parsed.path[: -len(path)] + profile_path
       return urlunsplit(parsed._replace(path=new_path))
   return None
 

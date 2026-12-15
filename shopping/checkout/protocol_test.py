@@ -23,6 +23,7 @@ from absl.testing import absltest
 from framework.agent_profile_server import AgentProfileServer
 from framework.base_test import (
   DEFAULT_UCP_VERSION,
+  cart_only_profile_url,
   unsupported_version_profile_url,
 )
 from framework.decorators import (
@@ -301,6 +302,63 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(custom_profile_url=future_profile),
     )
     self._assert_version_unsupported(response)
+
+  @outside_catalog(
+    "overview/index.md, Request-Time Validation step 3: if capability "
+    "negotiation yields no mutually supported version for a capability "
+    "required by the requested operation, the business MUST return a "
+    "capabilities_incompatible error (Error Codes: REST 200)"
+  )
+  def test_checkout_capability_incompatible(self):
+    """Test that checkout is refused when the platform lacks checkout.
+
+    Given a platform profile whose only capability is cart,
+    When a checkout creation request references that profile,
+    Then the business answers HTTP 200 with a resourceless UCP Error
+    Response (`ucp.status` 'error', a `capabilities_incompatible` error
+    message) and creates no checkout.
+    """
+    self.skip_unless_server_implements(
+      "2026-04-08",
+      "dev.ucp.shopping.checkout",
+      what="the capabilities_incompatible error",
+    )
+    cart_only = cart_only_profile_url()
+    if cart_only is None:
+      self.skip_environment(
+        "the capabilities_incompatible check needs the suite's profile"
+        " server; --agent_profile_url names a profile served elsewhere"
+      )
+
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=self.create_checkout_payload().model_dump(
+        mode="json", by_alias=True, exclude_none=True
+      ),
+      headers=self.get_headers(custom_profile_url=cart_only),
+    )
+    self.assert_response_status(response, 200)
+    data = response.json()
+    self.assertIsInstance(data, dict, f"got: {response.text[:500]}")
+    self.assertIsNone(
+      data.get("id"),
+      "A capabilities_incompatible refusal must not create or return a"
+      f" checkout; got id={data.get('id')!r}: {response.text[:500]}",
+    )
+    self.assertEqual(
+      (data.get("ucp") or {}).get("status"),
+      "error",
+      "Expected ucp.status 'error' on a resourceless"
+      f" capabilities_incompatible response; got: {response.text[:500]}",
+    )
+    errors = error_messages(data)
+    self._assert_error_envelope(errors)
+    self.assertTrue(
+      any(m.get("code") == "capabilities_incompatible" for m in errors),
+      "Expected a messages[] error with code 'capabilities_incompatible'"
+      " (overview/index.md, Error Codes); got:\n"
+      f"{describe_messages(errors)}",
+    )
 
 
 if __name__ == "__main__":

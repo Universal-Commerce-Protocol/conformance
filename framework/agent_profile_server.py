@@ -44,6 +44,11 @@ class AgentProfileServer:
   # request references).
   UNSUPPORTED_VERSION_PROFILE_PATH = "/profiles/agent-unsupported-version.json"
   UNSUPPORTED_VERSION = "2099-01-01"
+  # The same profile with cart as its only capability, for the
+  # capabilities_incompatible check on checkout (overview/index.md,
+  # Request-Time Validation).
+  CART_ONLY_PROFILE_PATH = "/profiles/agent-cart-only.json"
+  CART_ONLY_CAPABILITY = "dev.ucp.shopping.cart"
 
   def __init__(
     self,
@@ -111,6 +116,17 @@ class AgentProfileServer:
     )
     return json.loads(content)
 
+  def render_cart_only_profile(self) -> dict[str, Any]:
+    """Return the profile with every capability but cart removed."""
+    profile = self.render_profile()
+    capabilities = profile["ucp"].get("capabilities", {})
+    profile["ucp"]["capabilities"] = {
+      name: entries
+      for name, entries in capabilities.items()
+      if name == self.CART_ONLY_CAPABILITY
+    }
+    return profile
+
   def _setup_routes(self) -> None:
     async def _respond_profile() -> JSONResponse:
       return JSONResponse(content=self.render_profile())
@@ -120,12 +136,18 @@ class AgentProfileServer:
         content=self.render_profile(version=self.UNSUPPORTED_VERSION)
       )
 
+    async def _respond_cart_only_profile() -> JSONResponse:
+      return JSONResponse(content=self.render_cart_only_profile())
+
     self.app.get(self.PROFILE_PATH, response_model=None)(_respond_profile)
     self.app.get(self.LEGACY_PROFILE_PATH, response_model=None)(
       _respond_profile
     )
     self.app.get(self.UNSUPPORTED_VERSION_PROFILE_PATH, response_model=None)(
       _respond_unsupported_version_profile
+    )
+    self.app.get(self.CART_ONLY_PROFILE_PATH, response_model=None)(
+      _respond_cart_only_profile
     )
 
     @self.app.get("/healthz")
