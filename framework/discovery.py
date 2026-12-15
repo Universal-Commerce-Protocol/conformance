@@ -69,27 +69,13 @@ class UcpProfile:
         if isinstance(cap, dict):
           name = cap.get("name")
           if name:
-            ver = cap.get("version", "")
-            ver_str = ver.get("root", "") if isinstance(ver, dict) else str(ver)
-            self.capabilities[name] = Capability(
-              name=name,
-              version=ver_str,
-              spec=cap.get("spec"),
-              schema_url=cap.get("schema"),
-            )
+            self._record_capability(name, cap)
     elif isinstance(caps_data, dict):
       for name, cap_list in caps_data.items():
         items = cap_list if isinstance(cap_list, list) else [cap_list]
         for cap in items:
           if isinstance(cap, dict):
-            ver = cap.get("version", "")
-            ver_str = ver.get("root", "") if isinstance(ver, dict) else str(ver)
-            self.capabilities[name] = Capability(
-              name=name,
-              version=ver_str,
-              spec=cap.get("spec"),
-              schema_url=cap.get("schema"),
-            )
+            self._record_capability(name, cap)
 
     # Extract payment handlers
     self.payment_handlers: set[str] = set()
@@ -127,6 +113,21 @@ class UcpProfile:
         self.services[svc_name] = (
           svc_items if isinstance(svc_items, list) else [svc_items]
         )
+
+  def _record_capability(self, name: str, cap: dict[str, Any]) -> None:
+    """Keep the latest advertised version and its metadata for each name."""
+    version = cap.get("version")
+    if isinstance(version, dict):
+      version = version.get("root")
+    version_str = "" if version is None else str(version)
+    current = self.capabilities.get(name)
+    if current is None or version_str >= current.version:
+      self.capabilities[name] = Capability(
+        name=name,
+        version=version_str,
+        spec=cap.get("spec"),
+        schema_url=cap.get("schema"),
+      )
 
   def supports_capability(
     self, capability_name: str, min_version: str | None = None

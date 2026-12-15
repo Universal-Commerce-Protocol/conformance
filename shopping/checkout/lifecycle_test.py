@@ -17,8 +17,13 @@
 import concurrent.futures
 import contextlib
 import threading
+from unittest import mock
 import uuid
+
 from absl.testing import absltest
+import httpx
+from ucp_sdk.models.schemas.shopping import checkout as checkout
+
 from framework.base_test import FLAGS
 from framework.decorators import (
   no_rule,
@@ -26,13 +31,12 @@ from framework.decorators import (
   spec_assert,
 )
 from shopping.base import (
+  ShoppingIntegrationTestBase,
   completion_problem,
   error_messages,
   get_valid_payment_payload,
   placed_order,
-  ShoppingIntegrationTestBase,
 )
-from ucp_sdk.models.schemas.shopping import checkout as checkout
 
 try:
   from ucp_sdk.models.schemas.shopping.payment import (
@@ -42,11 +46,9 @@ except ImportError:
   from ucp_sdk.models.schemas.common.types.payment import (
     Payment,
   )
-from ucp_sdk.models.schemas.shopping.types import buyer_update_request
 from ucp_sdk.models.schemas.shopping.types import (
+  buyer_update_request,
   fulfillment_group_update_request,
-)
-from ucp_sdk.models.schemas.shopping.types import (
   fulfillment_method_update_request,
   item_update_request,
   line_item_update_request,
@@ -298,6 +300,68 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     )
 
   @no_rule(
+    "checkout/index.md, Get Checkout and Complete Checkout: the Business "
+    "exposes the latest checkout state and a synchronously completed "
+    "checkout includes the placed order. Both are described without an "
+    "RFC 2119 keyword."
+  )
+  def test_get_checkout_after_lost_complete_response(self) -> None:
+    """Verify the Business exposes the placed order through Get Checkout."""
+    if self.ucp_version < "2026-08-25":
+      self.skip_not_applicable(
+        "lost-response fixture requires UCP 2026-08-25 or later"
+      )
+
+    checkout_data = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
+    checkout_id = checkout_data["id"]
+    checkout_url = self.get_shopping_url(f"/checkout-sessions/{checkout_id}")
+    discarded: list[httpx.Response] = []
+
+    def discard_complete_response(response: httpx.Response) -> None:
+      # Simulate response loss at the test-client boundary. The test keeps
+      # the Business's response to compare its order ID with the later Get.
+      response.read()
+      discarded.append(response)
+      raise httpx.ReadError(
+        "simulated loss of Complete response", request=response.request
+      )
+
+    hooks = self.client.event_hooks
+    with (
+      mock.patch.dict(
+        hooks, response=[*hooks["response"], discard_complete_response]
+      ),
+      self.assertRaisesRegex(httpx.ReadError, "simulated loss of Complete"),
+    ):
+      self.attempt_complete_checkout(checkout_id)
+
+    recovered = self.client.get(checkout_url, headers=self.get_headers())
+
+    self.assertLen(discarded, 1)
+    original_response = discarded[0]
+    self.assert_response_status(original_response, 200)
+    original = original_response.json()
+    if original.get("status") == "complete_in_progress":
+      self.skip_not_exercised(
+        "this fixture requires synchronous Complete Checkout"
+      )
+    self.assertEqual(
+      original.get("status"), "completed", msg=completion_problem(original)
+    )
+    original_order_id = (original.get("order") or {}).get("id")
+    self.assertTrue(original_order_id, "Complete response is missing order.id")
+
+    self.assert_response_status(recovered, 200)
+    checkout_data = recovered.json()
+    self.assertEqual(checkout_data.get("id"), checkout_id)
+    self.assertEqual(checkout_data.get("status"), "completed")
+    self.assertEqual(
+      (checkout_data.get("order") or {}).get("id"),
+      original_order_id,
+      "Get Checkout did not recover the original order ID",
+    )
+
+  @no_rule(
     "checkout/index.md, Status Values: 'ready_for_complete' means the session "
     "'has all necessary information' and 'No Action remains outstanding', "
     "with no keyword"
@@ -326,9 +390,9 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     data = response.json()
 
     if data.get("status") != "ready_for_complete":
-      self.skipTest(
-        f"Business reported status '{data.get('status')}', not"
-        " 'ready_for_complete'; nothing to check."
+      self.skip_not_exercised(
+        f"business reported status '{data.get('status')}', not"
+        " 'ready_for_complete'; nothing to check"
       )
     self.assertFalse(
       data.get("actions"),

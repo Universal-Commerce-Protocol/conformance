@@ -40,7 +40,13 @@ import dataclasses
 import unittest
 
 from framework.decorators import MARKER_KINDS, SpecMarker, spec_marker
-from framework.requirements import Catalog, CatalogError, Rule, load_catalog
+from framework.requirements import (
+  DRAFT,
+  Catalog,
+  CatalogError,
+  Rule,
+  load_catalog,
+)
 
 # strict: problems stop the run; warn: report only; off: no check.
 MODES = ("strict", "warn", "off")
@@ -167,6 +173,8 @@ def _rule_span(rule: Rule) -> str:
   """Return a short label for the releases that state a rule."""
   if rule.until is not None:
     return f"{rule.since}..<{rule.until}"
+  if rule.since == DRAFT:
+    return "draft only"
   return f"since {rule.since}"
 
 

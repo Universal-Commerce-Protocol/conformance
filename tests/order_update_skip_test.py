@@ -18,6 +18,7 @@
 from types import SimpleNamespace
 import unittest
 
+from framework.outcomes import NOT_EXERCISED, skip_category
 from shopping.base import ShoppingIntegrationTestBase
 
 
@@ -54,8 +55,10 @@ class PutOrderOrSkipTest(unittest.TestCase):
         case = _base_with_status(status)
         with self.assertRaises(unittest.SkipTest) as raised:
           case.put_order_or_skip("order_1", {"id": "order_1"})
-        self.assertIn(str(status), str(raised.exception))
-        self.assertIn("GET /orders/{id}", str(raised.exception))
+        category, detail = skip_category(str(raised.exception))
+        self.assertEqual(category, NOT_EXERCISED)
+        self.assertIn(str(status), detail)
+        self.assertIn("GET /orders/{id}", detail)
 
   def test_returns_response_when_supported(self) -> None:
     """A server that has PUT gets the request and the test sees its reply."""

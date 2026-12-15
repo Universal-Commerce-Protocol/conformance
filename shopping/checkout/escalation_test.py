@@ -116,7 +116,7 @@ class CheckoutEscalationTest(ShoppingIntegrationTestBase):
       if body.get("status") == "requires_escalation"
     ]
     if not escalated:
-      self.skipTest(
+      self.skip_not_exercised(
         "the business did not return requires_escalation on this path "
         f"(statuses seen: {[(s, b.get('status')) for s, b in observed]})"
       )
@@ -136,11 +136,13 @@ class CheckoutEscalationTest(ShoppingIntegrationTestBase):
         )
         parts = urlsplit(continue_url)
         self.assertTrue(
-          parts.scheme == "https" and parts.netloc,
+          parts.scheme == "https" and parts.hostname,
           f"{step} returned continue_url {continue_url!r}, which is not an "
           "absolute HTTPS URL",
         )
-        messages = body.get("messages") or []
+        messages = body.get("messages")
+        if messages is None:
+          messages = []
         self.assertIsInstance(
           messages,
           list,

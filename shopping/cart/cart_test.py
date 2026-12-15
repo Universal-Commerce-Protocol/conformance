@@ -52,6 +52,7 @@ from absl.testing import absltest
 from framework.decorators import partly
 from framework.decorators import requires_capability
 from framework.decorators import spec_assert
+from framework.outcomes import CAPABILITY, skip_reason
 from shopping.base import ShoppingIntegrationTestBase
 
 _CART_CAPABILITY = "dev.ucp.shopping.cart"
@@ -244,13 +245,15 @@ class CartTest(ShoppingIntegrationTestBase):
     """Discount codes applied to a cart survive conversion to a checkout."""
     if not self._discount_extends_cart():
       self.skipTest(
-        f"{_DISCOUNT_CAPABILITY} does not declare it extends "
-        f"{_CART_CAPABILITY}; skipping"
+        skip_reason(
+          CAPABILITY,
+          f"{_DISCOUNT_CAPABILITY} extending {_CART_CAPABILITY}",
+        )
       )
     code = self.fixture_ctx.get_test_discount_code()
     cart = self._create_cart(discounts={"codes": [code]})
     if not self._discount_applied(cart, code):
-      self.skipTest(f"discount code {code} did not apply to the cart; skipping")
+      self.skip_not_exercised(f"discount code {code} did not apply to the cart")
 
     checkout = self._convert(cart["id"])
 

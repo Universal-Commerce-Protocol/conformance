@@ -20,15 +20,22 @@ This module adds everything specific to the shopping vertical: fixtures,
 checkout payload builders and the checkout/order helpers the tests call.
 """
 
+from collections.abc import Callable
 import csv
 import json
 import logging
+import math
 from pathlib import Path
+import re
 import time
 from typing import Any, TypedDict
+from urllib.parse import urlsplit
 from framework.base_test import (
+  FLAGS,
   BaseIntegrationTest,
   flag_value,
+  merged_headers,
+  redact_secrets,
 )
 from framework.decorators import requires_capability
 import httpx
@@ -277,11 +284,16 @@ class AddressFixture(TypedDict, total=False):
 
 
 class CustomerFixture(TypedDict, total=False):
-  """A buyer the server under test knows, with any stored addresses."""
+  """A buyer the server under test knows, with any stored addresses.
+
+  `headers`, when declared, are the credentials that make a request
+  user-authenticated for this buyer, such as `Authorization: Bearer ...`.
+  """
 
   full_name: str
   email: str
   addresses: list[AddressFixture]
+  headers: dict[str, str]
 
 
 class DynamicFulfillmentCaseFixture(TypedDict):
@@ -298,8 +310,222 @@ class DynamicFulfillmentFixture(TypedDict):
   international: DynamicFulfillmentCaseFixture
 
 
+class OrderUpdateRequestFixture(TypedDict, total=False):
+  """A request that makes the server under test update a completed order.
+
+  `url` is a full URL, or a path on the server's own address; `method` is
+  POST unless given. `headers` are sent with the suite's usual ones, and a
+  `body` is sent as JSON. The placeholders `{order_id}` and
+  `{simulation_secret}` are filled in wherever they appear in the three.
+  """
+
+  method: str
+  url: str
+  headers: dict[str, str]
+  body: Any
+
+
+# The methods an `order_update_request` may name.
+ORDER_UPDATE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE", "GET"})
+# What the suite fills in an `order_update_request`: the order to update,
+# and the secret given with --simulation_secret.
+ORDER_ID_PLACEHOLDER = "{order_id}"
+SIMULATION_SECRET_PLACEHOLDER = "{simulation_secret}"
+
+
+def _is_header_map(value: Any) -> bool:
+  """Return whether a fixture value is an object of header names and values."""
+  return isinstance(value, dict) and all(
+    isinstance(name, str)
+    and name.strip()
+    and isinstance(content, str)
+    and content.strip()
+    for name, content in value.items()
+  )
+
+
+def _strings(value: Any) -> list[str]:
+  """Return the strings of a JSON value: itself, or its members' values."""
+  if isinstance(value, str):
+    return [value]
+  if isinstance(value, dict):
+    value = list(value.values())
+  if isinstance(value, list):
+    return [text for member in value for text in _strings(member)]
+  return []
+
+
+def _filled(value: Any, replacements: dict[str, str]) -> Any:
+  """Return a JSON value with the placeholders in its strings replaced."""
+  if isinstance(value, str):
+    if not replacements:
+      return value
+    pattern = re.compile("|".join(re.escape(key) for key in replacements))
+    return pattern.sub(lambda match: replacements[match.group(0)], value)
+  if isinstance(value, dict):
+    return {key: _filled(member, replacements) for key, member in value.items()}
+  if isinstance(value, list):
+    return [_filled(member, replacements) for member in value]
+  return value
+
+
+def uses_simulation_secret(declared: OrderUpdateRequestFixture) -> bool:
+  """Return whether an order update request carries `{simulation_secret}`."""
+  return any(
+    SIMULATION_SECRET_PLACEHOLDER in text
+    for text in _strings(
+      [declared.get("url"), declared.get("headers"), declared.get("body")]
+    )
+  )
+
+
+def describe_order_update_request(declared: OrderUpdateRequestFixture) -> str:
+  """Return a declared order update request as `METHOD url`, unfilled.
+
+  The placeholders stay as declared, so a skip or failure message that
+  quotes the request never shows the secret.
+  """
+  return f"{declared.get('method', 'POST')} {declared['url']}"
+
+
+def fill_order_update_request(
+  declared: OrderUpdateRequestFixture, order_id: str, secret: str | None
+) -> OrderUpdateRequestFixture:
+  """Return a declared order update request, filled in for one order.
+
+  The placeholders are replaced as plain text in the URL, the header
+  values and the strings of the body.
+
+  Args:
+    declared: The fixtures' `order_update_request`.
+    order_id: What `{order_id}` becomes.
+    secret: What `{simulation_secret}` becomes. None builds the request
+      without its secret: a header whose value carries the placeholder is
+      left out, and anywhere else the placeholder becomes nothing.
+
+  Returns:
+    The request to send: `method`, `url`, `headers`, and `body` when one
+    is declared.
+
+  """
+  headers = dict(declared.get("headers") or {})
+  if secret is None:
+    headers = {
+      name: content
+      for name, content in headers.items()
+      if SIMULATION_SECRET_PLACEHOLDER not in content
+    }
+  replacements = {
+    ORDER_ID_PLACEHOLDER: order_id,
+    SIMULATION_SECRET_PLACEHOLDER: secret or "",
+  }
+  filled = OrderUpdateRequestFixture(
+    method=declared.get("method", "POST"),
+    url=_filled(declared["url"], replacements),
+    headers=_filled(headers, replacements),
+  )
+  if "body" in declared:
+    filled["body"] = _filled(declared["body"], replacements)
+  return filled
+
+
+def _without_empties(value: Any) -> Any:
+  """Return a JSON value with its null and empty members left out.
+
+  An omitted `messages` and `"messages": []` say the same thing; comparing
+  snapshots shouldn't tell them apart. A member that is empty once its own
+  empties are left out (`{"events": []}`) goes the same way.
+  """
+  if isinstance(value, dict):
+    kept = {}
+    for key, member in value.items():
+      cleaned = _without_empties(member)
+      if cleaned is None or cleaned == [] or cleaned == {}:
+        continue
+      kept[key] = cleaned
+    return kept
+  if isinstance(value, list):
+    return [_without_empties(member) for member in value]
+  return value
+
+
+def snapshot_differences(
+  expected: Any, actual: Any, path: str = "$", reference: str = "Get Order"
+) -> list[str]:
+  """Return where two entity snapshots differ, as JSON paths with the values.
+
+  Args:
+    expected: The authoritative entity, as the reference operation returns
+      it.
+    actual: The entity another response or delivery carried.
+    path: The JSON path of the values compared, for the messages.
+    reference: What returned `expected`, named in the messages.
+
+  Returns:
+    One line per difference; none when the snapshots are the same once
+    null and empty members are left out of both. Values are compared as
+    JSON has them, so `0` and `false` differ, as do `1` and `true`.
+
+  """
+  return _differences(
+    _without_empties(expected), _without_empties(actual), path, reference
+  )
+
+
+def _differences(
+  expected: Any, actual: Any, path: str, reference: str
+) -> list[str]:
+  """Return where two JSON values differ, their empties already left out."""
+  if isinstance(expected, dict) and isinstance(actual, dict):
+    found = []
+    for key in sorted(set(expected) | set(actual)):
+      member = f"{path}.{key}"
+      if key not in actual:
+        found.append(f"{member}: missing ({reference} has {expected[key]!r})")
+      elif key not in expected:
+        found.append(f"{member}: extra ({actual[key]!r}; {reference} has none)")
+      else:
+        found += _differences(expected[key], actual[key], member, reference)
+    return found
+  if isinstance(expected, list) and isinstance(actual, list):
+    if len(expected) != len(actual):
+      return [f"{path}: {len(actual)} entries, {reference} has {len(expected)}"]
+    return [
+      line
+      for index, (want, got) in enumerate(zip(expected, actual, strict=True))
+      for line in _differences(want, got, f"{path}[{index}]", reference)
+    ]
+  # In Python `0 == False` and `1 == True`; in JSON a number is no boolean.
+  if isinstance(expected, bool) != isinstance(actual, bool) or (
+    expected != actual
+  ):
+    return [f"{path}: {actual!r}, {reference} has {expected!r}"]
+  return []
+
+
 class DynamicFixtureContext:
-  """Context for loading dynamic test fixtures from configuration."""
+  """Context for loading dynamic test fixtures from configuration.
+
+  The keys a server may leave out of `test_fixtures` are its *triggers*:
+  each names a situation a test needs the server to be able to produce, such
+  as a known customer with stored addresses. `TRIGGERS` lists them with the
+  getter that reads each; a getter returns None when the key is absent or
+  malformed, and `ShoppingIntegrationTestBase.require_trigger` turns that
+  into a skip that names the key. The keys are described in
+  `shopping/fixtures/README.md`.
+  """
+
+  # Each trigger key and the getter that reads it, in the README's order.
+  TRIGGERS = {
+    "valid_discount_code_2": "get_test_discount_code_2",
+    "valid_fixed_discount_code": "get_test_fixed_discount_code",
+    "known_customer": "get_known_customer",
+    "known_customer_without_address": "get_known_customer_without_address",
+    "free_shipping_min_subtotal": "get_free_shipping_min_subtotal",
+    "free_shipping_item_sku": "get_free_shipping_item_sku",
+    "dynamic_fulfillment": "get_dynamic_fulfillment",
+    "order_update_request": "get_order_update_request",
+  }
 
   def __init__(
     self,
@@ -318,6 +544,27 @@ class DynamicFixtureContext:
     else:
       self._config = {}
     self._fallback_config = fallback_config or {}
+
+  def trigger(self, name: str) -> Any:
+    """Return what the server declares for a trigger, or None if nothing.
+
+    Args:
+      name: A key of `TRIGGERS`.
+
+    Returns:
+      The key's value as its getter reads it, or None when the server
+      declares no such key, or a malformed one.
+
+    Raises:
+      KeyError: If the name isn't a trigger. That is a mistake in a test,
+        not a gap in the fixtures, so it isn't a skip.
+
+    """
+    if name not in self.TRIGGERS:
+      raise KeyError(
+        f"{name!r} is not a trigger; see DynamicFixtureContext.TRIGGERS"
+      )
+    return getattr(self, self.TRIGGERS[name])()
 
   def get_test_sku(self) -> str:
     """Get the test SKU or item ID to use in checkout tests."""
@@ -431,39 +678,50 @@ class DynamicFixtureContext:
       return str(val)
     return "SPRING20"
 
+  @staticmethod
+  def _non_blank_string(val: Any) -> str | None:
+    """Read a trigger that is a string; None when it is blank or isn't one.
+
+    A code or a SKU is a non-blank string, returned as declared. An empty
+    string, or a number in its place, is a malformed key and reads as an
+    absent one, so the test that needs it skips instead of sending the
+    server a value the fixtures never gave.
+    """
+    if isinstance(val, str) and val.strip():
+      return val
+    return None
+
   def get_test_discount_code_2(self) -> str | None:
-    """Get a second valid discount code for tests."""
+    """Get a second valid discount code for tests.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
     val = self._config.get("test_discount_code_2")
     if val is None:
       val = self._fallback_config.get("test_discount_code_2")
     if val is not None:
-      return str(val)
+      return self._non_blank_string(val)
 
-    val = self._config.get("test_fixtures", {}).get("valid_discount_code_2")
-    if val is None:
-      val = self._fallback_config.get("test_fixtures", {}).get(
-        "valid_discount_code_2"
-      )
-    if val is not None:
-      return str(val)
-    return None
+    return self._non_blank_string(
+      self._get_test_fixture("valid_discount_code_2")
+    )
 
   def get_test_fixed_discount_code(self) -> str | None:
-    """Get a valid fixed discount code for tests."""
+    """Get a valid fixed discount code for tests.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
     val = self._config.get("test_fixed_discount_code")
     if val is None:
       val = self._fallback_config.get("test_fixed_discount_code")
     if val is not None:
-      return str(val)
+      return self._non_blank_string(val)
 
-    val = self._config.get("test_fixtures", {}).get("valid_fixed_discount_code")
-    if val is None:
-      val = self._fallback_config.get("test_fixtures", {}).get(
-        "valid_fixed_discount_code"
-      )
-    if val is not None:
-      return str(val)
-    return None
+    return self._non_blank_string(
+      self._get_test_fixture("valid_fixed_discount_code")
+    )
 
   def get_expected_discount_percentage(self, default=0.0) -> float:
     """Get expected discount percentage (e.g. 10.0 for 10%)."""
@@ -506,10 +764,43 @@ class DynamicFixtureContext:
 
   def _get_test_fixture(self, key: str) -> Any:
     """Look up a key under test_fixtures in config, then fallback config."""
-    val = self._config.get("test_fixtures", {}).get(key)
+    fixtures = self._config.get("test_fixtures")
+    val = fixtures.get(key) if isinstance(fixtures, dict) else None
     if val is None:
-      val = self._fallback_config.get("test_fixtures", {}).get(key)
+      fallback = self._fallback_config.get("test_fixtures")
+      val = fallback.get(key) if isinstance(fallback, dict) else None
     return val
+
+  @staticmethod
+  def _customer_fixture(val: Any) -> CustomerFixture | None:
+    """Read a customer fixture; None when it is absent or malformed.
+
+    A customer needs an `email`, a non-blank string. Its optional `headers`
+    must be an object of header names and values, each a non-blank string.
+    Its optional `addresses` must be a list of address objects, each carrying
+    at least one non-`id`, non-null field so it cannot match vacuously.
+    """
+    if not isinstance(val, dict):
+      return None
+    email = val.get("email")
+    if not (isinstance(email, str) and email.strip()):
+      return None
+    headers = val.get("headers")
+    if headers is not None and not _is_header_map(headers):
+      return None
+    addresses = val.get("addresses")
+    if addresses is not None and not (
+      isinstance(addresses, list)
+      and all(
+        isinstance(addr, dict)
+        and any(
+          field != "id" and value is not None for field, value in addr.items()
+        )
+        for addr in addresses
+      )
+    ):
+      return None
+    return CustomerFixture(val)
 
   def get_known_customer(self) -> CustomerFixture | None:
     """Get a buyer the server knows and stores addresses for, if configured.
@@ -517,35 +808,46 @@ class DynamicFixtureContext:
     Returns None when the server under test declares no such customer, in
     which case the stored-address tests skip.
     """
-    val = self._get_test_fixture("known_customer")
-    if isinstance(val, dict) and val.get("email"):
-      return CustomerFixture(val)
-    return None
+    return self._customer_fixture(self._get_test_fixture("known_customer"))
 
   def get_known_customer_without_address(self) -> CustomerFixture | None:
     """Get a buyer the server knows but has no stored addresses for."""
-    val = self._get_test_fixture("known_customer_without_address")
-    if isinstance(val, dict) and val.get("email"):
-      return CustomerFixture(val)
-    return None
+    return self._customer_fixture(
+      self._get_test_fixture("known_customer_without_address")
+    )
 
   def get_free_shipping_min_subtotal(self) -> int | None:
     """Get the subtotal threshold for free shipping in minor units.
 
     Returns None when the server under test declares no order-value
-    free-shipping promotion, in which case the threshold test skips.
+    free-shipping promotion, in which case the threshold test skips. A
+    threshold that isn't an amount skips it too: the key takes a number of
+    major units, zero or more (a numeric string is read as one). A boolean,
+    a value that is no number, a negative one and a non-finite one are all
+    malformed.
     """
     val = self._get_test_fixture("free_shipping_min_subtotal")
-    if val is None:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
       return None
-    return int(round(float(val) * 100))
+    try:
+      amount = float(val)
+    except (ValueError, OverflowError):
+      return None
+    if (
+      not math.isfinite(amount) or not math.isfinite(amount * 100) or amount < 0
+    ):
+      return None
+    return int(round(amount * 100))
 
   def get_free_shipping_item_sku(self) -> str | None:
-    """Get the SKU of an item eligible for item-based free shipping."""
-    val = self._get_test_fixture("free_shipping_item_sku")
-    if val is None:
-      return None
-    return str(val)
+    """Get the SKU of an item eligible for item-based free shipping.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("free_shipping_item_sku")
+    )
 
   def get_dynamic_fulfillment(self) -> DynamicFulfillmentFixture | None:
     """Get destination/option pairs for dynamic fulfillment tests.
@@ -564,17 +866,68 @@ class DynamicFixtureContext:
       return None
     domestic = val["domestic"]
     international = val["international"]
-    if not isinstance(domestic.get("destination"), dict) or not isinstance(
-      domestic.get("expected_option_id"), str
+    if (
+      not isinstance(domestic.get("destination"), dict)
+      or self._non_blank_string(domestic.get("expected_option_id")) is None
     ):
       return None
-    if not isinstance(international.get("destination"), dict) or not isinstance(
-      international.get("expected_option_id"), str
+    if (
+      not isinstance(international.get("destination"), dict)
+      or self._non_blank_string(international.get("expected_option_id")) is None
     ):
       return None
     return DynamicFulfillmentFixture(
       domestic=domestic, international=international
     )
+
+  def get_order_update_request(self) -> OrderUpdateRequestFixture | None:
+    """Get the request that makes the server update a completed order.
+
+    A business updates an order by its own means, a shipment or a refund,
+    and the specification defines no operation for it. A server that can be
+    asked to declares the request here: a `url` (a full http or https URL,
+    or a path on the server's own address) and optionally a `method` (POST
+    when absent), `headers` and a JSON `body`.
+
+    Returns:
+      The request, its method in upper case and its placeholders as
+      declared, or None when the key is absent or malformed.
+
+    """
+    val = self._get_test_fixture("order_update_request")
+    if not isinstance(val, dict):
+      return None
+    url = val.get("url")
+    if not isinstance(url, str):
+      return None
+    if url.startswith("/"):
+      if url.startswith("//"):
+        return None
+    elif url.startswith(("http://", "https://")):
+      # `https://:80/...` and `https://user@/...` have a netloc and no
+      # host, so it is the host that is asked for.
+      try:
+        host = urlsplit(url).hostname
+      except ValueError:
+        return None
+      if not host:
+        return None
+    else:
+      return None
+    method = val.get("method", "POST")
+    if (
+      not isinstance(method, str) or method.upper() not in ORDER_UPDATE_METHODS
+    ):
+      return None
+    headers = val.get("headers")
+    if headers is not None and not _is_header_map(headers):
+      return None
+    request = OrderUpdateRequestFixture(
+      method=method.upper(), url=url, headers=dict(headers or {})
+    )
+    if val.get("body") is not None:
+      request["body"] = val["body"]
+    return request
 
 
 ConfiguredFixtureContext = DynamicFixtureContext
@@ -730,6 +1083,32 @@ def completion_problem(body: Any) -> str | None:
   return f"{head}; the business reported:\n{describe_messages(errors)}"
 
 
+def refusal_problem(body: Any, operation: str, status: int = 200) -> str | None:
+  """Say why a 200 or 201 answer to `operation` is not a checkout, or None.
+
+  A business may refuse a create, an update or a read in-band: HTTP 200
+  with an Error Response, `ucp.status: "error"` and no resource
+  (checkout/index.md: "no resource is included in the response body"). A test
+  that reads the answer as the checkout would then find nothing where it looks
+  for a value, and a test that checks a value is absent would pass. A body
+  that is not a JSON object, such as a page from a proxy, is no checkout
+  either; it is quoted up to 500 characters.
+  """
+  if not isinstance(body, dict):
+    return (
+      f"{operation} answered HTTP {status} with no JSON object:"
+      f" {repr(body)[:500]}"
+    )
+  if body.get("id") and (body.get("ucp") or {}).get("status") != "error":
+    return None
+  return (
+    f"{operation} answered HTTP {status} with an Error Response instead of the"
+    " checkout (ucp.status"
+    f" {(body.get('ucp') or {}).get('status')!r}, id {body.get('id')!r});"
+    f" the business reported:\n{describe_messages(error_messages(body))}"
+  )
+
+
 # Every shopping test needs the checkout capability; declaring it here makes
 # BaseIntegrationTest skip before it starts the agent profile server.
 @requires_capability("dev.ucp.shopping.checkout")
@@ -808,7 +1187,8 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     only Get Order, and order changes reach the platform through the Order
     Event Webhook. Some sample servers expose PUT as their own endpoint, so
     tests that use it still run there, but a server that follows the spec
-    answers 404 or 405 and the test is skipped instead of failing.
+    answers 404 or 405 and the test is skipped, as not exercised, instead
+    of failing.
 
     Args:
       order_id: The order to update.
@@ -824,12 +1204,251 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       headers=self.get_headers(),
     )
     if response.status_code in ORDER_UPDATE_UNSUPPORTED_STATUSES:
-      self.skipTest(
+      self.skip_not_exercised(
         f"PUT /orders/{{id}} returned {response.status_code}; the spec "
         "defines only GET /orders/{id}, so the server is not required to "
         "support order updates"
       )
     return response
+
+  def get_order(self, order_id: str) -> dict[str, Any]:
+    """Return an order as Get Order answers it now."""
+    response = self.client.get(
+      self.get_order_url(order_id), headers=self.get_headers()
+    )
+    self.assert_response_status(response, 200)
+    return response.json()
+
+  def send_order_update_request(
+    self, order_id: str, secret: str | None
+  ) -> httpx.Response:
+    """Send the fixtures' `order_update_request` for an order.
+
+    The request goes out with the suite's usual headers and the declared
+    ones, which replace any of the same name. The answer comes back as it
+    is, for a test of the request itself; `request_order_update` is the
+    call for a test that needs the order updated.
+
+    Args:
+      order_id: What `{order_id}` becomes.
+      secret: What `{simulation_secret}` becomes: `FLAGS.simulation_secret`
+        for the request as the fixtures mean it, another value for a wrong
+        secret, or None for the request without its secret (see
+        `fill_order_update_request`).
+
+    Returns:
+      The server's response, whatever its status.
+
+    """
+    declared = self.require_trigger("order_update_request")
+    request = fill_order_update_request(declared, order_id, secret)
+    content = {"json": request["body"]} if "body" in request else {}
+    return self.client.request(
+      request["method"],
+      request["url"],
+      headers=merged_headers(self.get_headers(), request["headers"]),
+      **content,
+    )
+
+  def request_order_update(self, order_id: str) -> httpx.Response:
+    """Ask the business to update an order, or skip where it can't be asked.
+
+    A business updates an order by its own means, a shipment or a refund;
+    the specification defines no operation for it, so the fixtures declare
+    the request that makes the server under test do it (the sample
+    server's is its /testing/simulate-shipping hook). Without one the test
+    skips as "no trigger declared", and so it does when the server answers
+    the declared request with 404 or 405: the request is another server's.
+    A 401 or 403 is the run's own credential refused, the secret given
+    with --simulation_secret or a header the fixtures declare, and skips
+    as an environment problem. Any other answer outside 2xx fails the test.
+
+    Args:
+      order_id: The order to update.
+
+    Returns:
+      The server's 2xx response.
+
+    """
+    declared = self.require_trigger("order_update_request")
+    sent = describe_order_update_request(declared)
+    response = self.send_order_update_request(order_id, FLAGS.simulation_secret)
+    status = response.status_code
+    if status in (404, 405):
+      self.skip_no_trigger(
+        "an order_update_request the server has an endpoint for (it "
+        f"answered {sent} with {status})"
+      )
+    if status in (401, 403):
+      if uses_simulation_secret(declared):
+        self.skip_environment(
+          f"the simulation secret was rejected ({sent} -> {status}); pass "
+          "--simulation_secret matching the server under test"
+        )
+      self.skip_environment(
+        f"the server refused the order_update_request ({sent} -> {status}); "
+        "check the credentials its headers declare in test_fixtures"
+      )
+    self.assertTrue(
+      response.is_success,
+      f"The order_update_request failed: {sent} answered {status}, not a "
+      f"2xx. Response: {redact_secrets(response.text)}",
+    )
+    return response
+
+  # How long an order update's delivery is waited for: the receiver is read
+  # every tenth of a second, for up to five seconds.
+  ORDER_UPDATE_POLLS = 50
+  ORDER_UPDATE_POLL_SECONDS = 0.1
+
+  def trigger_order_update(
+    self, order_id: str, deliveries: Callable[[], list[dict[str, Any]]]
+  ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Have the business update an order, and wait for the update's delivery.
+
+    Reads the order, sends the fixtures' request (`request_order_update`),
+    and waits for a delivery that shows the order changed: one that arrives
+    after the request and carries an order that differs from the order as
+    it was. Without the trigger the test skips before it reads the order,
+    so a server that declares none is asked nothing.
+
+    What the update is, a shipment or a refund, is the business's own
+    affair; the tests ask only that the order changed. A request that
+    changes nothing, in what Get Order returns or in a delivery, has
+    updated nothing, so the test skips, naming the trigger. An order that
+    Get Order shows changed, with no delivery that shows it, fails the test
+    (order/index.md, Events: Businesses MUST send the full order entity on
+    updates).
+
+    Args:
+      order_id: The order to update. Its "Order created" delivery has
+        arrived.
+      deliveries: Returns the deliveries the test's receiver holds for the
+        order, in the order they arrived.
+
+    Returns:
+      The order as Get Order returned it before the request, and the
+      deliveries after the request that show it changed, at least one.
+
+    """
+    declared = self.require_trigger("order_update_request")
+    before = self.get_order(order_id)
+    seen = len(deliveries())
+    response = self.request_order_update(order_id)
+
+    def updates() -> list[dict[str, Any]]:
+      return [
+        delivery
+        for delivery in deliveries()[seen:]
+        if snapshot_differences(before, delivery.get("payload"))
+      ]
+
+    for _ in range(self.ORDER_UPDATE_POLLS):
+      if updates():
+        break
+      time.sleep(self.ORDER_UPDATE_POLL_SECONDS)
+    found = updates()
+    if found:
+      return before, found
+
+    sent = describe_order_update_request(declared)
+    changes = snapshot_differences(
+      before, self.get_order(order_id), reference="the order as it was"
+    )
+    if not changes:
+      self.skip_no_trigger(
+        f"an order_update_request that changes the order ({sent} answered "
+        f"{response.status_code}, and afterwards Get Order returned the "
+        "order as it was and no delivery showed a change)"
+      )
+    followed = len(deliveries()) - seen
+    self.fail(
+      "No order-event webhook showed the order's update (order/index.md, "
+      "Events: Businesses MUST send the full order entity on updates). "
+      f"After {sent}, Get Order returns a changed order:\n  "
+      + "\n  ".join(changes)
+      + (
+        f"\nThe deliveries that followed ({followed}) carry the order as "
+        "it was."
+        if followed
+        else "\nNo delivery followed."
+      )
+    )
+
+  def require_trigger(self, name: str) -> Any:
+    """Return what the fixtures declare for a trigger, or skip the test.
+
+    The skip reads "no trigger declared: <name>", which names the key of
+    `test_fixtures` to add (see `shopping/fixtures/README.md`). A test that
+    needs more of a declared trigger, such as a known customer with two
+    stored addresses, checks that itself and skips with `skip_no_trigger`,
+    naming the key and the shape it needs.
+
+    Args:
+      name: A key of `DynamicFixtureContext.TRIGGERS`.
+
+    Returns:
+      The key's value, as its getter reads it.
+
+    """
+    value = self.fixture_ctx.trigger(name)
+    if value is None:
+      self.skip_no_trigger(name)
+    return value
+
+  # The first release whose identity-linking page says a business MUST NOT
+  # return stored user-specific state unless the request is
+  # user-authenticated and authorized (common/identity-linking/index.md,
+  # Business-Populated Response Values). The catalog doesn't cover that
+  # page, so the release is named here instead of read from a rule.
+  STORED_STATE_NEEDS_USER_AUTH_SINCE = "2026-08-25"
+
+  def act_as(
+    self,
+    customer: CustomerFixture,
+    *,
+    key: str = "known_customer",
+    expects_stored_state: bool = True,
+  ) -> None:
+    """Make the test's requests, from here on, as a known customer.
+
+    The customer's `headers`, when the fixtures declare any, are what makes
+    a request user-authenticated (`Authorization: Bearer ...`, say).
+    `get_headers` adds them to every request the test sends afterwards,
+    the helpers' own included.
+
+    Without them a request names the buyer by email and nothing more. Up to
+    2026-04-08 no rule speaks of that, and the sample server fills in a
+    buyer's saved addresses from the email alone. From 2026-08-25 a
+    business MUST NOT return stored user-specific state unless the request
+    is user-authenticated, so a test that expects that state back cannot
+    ask it of an email: against such a server it skips, naming what the
+    fixtures lack.
+
+    Args:
+      customer: The `known_customer` or `known_customer_without_address`
+        fixture.
+      key: The fixture key the customer came from, for the skip reason.
+      expects_stored_state: Whether the test expects the business to
+        recognize the customer and answer from what it stores for them.
+        False for a test that only needs a buyer the business knows.
+
+    """
+    headers = dict(customer.get("headers") or {})
+    if (
+      not headers
+      and expects_stored_state
+      and self.server_implements(
+        self.STORED_STATE_NEEDS_USER_AUTH_SINCE, "dev.ucp.shopping.checkout"
+      )
+    ):
+      self.skip_no_trigger(
+        f"{key} with headers that authenticate the user (from "
+        f"{self.STORED_STATE_NEEDS_USER_AUTH_SINCE} a business MUST NOT "
+        "return stored user state to a request that is not "
+        "user-authenticated)"
+      )
+    self.user_headers = headers or None
 
   def assert_totals_consistent(
     self, checkout_obj, expected_subtotal, expected_discount=0
@@ -1028,13 +1647,29 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       headers=request_headers,
     )
     self.assert_response_status(response, [200, 201])
-    checkout_data = response.json()
+    checkout_data = self.checkout_from(response, "Create Checkout")
 
     if select_fulfillment:
-      checkout_data = self.ensure_fulfillment_ready(checkout_data["id"])
+      checkout_data = self.ensure_fulfillment_ready(
+        checkout_data["id"], context=context
+      )
     self.note_error_messages(checkout_data, "The new checkout")
 
     return checkout_data
+
+  def checkout_from(self, response: httpx.Response, operation: str) -> Any:
+    """Return the checkout a 200/201 answer carries; fail on a refusal.
+
+    See `refusal_problem`: an in-band Error Response is not the checkout.
+    """
+    try:
+      body = response.json()
+    except ValueError:
+      body = response.text
+    problem = refusal_problem(body, operation, response.status_code)
+    if problem:
+      self.fail(problem)
+    return body
 
   def note_error_messages(self, body: Any, where: str) -> None:
     """Log the error messages a response carries, so they are not lost.
@@ -1251,13 +1886,27 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       f" got: {response.text[:500]}",
     )
 
-  def ensure_fulfillment_ready(self, checkout_id: str) -> Any:
-    """Ensure a fulfillment option is selected for the checkout."""
+  def ensure_fulfillment_ready(
+    self, checkout_id: str, context: Any | None = None
+  ) -> Any:
+    """Ensure a fulfillment option is selected for the checkout.
+
+    Args:
+      checkout_id: The checkout to get ready.
+      context: The `context` the platform means to be in effect. Update
+        Checkout is a full replacement, so a caller that set `context` on the
+        create has to say so here too: a business is free not to echo
+        `context` back, and without this the updates below would rebuild
+        their bodies from a response that does not carry it and would
+        silently rescind it.
+
+    """
     response = self.client.get(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
       headers=self.get_headers(),
     )
-    checkout_data = response.json()
+    self.assert_response_status(response, 200)
+    checkout_data = self.checkout_from(response, "Get Checkout")
 
     def is_ready(data):
       if not data.get("fulfillment") or not data["fulfillment"].get("methods"):
@@ -1281,31 +1930,31 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
     if not has_destinations:
+      destination = self.fixture_ctx.get_test_destination()
       address = {
         "id": "dest_default",
-        "street_address": "123 Default St",
-        "address_locality": "City",
-        "address_region": "State",
-        "postal_code": "12345",
-        "address_country": "US",
+        "type": "shipping_address",
+        "street_address": destination["street_address"],
+        "address_locality": destination["address_locality"],
+        "address_region": destination["address_region"],
+        "postal_code": destination["postal_code"],
+        "address_country": destination["address_country"],
       }
-      method_id = None
-      if checkout_data.get("fulfillment") and checkout_data["fulfillment"].get(
-        "methods"
-      ):
-        method_id = checkout_data["fulfillment"]["methods"][0].get("id")
-
+      methods = (checkout_data.get("fulfillment") or {}).get("methods") or [{}]
+      method = methods[0]
       method_payload = {
+        "id": method.get("id") or "method_1",
         "type": "shipping",
+        "line_item_ids": method.get("line_item_ids")
+        or [item.id for item in checkout_obj.line_items],
         "destinations": [address],
         "selected_destination_id": "dest_default",
       }
-      if method_id:
-        method_payload["id"] = method_id
 
       checkout_data = self.update_checkout_session(
         checkout_obj,
         fulfillment={"methods": [method_payload]},
+        context=context,
       )
       checkout_obj = f_models.Checkout(**checkout_data)
 
@@ -1318,6 +1967,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       checkout_data = self.update_checkout_session(
         checkout_obj,
         fulfillment={"methods": [method_payload]},
+        context=context,
       )
       checkout_obj = f_models.Checkout(**checkout_data)
 
@@ -1339,6 +1989,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       checkout_data = self.update_checkout_session(
         checkout_obj,
         fulfillment={"methods": [method_payload]},
+        context=context,
       )
 
     return checkout_data
@@ -1358,7 +2009,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
   def ensure_buyer(
-    self, checkout_data: dict[str, Any], buyer: dict[str, Any] | None = None
+    self,
+    checkout_data: dict[str, Any],
+    buyer: dict[str, Any] | None = None,
+    context: Any | None = None,
   ) -> dict[str, Any]:
     """Put a buyer on the checkout when it has none; return the checkout.
 
@@ -1370,6 +2024,12 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       checkout_data: The checkout as last read.
       buyer: The buyer to set. None keeps a buyer the checkout already has
         and otherwise sets `DEFAULT_BUYER`.
+      context: The `context` the platform means to be in effect, for the same
+        reason `ensure_fulfillment_ready` takes one. This PUT is a full
+        replacement built from `checkout_data`, and a business is free to
+        echo back neither `context` nor `buyer`, so a caller whose claim has
+        to survive the completion says so here rather than relying on the
+        response to carry it.
 
     """
     current = checkout_data.get("buyer") or {}
@@ -1378,7 +2038,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         return checkout_data
       buyer = self.DEFAULT_BUYER
     checkout_obj = f_models.Checkout(**checkout_data)
-    updated = self.update_checkout_session(checkout_obj, buyer=buyer)
+    updated = self.update_checkout_session(
+      checkout_obj, buyer=buyer, context=context
+    )
     self.note_error_messages(updated, "Update Checkout (buyer)")
     return updated
 
@@ -1388,7 +2050,11 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
   COMPLETION_POLL_SECONDS = 0.5
 
   def settle_completion(
-    self, checkout_id: str, body: dict[str, Any]
+    self,
+    checkout_id: str,
+    body: dict[str, Any],
+    *,
+    read_response: Callable[[httpx.Response], dict[str, Any]] | None = None,
   ) -> dict[str, Any]:
     """Follow an accepted completion with Get Checkout until it settles.
 
@@ -1396,6 +2062,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     still processing it; the platform polls Get Checkout, never Complete
     Checkout again (checkout/index.md, Accepted completion). Any other
     status is returned as is.
+
+    A caller can supply a reader to validate each raw polling response before
+    returning its checkout body.
     """
     for _ in range(self.COMPLETION_POLLS):
       if body.get("status") != "complete_in_progress":
@@ -1405,8 +2074,11 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
         headers=self.get_headers(),
       )
-      self.assert_response_status(response, 200)
-      body = response.json()
+      if read_response is None:
+        self.assert_response_status(response, 200)
+        body = response.json()
+      else:
+        body = read_response(response)
     return body
 
   def complete_checkout_session(
@@ -1414,6 +2086,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     checkout_id: str,
     payment_payload: dict[str, Any] | None = None,
     buyer: dict[str, Any] | None = None,
+    context: Any | None = None,
   ) -> Any:
     """Complete a checkout session and return the completed checkout.
 
@@ -1425,9 +2098,14 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
 
     Tests that want to see what the business answers to a completion as
     is, without this preparation, use `attempt_complete_checkout`.
+
+    Both helpers it drives send a full replacement body, so a test whose
+    checkout carries a `context` it set passes that `context` here too: a
+    business may echo back neither `context` nor `buyer`, and either omission
+    would otherwise rescind the claim before the completion this call makes.
     """
-    checkout_data = self.ensure_fulfillment_ready(checkout_id)
-    checkout_data = self.ensure_buyer(checkout_data, buyer)
+    checkout_data = self.ensure_fulfillment_ready(checkout_id, context=context)
+    checkout_data = self.ensure_buyer(checkout_data, buyer, context=context)
     response = self.attempt_complete_checkout(checkout_id, payment_payload)
     self.assert_response_status(response, 200)
     body = self.settle_completion(checkout_id, response.json())
@@ -1458,6 +2136,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     fulfillment: Any | None = None,
     discounts: Any | None = None,
     platform: Any | None = None,
+    context: Any | None = None,
   ) -> dict[str, Any]:
     """Build the body of an Update Checkout request, as JSON.
 
@@ -1481,6 +2160,17 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       discounts = to_json(getattr(checkout_obj, "discounts", None))
     if platform is None:
       platform = to_json(getattr(checkout_obj, "platform", None))
+    if context is None:
+      # Carried over like every other optional member, from the checkout the
+      # caller passed in. A test that puts something in `context`, an
+      # eligibility claim for instance, and then drives the checkout through
+      # `ensure_fulfillment_ready` had it rescinded here on a
+      # full-replacement server before the completion it was testing.
+      #
+      # This fallback reads the BUSINESS response, which is allowed not to
+      # carry `context` at all, so a caller whose claim has to survive the
+      # update passes it explicitly rather than relying on this.
+      context = to_json(getattr(checkout_obj, "context", None))
 
     if line_items is None:
       line_items = []
@@ -1524,6 +2214,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       fulfillment=fulfillment,
       discounts=discounts,
       platform=platform,
+      context=context,
     )
     return update_payload.model_dump(
       mode="json", by_alias=True, exclude_none=True
@@ -1539,6 +2230,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     fulfillment: Any | None = None,
     discounts: Any | None = None,
     platform: Any | None = None,
+    context: Any | None = None,
     headers: dict[str, str] | None = None,
   ) -> Any:
     """Update a checkout session; return the response JSON.
@@ -1561,8 +2253,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         fulfillment=fulfillment,
         discounts=discounts,
         platform=platform,
+        context=context,
       ),
       headers=request_headers,
     )
     self.assert_response_status(response, 200)
-    return response.json()
+    return self.checkout_from(response, "Update Checkout")

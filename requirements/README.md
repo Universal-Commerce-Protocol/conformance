@@ -170,8 +170,9 @@ pytest:
 
 - **Problems** stop the run: a test with no marker, or an ID that isn't in the
   catalog, was retired, or the review found isn't a rule.
-- **Warnings** don't: a rule this suite can't test, or one outside the
-  capabilities the test requires.
+- **Warnings** don't: a rule this suite can't test, one outside the
+  capabilities the test requires, or a `@spec_assert` marker that mixes rules
+  from different releases.
 
 `--dry-run` runs the check without a server. `--requirements_check=warn`
 (or `--requirements-check=warn`, also accepted by pytest) reports problems
@@ -218,7 +219,9 @@ the pinned specification, as before.
 ## Why a test was skipped
 
 Every other skip says why, with a reason that starts with its category. A
-test skips through one of the base class's methods, which write the prefix:
+test skips through one of the base class's methods, which write the prefix
+(a shopping test asks for a fixture key with `self.require_trigger("<key>")`,
+which skips the same way; see `shopping/fixtures/README.md`):
 
 | Method                    | Reason starts with           | For                                                                                                                                                    |
 | ------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -227,13 +230,6 @@ test skips through one of the base class's methods, which write the prefix:
 | `skip_not_exercised(...)` | `not exercised:`             | The server's responses gave the test nothing to check: an optional feature it doesn't use, such as discount `allocations[]`, or data they didn't carry |
 | (the framework)           | `capability not advertised:` | A capability the test requires, from `@requires_capability`, that the server doesn't advertise                                                         |
 | `skipTest(...)`           | anything else                | Another reason, such as a check on hold for a specification fix; the report counts it as "other reason"                                                |
-
-`BaseIntegrationTest` already emits `environment:` (for a missing server URL
-or unreachable webhook port) and `capability not advertised:` (for
-`@requires_capability`). Existing shopping tests still call plain
-`skipTest(...)` — counted as "other reason" — until they are migrated to
-`skip_no_trigger`, `skip_environment`, and `skip_not_exercised` in a
-follow-up.
 
 The runner's summary breaks the skips down by reason. In the coverage
 report, a rule whose tests all skipped or didn't run is "not run", and

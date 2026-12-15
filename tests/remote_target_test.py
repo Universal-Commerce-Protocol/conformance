@@ -14,6 +14,7 @@
 
 """Tests for the options that point the suite at a server elsewhere."""
 
+import asyncio
 import contextlib
 import io
 import json
@@ -24,15 +25,24 @@ import unittest
 from unittest import mock
 
 from absl.testing import flagsaver
-import runner
 from framework.agent_profile_server import AgentProfileServer
-from framework.base_test import agent_profile_url, flag_value, is_local_url
+from framework.base_test import (
+  agent_profile_url,
+  flag_value,
+  is_local_url,
+  unsupported_version_profile_url,
+)
 from framework.discovery import resolve_discovery_url
+from framework.outcomes import ENVIRONMENT, skip_category
+import httpx
+import runner
 from shopping.base import (
   DEFAULT_SHOPPING_FIXTURES,
+  DynamicFixtureContext,
   fixture_paths,
   shopping_rest_endpoint,
 )
+from shopping.checkout import protocol_test
 from ucp_sdk.models.schemas.ucp import PlatformSchema
 
 
@@ -432,6 +442,73 @@ class PublicAddressTest(unittest.TestCase):
         agent_profile_url(), "https://agent.example/profiles/agent.json"
       )
 
+  def test_unsupported_version_profile(self):
+    """Test the unsupported-version profile URL and rendered version."""
+    server = AgentProfileServer(
+      port=0, webhook_port=8284, ucp_version="2026-08-25"
+    )
+    compatible = server.render_profile()
+    unsupported = server.render_profile(
+      version=AgentProfileServer.UNSUPPORTED_VERSION
+    )
+    self.assertEqual(compatible["ucp"]["version"], "2026-08-25")
+    self.assertEqual(
+      unsupported["ucp"]["version"], AgentProfileServer.UNSUPPORTED_VERSION
+    )
+    PlatformSchema(**unsupported["ucp"])
+    self.assertEqual(server.render_profile(version="")["ucp"]["version"], "")
+
+    async def _fetch_profile():
+      transport = httpx.ASGITransport(app=server.app)
+      async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+      ) as client:
+        return await client.get(
+          AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH
+        )
+
+    response = asyncio.run(_fetch_profile())
+    self.assertEqual(response.status_code, 200)
+    served = response.json()
+    self.assertEqual(
+      served["ucp"]["version"], AgentProfileServer.UNSUPPORTED_VERSION
+    )
+    PlatformSchema(**served["ucp"])
+
+    with (
+      flagsaver.flagsaver(agent_profile_url=None),
+      mock.patch.dict(os.environ),
+    ):
+      os.environ.pop("FLAGS_agent_profile_url", None)
+      self.assertRegex(
+        unsupported_version_profile_url() or "",
+        r"^http://localhost:\d+/profiles/agent-unsupported-version\.json$",
+      )
+    with flagsaver.flagsaver(
+      agent_profile_url="https://agent.example/profiles/agent.json"
+    ):
+      self.assertEqual(
+        unsupported_version_profile_url(),
+        "https://agent.example/profiles/agent-unsupported-version.json",
+      )
+    with flagsaver.flagsaver(
+      agent_profile_url="https://agent.example/profiles/shopping-agent.json"
+    ):
+      self.assertEqual(
+        unsupported_version_profile_url(),
+        "https://agent.example/profiles/agent-unsupported-version.json",
+      )
+    for external in (
+      "https://external.example/.well-known/ucp",
+      "https://agent.example/profiles/agent.json?token=1",
+      "https://agent.example/profiles/agent.json#frag",
+    ):
+      with (
+        self.subTest(agent_profile_url=external),
+        flagsaver.flagsaver(agent_profile_url=external),
+      ):
+        self.assertIsNone(unsupported_version_profile_url())
+
   def test_runner_notes_for_a_remote_server(self):
     """Test the runner's notes about addresses a remote server lacks."""
     run = run_main("--server_url=https://shop.example")
@@ -552,6 +629,258 @@ class FixturePathsTest(unittest.TestCase):
     ):
       self.assertIn(message, run["output"])
     run["fetch"].assert_not_called()
+
+
+class VersionNegotiationTest(unittest.TestCase):
+  """Offline tests for ShoppingProtocolTest.test_version_negotiation."""
+
+  VERSION = "2026-04-08"
+  ENDPOINT = "https://shop.example/ucp"
+  DISCOVERY = {
+    "ucp": {
+      "version": VERSION,
+      "services": {
+        "dev.ucp.shopping": [
+          {
+            "version": VERSION,
+            "transport": "rest",
+            "endpoint": ENDPOINT,
+          }
+        ]
+      },
+    }
+  }
+
+  def _wired(
+    self,
+    *,
+    compatible_response: httpx.Response | None = None,
+    incompatible_response: httpx.Response | None = None,
+  ):
+    """Build a wired ShoppingProtocolTest backed by MockTransport."""
+    requests: list[httpx.Request] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+      requests.append(request)
+      if request.method == "GET":
+        return httpx.Response(200, json=self.DISCOVERY)
+      ucp_agent = request.headers.get("ucp-agent", "")
+      if AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH in ucp_agent:
+        return incompatible_response or httpx.Response(
+          422,
+          json={
+            "code": "version_unsupported",
+            "content": "Protocol version 2099-01-01 is not supported.",
+          },
+        )
+      return compatible_response or httpx.Response(
+        201,
+        json={"ucp": {"version": self.VERSION}, "id": "chk_1"},
+      )
+
+    test = protocol_test.ShoppingProtocolTest("test_version_negotiation")
+    test.base_url = "https://shop.example"
+    test.discovery_url = "https://shop.example/.well-known/ucp"
+    test.conformance_config = {"ucp_version": self.VERSION}
+    test.fixture_ctx = DynamicFixtureContext({"test_fixtures": {}})
+    test.client = httpx.Client(transport=httpx.MockTransport(_handle))
+    return test, requests
+
+  def test_accepts_conformant_version_unsupported_responses(self):
+    """Test REST 422, UCP Error Response 422, and resourceless 200 error."""
+    ucp_error_body = {
+      "ucp": {"version": self.VERSION, "status": "error"},
+      "messages": [
+        {
+          "type": "error",
+          "code": "version_unsupported",
+          "content": "Version 2099-01-01 is not supported.",
+          "severity": "unrecoverable",
+        }
+      ],
+    }
+    cases = (
+      (
+        "rest_422",
+        httpx.Response(
+          422,
+          json={
+            "code": "version_unsupported",
+            "content": "Protocol version 2099-01-01 is not supported.",
+          },
+        ),
+      ),
+      ("ucp_error_422", httpx.Response(422, json=ucp_error_body)),
+      ("ucp_error_200", httpx.Response(200, json=ucp_error_body)),
+    )
+    for label, resp in cases:
+      with self.subTest(case=label):
+        test, requests = self._wired(incompatible_response=resp)
+        with flagsaver.flagsaver(
+          agent_profile_url="https://agent.example/profiles/agent.json"
+        ):
+          test.test_version_negotiation()
+        posts = [r for r in requests if r.method == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertNotIn("version=", posts[0].headers["ucp-agent"].lower())
+        self.assertNotIn("version=", posts[1].headers["ucp-agent"].lower())
+        self.assertIn(
+          AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH,
+          posts[1].headers["ucp-agent"],
+        )
+
+  def test_rejects_non_conformant_incompatible_version_responses(self):
+    """Test that URL-echo 400/424, wrong codes, resource 200, and 500 fail."""
+    cases = (
+      (
+        "url_echo_400",
+        httpx.Response(
+          400,
+          json={
+            "code": "invalid_profile_url",
+            "content": "bad /profiles/agent-unsupported-version.json",
+          },
+        ),
+        "HTTP 400",
+      ),
+      (
+        "url_echo_424",
+        httpx.Response(
+          424,
+          json={
+            "code": "profile_unreachable",
+            "content": (
+              "could not fetch /profiles/agent-unsupported-version.json"
+            ),
+          },
+        ),
+        "HTTP 424",
+      ),
+      (
+        "uppercase_code_422",
+        httpx.Response(
+          422,
+          json={
+            "ucp": {"version": self.VERSION, "status": "error"},
+            "messages": [
+              {
+                "type": "error",
+                "code": "VERSION_UNSUPPORTED",
+                "content": "Version 2099-01-01 is not supported.",
+                "severity": "unrecoverable",
+              }
+            ],
+          },
+        ),
+        "version_unsupported",
+      ),
+      (
+        "wrong_rest_code_422",
+        httpx.Response(
+          422,
+          json={
+            "code": "profile_malformed",
+            "content": "profile version is invalid",
+          },
+        ),
+        "version_unsupported",
+      ),
+      (
+        "resource_bearing_200",
+        httpx.Response(
+          200,
+          json={
+            "id": "chk_2",
+            "ucp": {"version": self.VERSION, "status": "error"},
+            "messages": [
+              {
+                "type": "error",
+                "code": "version_unsupported",
+                "content": "Version 2099-01-01 is not supported.",
+                "severity": "unrecoverable",
+              }
+            ],
+          },
+        ),
+        "must not create or return a checkout resource",
+      ),
+      (
+        "missing_error_status_200",
+        httpx.Response(
+          200,
+          json={
+            "ucp": {"version": self.VERSION},
+            "messages": [
+              {
+                "type": "error",
+                "code": "version_unsupported",
+                "content": "Version 2099-01-01 is not supported.",
+                "severity": "unrecoverable",
+              }
+            ],
+          },
+        ),
+        "ucp.status 'error'",
+      ),
+      (
+        "server_error_500",
+        httpx.Response(500, json={"detail": "internal error"}),
+        "HTTP 500",
+      ),
+    )
+    for label, resp, expected_fragment in cases:
+      with self.subTest(case=label):
+        test, _ = self._wired(incompatible_response=resp)
+        with (
+          flagsaver.flagsaver(
+            agent_profile_url="https://agent.example/profiles/agent.json"
+          ),
+          self.assertRaises(AssertionError) as raised,
+        ):
+          test.test_version_negotiation()
+        self.assertIn(expected_fragment, str(raised.exception))
+
+  def test_step_one_verifies_negotiated_version_echo(self):
+    """Step 1 fails on mismatched ucp.version or ucp.status == 'error'."""
+    for label, body, expected_fragment in (
+      (
+        "wrong_version",
+        {"ucp": {"version": "2026-01-11"}, "id": "chk_1"},
+        "negotiated protocol version",
+      ),
+      (
+        "error_status",
+        {"ucp": {"version": self.VERSION, "status": "error"}, "id": "chk_1"},
+        "ucp.status 'error'",
+      ),
+    ):
+      with self.subTest(case=label):
+        test, _ = self._wired(
+          compatible_response=httpx.Response(201, json=body)
+        )
+        with (
+          flagsaver.flagsaver(
+            agent_profile_url="https://agent.example/profiles/agent.json"
+          ),
+          self.assertRaises(AssertionError) as raised,
+        ):
+          test.test_version_negotiation()
+        self.assertIn(expected_fragment, str(raised.exception))
+
+  def test_skips_before_step_one_when_profile_is_external(self):
+    """External --agent_profile_url skips before creating any checkout."""
+    test, requests = self._wired()
+    with (
+      flagsaver.flagsaver(
+        agent_profile_url="https://external.example/.well-known/ucp"
+      ),
+      self.assertRaises(unittest.SkipTest) as raised,
+    ):
+      test.test_version_negotiation()
+    category, detail = skip_category(str(raised.exception))
+    self.assertEqual(category, ENVIRONMENT)
+    self.assertIn("--agent_profile_url", detail)
+    self.assertEqual(requests, [])
 
 
 if __name__ == "__main__":
