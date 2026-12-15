@@ -14,7 +14,10 @@
 
 """Checkout Lifecycle tests for the UCP SDK Server."""
 
+import concurrent.futures
 import contextlib
+import threading
+import uuid
 from absl.testing import absltest
 from framework.base_test import FLAGS
 from framework.decorators import (
@@ -642,6 +645,109 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
 
     response = self.attempt_complete_checkout(checkout_id)
     self._assert_unready_complete_refused(response, checkout_id)
+
+  AT_MOST_ONE_RULE = (
+    "checkout/index.md, Complete Checkout: when several new Complete "
+    "Checkout requests arrive before the first moves the Checkout out of "
+    "ready_for_complete, a Business MUST place an order for at most one, "
+    "and a duplicate received while the original is in flight MUST NOT "
+    "place an additional order; proposed in "
+    "Universal-Commerce-Protocol/ucp#1181, not yet in the catalog"
+  )
+
+  def _complete_together(
+    self, checkout_id: str, requests: list[tuple[str, dict]]
+  ) -> list:
+    """Send Complete Checkout requests at the same moment; return responses.
+
+    Each request is (idempotency key, payment payload). A barrier releases
+    all threads at once so the requests overlap at the server.
+    """
+    url = self.get_shopping_url(f"/checkout-sessions/{checkout_id}/complete")
+    barrier = threading.Barrier(len(requests))
+
+    def send(key: str, payload: dict):
+      headers = self.get_headers(idempotency_key=key)
+      barrier.wait()
+      return self.client.post(url, json=payload, headers=headers)
+
+    with concurrent.futures.ThreadPoolExecutor(len(requests)) as pool:
+      futures = [pool.submit(send, k, p) for k, p in requests]
+      return [f.result() for f in futures]
+
+  def _assert_at_most_one_order(self, checkout_id: str, responses) -> None:
+    """Assert the overlapping Completes produced at most one distinct order."""
+    order_ids = set()
+    for response in responses:
+      body = self._json_object(response)
+      if response.status_code == 200 and body is not None:
+        body = self.settle_completion(checkout_id, body)
+      order = placed_order(body)
+      if order is not None:
+        order_ids.add(order["id"])
+    after = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(after, 200)
+    final = placed_order(after.json())
+    if final is not None:
+      order_ids.add(final["id"])
+    self.assertLessEqual(
+      len(order_ids),
+      1,
+      "Overlapping Complete Checkout requests placed more than one order "
+      f"for one Checkout: {sorted(order_ids)}",
+    )
+
+  def _ready_checkout_id(self) -> str:
+    """Create a checkout and get it to ready_for_complete; return its id."""
+    created = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
+    checkout_id = checkout.Checkout(**created).id
+    ready = self.ensure_buyer(self.ensure_fulfillment_ready(checkout_id))
+    if ready.get("status") != "ready_for_complete":
+      self.skipTest(
+        "could not get the checkout to ready_for_complete (status "
+        f"{ready.get('status')!r}), so there is no ready checkout to race"
+      )
+    return checkout_id
+
+  @no_rule(AT_MOST_ONE_RULE)
+  def test_concurrent_completes_place_at_most_one_order(self):
+    """Test that overlapping new Completes place at most one order.
+
+    Given a checkout session that is 'ready_for_complete',
+    When two Complete Checkout requests with different idempotency keys
+    and different payment instruments arrive at the same moment,
+    Then at most one order is placed for the checkout.
+    """
+    checkout_id = self._ready_checkout_id()
+    responses = self._complete_together(
+      checkout_id,
+      [
+        (str(uuid.uuid4()), get_valid_payment_payload("instr_1")),
+        (str(uuid.uuid4()), get_valid_payment_payload("instr_2")),
+      ],
+    )
+    self._assert_at_most_one_order(checkout_id, responses)
+
+  @no_rule(AT_MOST_ONE_RULE)
+  def test_in_flight_duplicate_places_no_second_order(self):
+    """Test that a same-key duplicate sent mid-flight adds no order.
+
+    Given a checkout session that is 'ready_for_complete',
+    When two Complete Checkout requests with the same idempotency key
+    arrive at the same moment, so the duplicate lands while the original
+    is still being processed,
+    Then at most one order is placed for the checkout.
+    """
+    checkout_id = self._ready_checkout_id()
+    key = str(uuid.uuid4())
+    payload = get_valid_payment_payload()
+    responses = self._complete_together(
+      checkout_id, [(key, payload), (key, payload)]
+    )
+    self._assert_at_most_one_order(checkout_id, responses)
 
   @no_rule(
     "checkout/index.md: Complete Checkout places the order 'from "
