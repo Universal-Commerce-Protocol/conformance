@@ -40,8 +40,10 @@ Deliberately not asserted, because it would be stricter than the rule:
   open (ucp#1113).
 - A warning or error message about the ignored entries. The extension
   names none.
-- A response that carries no `buyer.consent` at all. Such a response lists
-  no unadvertised entry, so it does not show one being kept.
+- A checkout that carries no `buyer.consent` at all after the update.
+  Such a checkout lists no unadvertised entry, so it does not show one
+  being kept. An in-band refusal of the update is not such a checkout:
+  it fails, as an HTTP 4xx refusal does.
 """
 
 from absl.testing import absltest
@@ -50,9 +52,6 @@ from framework.decorators import spec_assert
 from shopping.base import ShoppingIntegrationTestBase
 
 _CONSENT_CAPABILITY = "dev.ucp.shopping.buyer_consent"
-
-# The purpose-map consent shape starts with the 2026-08-25 release.
-_PURPOSE_MAP_VERSION = "2026-08-25"
 
 # Reverse domain names under the documentation domain that name no consent
 # purpose or segment any business advertises.
@@ -96,7 +95,7 @@ def unadvertised_entries(consent: object) -> list[str]:
   return found
 
 
-@requires_capability(_CONSENT_CAPABILITY, min_version=_PURPOSE_MAP_VERSION)
+@requires_capability(_CONSENT_CAPABILITY)
 class BuyerConsentUnadvertisedTest(ShoppingIntegrationTestBase):
   """A business ignores consent entries it did not advertise.
 
@@ -133,6 +132,11 @@ class BuyerConsentUnadvertisedTest(ShoppingIntegrationTestBase):
       for key, value in advertised.items()
       if isinstance(value, dict) and "granted" in value and "source" in value
     }
+    if not confirm:
+      self.skip_not_exercised(
+        "the checkout response carries buyer.consent but no purpose with"
+        " granted and source, so there is no advertised purpose to confirm"
+      )
     for entry in confirm.values():
       entry.setdefault("segments", {})[_UNADVERTISED_SEGMENT] = {
         "granted": True,
@@ -175,11 +179,25 @@ class BuyerConsentUnadvertisedTest(ShoppingIntegrationTestBase):
       f" refused: the business MUST ignore them. Got {response.status_code}:"
       f" {response.text}",
     )
-    self._assert_ignored(response.json(), "the update response")
+    # An in-band refusal (HTTP 200, `ucp.status: "error"`, no resource)
+    # carries no buyer.consent either, so it must fail here rather than
+    # pass the checks below.
+    updated = self.checkout_from(
+      response,
+      "Update Checkout with unadvertised consent entries (the business MUST"
+      " ignore them, not refuse the update)",
+    )
+    self.assertEqual(
+      updated.get("id"),
+      checkout_id,
+      "Update Checkout answered with a different checkout id",
+    )
+    self._assert_ignored(updated, "the update response")
 
     response = self.client.get(url, headers=self.get_headers())
     self.assert_response_status(response, 200)
-    self._assert_ignored(response.json(), "Get Checkout after the update")
+    read = self.checkout_from(response, "Get Checkout after the update")
+    self._assert_ignored(read, "Get Checkout after the update")
 
   def _assert_ignored(self, body: dict, where: str) -> None:
     """Fail if the checkout in `body` reports an unadvertised entry."""

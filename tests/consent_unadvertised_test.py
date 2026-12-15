@@ -27,6 +27,8 @@ import copy
 import json
 import unittest
 
+from framework.outcomes import NOT_EXERCISED
+from framework.outcomes import skip_category
 import httpx
 from shopping.base import DynamicFixtureContext
 
@@ -75,6 +77,9 @@ class MockBusiness:
     self.consent: dict | None = advertised_consent()
     self.keep_unadvertised = False
     self.refuse_unadvertised = False
+    self.refuse_in_band = False
+    self.consent_after_create: dict | None = None
+    self.omit_consent_after_create = False
     self.store_but_hide_on_update = False
     self.updates: list[dict] = []
 
@@ -108,6 +113,23 @@ class MockBusiness:
           return httpx.Response(
             400, json={"code": "invalid_request", "content": "consent"}
           )
+        if self.refuse_in_band and self._has_unadvertised(confirm):
+          return httpx.Response(
+            200,
+            json={
+              "ucp": {"version": "2026-08-25", "status": "error"},
+              "messages": [
+                {
+                  "type": "error",
+                  "code": "invalid_request",
+                  "content": "Unknown consent purpose",
+                  "severity": "unrecoverable",
+                }
+              ],
+            },
+          )
+        if self.omit_consent_after_create:
+          return httpx.Response(200, json=self.checkout(None))
         if self.keep_unadvertised:
           self.consent = self._merge(confirm)
         if self.store_but_hide_on_update:
@@ -115,6 +137,8 @@ class MockBusiness:
           return httpx.Response(200, json=self.checkout(advertised_consent()))
         return httpx.Response(200, json=self.checkout(self.consent))
       if request.method == "GET":
+        if self.omit_consent_after_create:
+          return httpx.Response(200, json=self.checkout(None))
         return httpx.Response(200, json=self.checkout(self.consent))
     return httpx.Response(404, json={"error": f"{request.method} {path}"})
 
@@ -209,23 +233,38 @@ class ConsentUnadvertisedTest(unittest.TestCase):
     with self.assertRaisesRegex(AssertionError, "must not be refused"):
       self.run_check(business)
 
-  def test_passes_when_the_response_carries_no_consent(self):
-    """A response without buyer.consent lists no unadvertised entry."""
+  def test_fails_when_the_business_refuses_the_update_in_band(self):
+    """An HTTP 200 Error Response refusing the update is not ignoring them."""
+    business = MockBusiness()
+    business.refuse_in_band = True
+    with self.assertRaisesRegex(AssertionError, "Error Response"):
+      self.run_check(business)
+
+  def test_skips_when_no_consent_is_advertised(self):
+    """Nothing advertised on create means nothing to confirm."""
     business = MockBusiness()
     business.consent = None
-    case = buyer_consent_test.BuyerConsentUnadvertisedTest(
-      "test_unadvertised_consent_entries_are_ignored"
-    )
-    # Nothing advertised means nothing to confirm: the check is skipped.
-    case.conformance_config = {"ucp_version": "2026-08-25", "test_sku": "sku_1"}
-    case.fixture_ctx = DynamicFixtureContext({})
-    case._shopping_service_endpoint = f"{BASE_URL}/ucp"
-    case.client = httpx.Client(
-      base_url=BASE_URL, transport=httpx.MockTransport(business.handle)
-    )
-    self.addCleanup(case.client.close)
-    with self.assertRaises(unittest.SkipTest):
-      case.test_unadvertised_consent_entries_are_ignored()
+    with self.assertRaises(unittest.SkipTest) as raised:
+      self.run_check(business)
+    category, _ = skip_category(str(raised.exception))
+    self.assertEqual(category, NOT_EXERCISED)
+
+  def test_skips_when_no_advertised_purpose_can_be_confirmed(self):
+    """A consent map without granted/source entries is not exercised."""
+    business = MockBusiness()
+    business.consent = {MARKETING: True, ANALYTICS: False}
+    with self.assertRaises(unittest.SkipTest) as raised:
+      self.run_check(business)
+    category, _ = skip_category(str(raised.exception))
+    self.assertEqual(category, NOT_EXERCISED)
+    self.assertEqual(business.updates, [])
+
+  def test_passes_when_update_and_read_carry_no_consent(self):
+    """An update and read without buyer.consent list no unadvertised entry."""
+    business = MockBusiness()
+    business.omit_consent_after_create = True
+    self.run_check(business)
+    self.assertEqual(len(business.updates), 1)
 
   def test_unadvertised_entries_finds_purposes_and_segments(self):
     """The helper reports an unadvertised purpose and segment."""
