@@ -319,6 +319,7 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     )
     ids = [li.get("id") for li in before.get("line_items") or []]
     self.assertTrue(ids, "Get Order returned the order with no line_items")
+    self.assertTrue(all(ids), "Get Order returned a line item with no id")
     after = self.get_order(order_id)
     views = [("Get Order after the update", after)] + [
       (f"update delivery {i + 1}", u["payload"]) for i, u in enumerate(updates)

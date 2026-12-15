@@ -55,6 +55,10 @@ UPDATE_TESTS = (
     webhook_structure_test.WebhookStructureTest,
     "test_update_event_is_full_order_entity",
   ),
+  (
+    webhook_structure_test.WebhookStructureTest,
+    "test_update_keeps_every_line_item",
+  ),
 )
 SECRET_TESTS = (
   "test_simulation_endpoint_missing_header",
@@ -629,6 +633,7 @@ class OrderUpdateSuiteTestsTest(unittest.TestCase):
           # The stream test checks each delivery names the checkout.
           "None != 'chk_1'",
           "is not a fully populated order entity",
+          "update delivery 1 dropped line items",
         ),
         strict=True,
       ):
@@ -803,12 +808,6 @@ class KeepsEveryLineItemTest(unittest.TestCase):
     )
     with flagsaver.flagsaver(simulation_secret=SECRET):
       getattr(test, self._METHOD)()
-
-  def test_a_shipment_or_refund_keeps_the_lines(self):
-    """Updates that leave the line items alone pass."""
-    for update in ("ship", "refund"):
-      with self.subTest(update=update):
-        self._run(order_update=update)
 
   def test_an_exchange_that_drops_the_old_line_fails(self):
     """A line replaced under a new id is a line the order no longer has."""
