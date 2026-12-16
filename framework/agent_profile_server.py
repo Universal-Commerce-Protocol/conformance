@@ -120,7 +120,13 @@ class AgentProfileServer:
     return json.loads(content)
 
   def render_unsupported_checkout_profile(self) -> dict[str, Any]:
-    """Return the profile with checkout only at an unsupported version."""
+    """Return the profile with checkout only at an unsupported version.
+
+    Well formed only under 2026-04-08 Independent Component Versioning. From
+    2026-08-25 (Component Versioning and Release Snapshots) every dev.ucp.*
+    entry MUST carry the profile's ucp.version, so the test using this
+    profile stops at 2026-08-25 (`skip_if_server_implements`).
+    """
     profile = self.render_profile()
     for entry in profile["ucp"]["capabilities"][self.CHECKOUT_CAPABILITY]:
       entry["version"] = self.UNSUPPORTED_CHECKOUT_VERSION

@@ -778,6 +778,34 @@ class BaseIntegrationTest(absltest.TestCase):
       f"which doesn't state {what} (introduced in {release})"
     )
 
+  def skip_if_server_implements(
+    self, release: str, *capabilities: str, what: str
+  ) -> None:
+    """Skip as not applicable if the server implements a release or later.
+
+    The upper-bound twin of `skip_unless_server_implements`, for a check
+    that a later release made impossible or undefined. It stands aside the
+    same way: with version gating off, or when the server's profile is not
+    known, the test runs.
+
+    Args:
+      release: The first release the check no longer applies to, such as
+        "2026-08-25".
+      *capabilities: The capabilities the check belongs to (see
+        `server_implements`).
+      what: What the release changed, worded to follow "where", such as
+        "every dev.ucp.* entry carries the profile's ucp.version".
+
+    """
+    if not _version_gating_enabled() or self.server_profile is None:
+      return
+    if not self.server_implements(release, *capabilities):
+      return
+    self.skip_not_applicable(
+      f"the server implements {self.advertised_release(*capabilities)}, "
+      f"where {what} (from {release})"
+    )
+
   def skip_unless_webhooks_reachable(self) -> None:
     """Skip if the server can't reach the mock webhook server.
 

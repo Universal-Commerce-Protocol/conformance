@@ -33,7 +33,7 @@ from framework.base_test import (
   unsupported_checkout_profile_url,
   unsupported_version_profile_url,
 )
-from framework.discovery import resolve_discovery_url
+from framework.discovery import UcpProfile, resolve_discovery_url
 from framework.outcomes import ENVIRONMENT, skip_category
 import httpx
 import runner
@@ -923,6 +923,153 @@ class VersionNegotiationTest(unittest.TestCase):
       self.assertRaises(unittest.SkipTest) as raised,
     ):
       test.test_version_negotiation()
+    category, detail = skip_category(str(raised.exception))
+    self.assertEqual(category, ENVIRONMENT)
+    self.assertIn("--agent_profile_url", detail)
+    self.assertEqual(requests, [])
+
+
+class CapabilityIncompatibleTest(unittest.TestCase):
+  """Offline tests for test_checkout_capability_incompatible."""
+
+  VERSION = "2026-04-08"
+  DISCOVERY = VersionNegotiationTest.DISCOVERY
+  ERROR_BODY = {
+    "ucp": {"version": VERSION, "status": "error", "capabilities": {}},
+    "messages": [
+      {
+        "type": "error",
+        "code": "capabilities_incompatible",
+        "content": "No compatible capabilities in the intersection",
+        "severity": "unrecoverable",
+      }
+    ],
+  }
+
+  def _wired(self, response: httpx.Response, server_version: str | None):
+    """Build a wired ShoppingProtocolTest backed by MockTransport."""
+    requests: list[httpx.Request] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+      requests.append(request)
+      if request.method == "GET":
+        return httpx.Response(200, json=self.DISCOVERY)
+      return response
+
+    test = protocol_test.ShoppingProtocolTest(
+      "test_checkout_capability_incompatible"
+    )
+    test.base_url = "https://shop.example"
+    test.discovery_url = "https://shop.example/.well-known/ucp"
+    test.conformance_config = {"ucp_version": self.VERSION}
+    test.fixture_ctx = DynamicFixtureContext({"test_fixtures": {}})
+    test.client = httpx.Client(transport=httpx.MockTransport(_handle))
+    test._shopping_service_endpoint = None
+    test.server_profile = (
+      UcpProfile(
+        {
+          "ucp": {
+            "version": server_version,
+            "capabilities": {
+              "dev.ucp.shopping.checkout": [{"version": server_version}]
+            },
+          }
+        }
+      )
+      if server_version
+      else None
+    )
+    return test, requests
+
+  def _run(self, response: httpx.Response, server_version="2026-04-08"):
+    """Run the test against one canned checkout response."""
+    test, requests = self._wired(response, server_version)
+    with flagsaver.flagsaver(
+      agent_profile_url="https://agent.example/profiles/agent.json"
+    ):
+      test.test_checkout_capability_incompatible()
+    return requests
+
+  def test_accepts_a_resourceless_capabilities_incompatible(self):
+    """Test that a 200 UCP Error Response passes and names the profile."""
+    requests = self._run(httpx.Response(200, json=self.ERROR_BODY))
+    posts = [r for r in requests if r.method == "POST"]
+    self.assertEqual(len(posts), 1)
+    self.assertIn(
+      AgentProfileServer.UNSUPPORTED_CHECKOUT_PROFILE_PATH,
+      posts[0].headers["ucp-agent"],
+    )
+
+  def test_rejects_non_conformant_responses(self):
+    """Test that 201, a checkout id, no error status or a wrong code fail."""
+    with_id = {**self.ERROR_BODY, "id": "chk_1"}
+    no_status = {**self.ERROR_BODY, "ucp": {"version": self.VERSION}}
+    wrong_code = {
+      **self.ERROR_BODY,
+      "messages": [
+        {**self.ERROR_BODY["messages"][0], "code": "version_unsupported"}
+      ],
+    }
+    cases = (
+      (
+        "created_201",
+        httpx.Response(
+          201, json={"ucp": {"version": self.VERSION}, "id": "chk_1"}
+        ),
+        "got 201",
+      ),
+      ("checkout_id", httpx.Response(200, json=with_id), "must not create"),
+      (
+        "no_error_status",
+        httpx.Response(200, json=no_status),
+        "ucp.status 'error'",
+      ),
+      ("non_dict_ucp", httpx.Response(200, json={"ucp": "x"}), "ucp envelope"),
+      (
+        "wrong_code",
+        httpx.Response(200, json=wrong_code),
+        "with code 'capabilities_incompatible'",
+      ),
+      ("not_json", httpx.Response(200, text="ok"), "JSON object"),
+    )
+    for label, resp, expected_fragment in cases:
+      with self.subTest(case=label):
+        with self.assertRaises(AssertionError) as raised:
+          self._run(resp)
+        self.assertIn(expected_fragment, str(raised.exception))
+
+  def test_gates_to_2026_04_08_semantics(self):
+    """Test not-applicable skips before 2026-04-08 and from 2026-08-25."""
+    for version, fragment in (
+      ("2026-01-23", "introduced in 2026-04-08"),
+      ("2026-08-25", "from 2026-08-25"),
+    ):
+      with self.subTest(version=version):
+        test, requests = self._wired(
+          httpx.Response(200, json=self.ERROR_BODY), version
+        )
+        with (
+          flagsaver.flagsaver(
+            agent_profile_url="https://agent.example/profiles/agent.json"
+          ),
+          self.assertRaises(unittest.SkipTest) as raised,
+        ):
+          test.test_checkout_capability_incompatible()
+        self.assertIn(fragment, str(raised.exception))
+        self.assertEqual(requests, [])
+
+  def test_skips_when_profile_is_external(self):
+    """Test that an external --agent_profile_url skips before any request."""
+    test, requests = self._wired(
+      httpx.Response(200, json=self.ERROR_BODY), "2026-04-08"
+    )
+    with (
+      flagsaver.flagsaver(
+        agent_profile_url="https://external.example/.well-known/ucp"
+      ),
+      self.assertRaises(unittest.SkipTest) as raised,
+    ):
+      test.test_checkout_capability_incompatible()
     category, detail = skip_category(str(raised.exception))
     self.assertEqual(category, ENVIRONMENT)
     self.assertIn("--agent_profile_url", detail)

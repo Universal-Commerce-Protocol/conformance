@@ -325,6 +325,20 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
       "dev.ucp.shopping.checkout",
       what="the capabilities_incompatible error",
     )
+    # From 2026-08-25 a platform MUST declare every dev.ucp.* entry at its
+    # ucp.version, so this profile is malformed there and the spec leaves the
+    # business's answer open (drop the entry, or 422 profile_malformed). A
+    # well-formed profile can then only reach this error through an absent
+    # capability, which ucp#805 / ucp#1086 still have open.
+    self.skip_if_server_implements(
+      "2026-08-25",
+      "dev.ucp.shopping.checkout",
+      what=(
+        "every dev.ucp.* entry in a profile carries its ucp.version"
+        " (Component Versioning and Release Snapshots), so no well-formed"
+        " platform profile lists checkout at a version the server lacks"
+      ),
+    )
     unsupported_checkout = unsupported_checkout_profile_url()
     if unsupported_checkout is None:
       self.skip_environment(
@@ -340,15 +354,30 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(custom_profile_url=unsupported_checkout),
     )
     self.assert_response_status(response, 200)
-    data = response.json()
-    self.assertIsInstance(data, dict, f"got: {response.text[:500]}")
+    try:
+      data = response.json()
+    except ValueError:
+      data = None
+    self.assertIsInstance(
+      data,
+      dict,
+      "A capabilities_incompatible refusal must return a JSON object;"
+      f" got HTTP {response.status_code}: {response.text[:500]}",
+    )
     self.assertIsNone(
       data.get("id"),
       "A capabilities_incompatible refusal must not create or return a"
       f" checkout; got id={data.get('id')!r}: {response.text[:500]}",
     )
+    ucp_envelope = data.get("ucp")
+    self.assertIsInstance(
+      ucp_envelope,
+      dict,
+      "A capabilities_incompatible refusal must carry a ucp envelope with"
+      f" status 'error'; got: {response.text[:500]}",
+    )
     self.assertEqual(
-      (data.get("ucp") or {}).get("status"),
+      ucp_envelope.get("status"),
       "error",
       "Expected ucp.status 'error' on a resourceless"
       f" capabilities_incompatible response; got: {response.text[:500]}",
