@@ -61,7 +61,8 @@ class TriggerTest(unittest.TestCase):
   def test_flower_shop_declares_every_trigger(self):
     """Test that the sample's fixtures give every trigger a value."""
     context = DynamicFixtureContext(FLOWER_SHOP)
-    for key in DynamicFixtureContext.TRIGGERS:
+    # The sample composes no bundles.
+    for key in DynamicFixtureContext.TRIGGERS.keys() - {"bundle_item"}:
       with self.subTest(key=key):
         self.assertIsNotNone(context.trigger(key))
     self.assertEqual(context.trigger("valid_discount_code_2"), "WELCOME20")
@@ -117,6 +118,7 @@ class TriggerTest(unittest.TestCase):
         "valid_discount_code_2",
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
+        "bundle_item",
       ):
         with self.subTest(key=key, value=blank):
           ctx = DynamicFixtureContext({"test_fixtures": {key: blank}})

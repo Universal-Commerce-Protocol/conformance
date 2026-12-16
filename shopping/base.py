@@ -525,6 +525,7 @@ class DynamicFixtureContext:
     "free_shipping_item_sku": "get_free_shipping_item_sku",
     "dynamic_fulfillment": "get_dynamic_fulfillment",
     "order_update_request": "get_order_update_request",
+    "bundle_item": "get_bundle_item",
   }
 
   def __init__(
@@ -848,6 +849,14 @@ class DynamicFixtureContext:
     return self._non_blank_string(
       self._get_test_fixture("free_shipping_item_sku")
     )
+
+  def get_bundle_item(self) -> str | None:
+    """Get the SKU of an item the business returns as a bundle.
+
+    A bundle is a parent line with components carrying `parent_id`. Returns
+    None when the server declares none, or one that isn't a non-blank string.
+    """
+    return self._non_blank_string(self._get_test_fixture("bundle_item"))
 
   def get_dynamic_fulfillment(self) -> DynamicFulfillmentFixture | None:
     """Get destination/option pairs for dynamic fulfillment tests.
