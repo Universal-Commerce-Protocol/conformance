@@ -16,6 +16,7 @@
 
 import contextlib
 import io
+import logging
 import os
 import re
 import unittest
@@ -160,6 +161,130 @@ class HttpExchangeTest(unittest.TestCase):
       httpx.Response(200, text=long_body, request=request)
     )
     self.assertIn("(10 more characters)", clipped)
+
+  def test_simulation_secret_is_redacted_from_the_url_and_the_bodies(self):
+    """The secret shows as <redacted> wherever a fixture had it sent.
+
+    `order_update_request` may carry `{simulation_secret}` in the URL and
+    the body as well as in a header, and a server may repeat it in its
+    answer.
+    """
+    secret = "s3cr3t-value"
+    url = "https://store.example/admin/orders/ord_1"
+    request = httpx.Request(
+      "POST",
+      f"{url}?key={secret}",
+      headers={"Request-Id": f"update-{secret}", "X-Admin-Secret": secret},
+      json={"token": secret, "note": "ship it"},
+    )
+    response = httpx.Response(
+      500, json={"detail": f"{secret} was refused"}, request=request
+    )
+
+    with flagsaver.flagsaver(simulation_secret=secret):
+      sent = base_test.describe_request(request)
+      received = base_test.describe_response(response)
+      exchange = base_test.describe_exchange(response)
+
+    for text in (sent, received, exchange):
+      self.assertNotIn(secret, text)
+    self.assertIn(f"> POST {url}?key=<redacted>", sent)
+    self.assertIn("request-id: update-<redacted>", sent.lower())
+    self.assertIn('"token": "<redacted>"', sent)
+    self.assertIn('"note": "ship it"', sent)
+    self.assertIn(f"< 500 for POST {url}?key=<redacted>", received)
+    self.assertIn('"detail": "<redacted> was refused"', received)
+
+  def test_secret_is_redacted_however_it_is_encoded(self):
+    """Percent-encoded in a URL or a form, and escaped in a JSON string."""
+    secret = 'p@ss word/"q"'
+    url = "https://store.example/hook/x"
+    requests = (
+      # Put into the URL as text, the way a fixture's placeholder is filled.
+      httpx.Request("POST", f"{url}?key={secret}", json={"token": secret}),
+      # Passed as a query parameter and as a form field.
+      httpx.Request(
+        "POST", url, params={"key": secret}, data={"token": secret}
+      ),
+    )
+
+    with flagsaver.flagsaver(simulation_secret=secret):
+      for request in requests:
+        with self.subTest(url=str(request.url)):
+          text = base_test.describe_request(request)
+
+          self.assertEqual(text.count("<redacted>"), 2, text)
+          for part in (secret, "p@ss", "p%40ss", "word", "%22q%22"):
+            self.assertNotIn(part, text)
+
+  def test_secret_is_redacted_before_a_long_body_is_cut(self):
+    """The cut cannot leave the start of the secret showing."""
+    secret = "s3cr3t-value"
+    request = httpx.Request("GET", "https://store.example/ucp/x")
+    body = "x" * (base_test.BODY_LIMIT - 4) + secret + "y" * 20
+
+    with flagsaver.flagsaver(simulation_secret=secret):
+      clipped = base_test.describe_response(
+        httpx.Response(200, text=body, request=request)
+      )
+
+    self.assertIn("more characters)", clipped)
+    self.assertNotIn("s3cr", clipped)
+
+  def test_nothing_is_redacted_without_a_secret(self):
+    """An empty --simulation_secret leaves the exchange as it is."""
+    request = httpx.Request(
+      "POST", "https://store.example/hook/x?key=abc", json={"token": "abc"}
+    )
+
+    with flagsaver.flagsaver(simulation_secret=""):
+      text = base_test.describe_request(request)
+
+    self.assertIn("> POST https://store.example/hook/x?key=abc", text)
+    self.assertIn('"token": "abc"', text)
+    self.assertNotIn("<redacted>", text)
+
+  def test_verbose_log_and_last_exchange_keep_the_secret_out(self):
+    """Neither --verbose_http nor a failure report shows the secret."""
+    secret = "s3cr3t-value"
+    probe = _make_base_probe(verbose_http=True)
+    self.addCleanup(probe.client.close)
+
+    with (
+      flagsaver.flagsaver(simulation_secret=secret),
+      mock.patch.object(base_test.logging, "info") as info,
+    ):
+      probe.client.post(f"/hook/ord_1?key={secret}", json={"token": secret})
+      exchange = probe.describe_last_exchange()
+
+    logged = " ".join(str(call) for call in info.call_args_list)
+    for text in (logged, exchange):
+      self.assertIn("/hook/ord_1?key=<redacted>", text)
+      self.assertIn('"token": "<redacted>"', text)
+      self.assertNotIn(secret, text)
+
+  def test_httpx_own_log_line_keeps_the_secret_out(self):
+    """Httpx logs each request's URL itself once --verbose_http is on."""
+    secret = "s3cr3t-value"
+    httpx_logger = logging.getLogger("httpx")
+    self.addCleanup(httpx_logger.setLevel, httpx_logger.level)
+    probe = _make_base_probe(verbose_http=False)
+    self.addCleanup(probe.client.close)
+
+    base_test._set_httpx_logging(verbose=True)
+    self.assertEqual(httpx_logger.level, logging.INFO)
+    with (
+      flagsaver.flagsaver(simulation_secret=secret),
+      self.assertLogs("httpx", level="INFO") as logs,
+    ):
+      probe.client.post(f"/hook/ord_1?key={secret}")
+
+    lines = [record.getMessage() for record in logs.records]
+    self.assertTrue(any("key=<redacted>" in line for line in lines), lines)
+    self.assertFalse([line for line in lines if secret in line])
+
+    base_test._set_httpx_logging(verbose=False)
+    self.assertEqual(httpx_logger.level, logging.WARNING)
 
   def test_client_hooks_record_last_response_and_log_when_verbose(self):
     """The hooks keep the last response and log both sides when verbose."""

@@ -184,13 +184,14 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
     return t.get("amount") if t else None
 
   @staticmethod
-  def _warning_codes(raw, *, warning_only=False):
+  def _warning_codes(raw, *, warning_only=True):
     """Return the message codes carried by a raw response.
 
-    When warning_only is True, restrict to messages with type == 'warning'
-    (message_warning.json). The checks for `payment_term_changed` pass True:
-    terms.md requires the change to be reported "as a `payment_term_changed`
-    warning", so the same code on another message type does not report it.
+    By default, restrict to messages with type == 'warning'
+    (message_warning.json). The checks for `payment_term_changed` rely on
+    that: terms.md requires the change to be reported "as a
+    `payment_term_changed` warning", so the same code on another message
+    type does not report it. Pass warning_only=False for every code.
     """
     return [
       m.get("code")
@@ -434,7 +435,7 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
     complete_terms = self._terms(complete_data)
     complete_selected_id = self._selected_id(complete_data)
     complete_total = self._total_amount(complete_data)
-    complete_warnings = self._warning_codes(complete_data, warning_only=True)
+    complete_warnings = self._warning_codes(complete_data)
     self.assertIsNotNone(
       complete_total,
       "completed checkout must carry a 'total' totals entry",
@@ -631,25 +632,25 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
       ):
         self.assertIn(
           _PT_WARNING_CODE,
-          self._warning_codes(raw, warning_only=True),
+          self._warning_codes(raw),
           f"the response kept '{term_id}' selected but rewrote it in "
           f"place ({self._term_shape(before)} -> "
           f"{self._term_shape(after)}) without reporting a "
           f"'{_PT_WARNING_CODE}' warning; a change to the term in "
           "effect must be detectable from the code alone "
           "(messages[] warning codes: "
-          f"{self._warning_codes(raw, warning_only=True)})",
+          f"{self._warning_codes(raw)})",
         )
       if self._selected_id(raw) != term_id:
         self.assertIn(
           _PT_WARNING_CODE,
-          self._warning_codes(raw, warning_only=True),
+          self._warning_codes(raw),
           f"the update response selected "
           f"'{self._selected_id(raw)}' instead of the requested "
           f"'{term_id}' without reporting a '{_PT_WARNING_CODE}' "
           "warning; a changed selection must be detectable from the "
           "code alone (messages[] warning codes: "
-          f"{self._warning_codes(raw, warning_only=True)})",
+          f"{self._warning_codes(raw)})",
         )
       selected = self._selected_term(raw)
       total = self._total_amount(raw)
@@ -748,11 +749,11 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
       return
     self.assertIn(
       _PT_WARNING_CODE,
-      self._warning_codes(updated, warning_only=True),
+      self._warning_codes(updated),
       "accepting an unresolvable selection without a "
       f"'{_PT_WARNING_CODE}' warning is a silent substitution "
       "(messages[] warning codes: "
-      f"{self._warning_codes(updated, warning_only=True)})",
+      f"{self._warning_codes(updated)})",
     )
 
   # ── PT-006: the accepted term travels to the order ──────────────────────

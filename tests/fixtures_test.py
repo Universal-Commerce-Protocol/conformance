@@ -89,6 +89,14 @@ class TriggerTest(unittest.TestCase):
       context.trigger("known_customer")["email"], "john.doe@example.com"
     )
     self.assertEqual(context.trigger("free_shipping_min_subtotal"), 10000)
+    self.assertEqual(
+      context.trigger("order_update_request"),
+      {
+        "method": "POST",
+        "url": "/testing/simulate-shipping/{order_id}",
+        "headers": {"Simulation-Secret": "{simulation_secret}"},
+      },
+    )
 
   def test_all_registered_triggers_parse_valid_shapes(self):
     """Test that every registered trigger returns a value when well-formed."""
@@ -134,6 +142,7 @@ class TriggerTest(unittest.TestCase):
               "expected_option_id": "exp-ship-us",
             }
           },
+          "order_update_request": {"method": "POST"},
           "catalog_product_with_options": {"id": "prod_runner"},
           "catalog_variant": {"product_id": "prod_runner"},
           "catalog_search_default_page_size": 0,
@@ -144,6 +153,7 @@ class TriggerTest(unittest.TestCase):
       "known_customer",
       "known_customer_without_address",
       "dynamic_fulfillment",
+      "order_update_request",
       "catalog_product_with_options",
       "catalog_variant",
       "catalog_search_default_page_size",
@@ -196,6 +206,63 @@ class TriggerTest(unittest.TestCase):
           }
         )
         self.assertIsNone(ctx.trigger("dynamic_fulfillment"))
+
+  def test_order_update_request(self):
+    """Test how the request that updates an order is read, or refused.
+
+    Only the `url` is needed. The method is POST unless given and comes
+    back in upper case; the headers default to none; a body stays out
+    unless declared. The placeholders are left for the test to fill in.
+    """
+
+    def read(declared):
+      return DynamicFixtureContext(
+        {"test_fixtures": {"order_update_request": declared}}
+      ).trigger("order_update_request")
+
+    self.assertEqual(
+      read({"url": "/admin/orders/{order_id}/ship"}),
+      {"method": "POST", "url": "/admin/orders/{order_id}/ship", "headers": {}},
+    )
+    self.assertEqual(
+      read(
+        {
+          "method": "patch",
+          "url": "https://admin.example/orders/{order_id}",
+          "headers": {"Authorization": "Bearer {simulation_secret}"},
+          "body": {"status": "shipped", "tags": ["{order_id}"]},
+        }
+      ),
+      {
+        "method": "PATCH",
+        "url": "https://admin.example/orders/{order_id}",
+        "headers": {"Authorization": "Bearer {simulation_secret}"},
+        "body": {"status": "shipped", "tags": ["{order_id}"]},
+      },
+    )
+    self.assertNotIn("body", read({"url": "/ship", "body": None}))
+    for malformed in (
+      "/testing/simulate-shipping/{order_id}",
+      {},
+      {"method": "POST"},
+      {"url": ""},
+      {"url": 7},
+      {"url": "testing/simulate-shipping/{order_id}"},
+      {"url": "//admin.example/orders/{order_id}"},
+      {"url": "https://"},
+      {"url": "https://:80/orders/{order_id}"},
+      {"url": "https://user@/orders/{order_id}"},
+      {"url": "https://[::1/orders/{order_id}"},
+      {"url": "ftp://store.example/orders/{order_id}"},
+      {"url": "/ship", "method": "SHIP"},
+      {"url": "/ship", "method": 1},
+      {"url": "/ship", "headers": ["Simulation-Secret: x"]},
+      {"url": "/ship", "headers": {"Simulation-Secret": 1}},
+      {"url": "/ship", "headers": {"Simulation-Secret": "   "}},
+      {"url": "/ship", "headers": {"": "x"}},
+    ):
+      with self.subTest(malformed=malformed):
+        self.assertIsNone(read(malformed))
 
   def test_free_shipping_min_subtotal_validation(self):
     """Test valid numbers and malformed values for min subtotal."""
