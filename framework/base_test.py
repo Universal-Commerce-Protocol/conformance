@@ -55,11 +55,11 @@ __all__ = [
   "BaseIntegrationTest",
   "FLAGS",
   "agent_profile_url",
-  "cart_only_profile_url",
   "flag_value",
   "is_local_url",
   "merged_headers",
   "redact_secrets",
+  "unsupported_checkout_profile_url",
   "unsupported_version_profile_url",
 ]
 
@@ -235,12 +235,14 @@ def unsupported_version_profile_url() -> str | None:
   return _suite_profile_url(AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH)
 
 
-def cart_only_profile_url() -> str | None:
-  """Return the URL of the suite's profile whose only capability is cart.
+def unsupported_checkout_profile_url() -> str | None:
+  """Return the URL of the suite's profile listing an unsupported checkout.
 
   Built and limited like `unsupported_version_profile_url`.
   """
-  return _suite_profile_url(AgentProfileServer.CART_ONLY_PROFILE_PATH)
+  return _suite_profile_url(
+    AgentProfileServer.UNSUPPORTED_CHECKOUT_PROFILE_PATH
+  )
 
 
 def _suite_profile_url(profile_path: str) -> str | None:

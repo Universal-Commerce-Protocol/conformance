@@ -23,7 +23,7 @@ from absl.testing import absltest
 from framework.agent_profile_server import AgentProfileServer
 from framework.base_test import (
   DEFAULT_UCP_VERSION,
-  cart_only_profile_url,
+  unsupported_checkout_profile_url,
   unsupported_version_profile_url,
 )
 from framework.decorators import (
@@ -310,9 +310,11 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
     "capabilities_incompatible error (Error Codes: REST 200)"
   )
   def test_checkout_capability_incompatible(self):
-    """Test that checkout is refused when the platform lacks checkout.
+    """Test that checkout is refused when no checkout version is shared.
 
-    Given a platform profile whose only capability is cart,
+    Given a platform profile with a supported protocol version that lists
+    dev.ucp.shopping.checkout only at a version no business implements
+    (2000-01-01),
     When a checkout creation request references that profile,
     Then the business answers HTTP 200 with a resourceless UCP Error
     Response (`ucp.status` 'error', a `capabilities_incompatible` error
@@ -323,8 +325,8 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
       "dev.ucp.shopping.checkout",
       what="the capabilities_incompatible error",
     )
-    cart_only = cart_only_profile_url()
-    if cart_only is None:
+    unsupported_checkout = unsupported_checkout_profile_url()
+    if unsupported_checkout is None:
       self.skip_environment(
         "the capabilities_incompatible check needs the suite's profile"
         " server; --agent_profile_url names a profile served elsewhere"
@@ -335,7 +337,7 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
       json=self.create_checkout_payload().model_dump(
         mode="json", by_alias=True, exclude_none=True
       ),
-      headers=self.get_headers(custom_profile_url=cart_only),
+      headers=self.get_headers(custom_profile_url=unsupported_checkout),
     )
     self.assert_response_status(response, 200)
     data = response.json()

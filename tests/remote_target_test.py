@@ -28,9 +28,9 @@ from absl.testing import flagsaver
 from framework.agent_profile_server import AgentProfileServer
 from framework.base_test import (
   agent_profile_url,
-  cart_only_profile_url,
   flag_value,
   is_local_url,
+  unsupported_checkout_profile_url,
   unsupported_version_profile_url,
 )
 from framework.discovery import resolve_discovery_url
@@ -510,42 +510,50 @@ class PublicAddressTest(unittest.TestCase):
       ):
         self.assertIsNone(unsupported_version_profile_url())
 
-  def test_cart_only_profile(self):
-    """Test the cart-only profile URL and rendered capabilities."""
+  def test_unsupported_checkout_profile(self):
+    """Test the unsupported-checkout profile URL and rendered versions."""
     server = AgentProfileServer(
       port=0, webhook_port=8284, ucp_version="2026-04-08"
     )
     full = server.render_profile()["ucp"]["capabilities"]
-    self.assertIn("dev.ucp.shopping.checkout", full)
-    cart_only = server.render_cart_only_profile()
-    self.assertEqual(
-      list(cart_only["ucp"]["capabilities"]), ["dev.ucp.shopping.cart"]
-    )
-    self.assertEqual(cart_only["ucp"]["version"], "2026-04-08")
-    PlatformSchema(**cart_only["ucp"])
+    profile = server.render_unsupported_checkout_profile()
+    ucp = profile["ucp"]
+    self.assertEqual(ucp["version"], "2026-04-08")
+    self.assertEqual(list(ucp["capabilities"]), list(full))
+    for name, entries in ucp["capabilities"].items():
+      expected = (
+        AgentProfileServer.UNSUPPORTED_CHECKOUT_VERSION
+        if name == "dev.ucp.shopping.checkout"
+        else "2026-04-08"
+      )
+      for entry in entries:
+        self.assertEqual(entry["version"], expected, name)
+    PlatformSchema(**ucp)
 
     async def _fetch_profile():
       transport = httpx.ASGITransport(app=server.app)
       async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver"
       ) as client:
-        return await client.get(AgentProfileServer.CART_ONLY_PROFILE_PATH)
+        return await client.get(
+          AgentProfileServer.UNSUPPORTED_CHECKOUT_PROFILE_PATH
+        )
 
     response = asyncio.run(_fetch_profile())
     self.assertEqual(response.status_code, 200)
-    self.assertEqual(response.json(), cart_only)
+    self.assertEqual(response.json(), profile)
 
     with flagsaver.flagsaver(
       agent_profile_url="https://agent.example/profiles/agent.json"
     ):
       self.assertEqual(
-        cart_only_profile_url(),
-        "https://agent.example/profiles/agent-cart-only.json",
+        unsupported_checkout_profile_url(),
+        "https://agent.example/profiles/agent-unsupported-checkout.json",
       )
     with flagsaver.flagsaver(
       agent_profile_url="https://external.example/.well-known/ucp"
     ):
-      self.assertIsNone(cart_only_profile_url())
+      self.assertIsNone(unsupported_checkout_profile_url())
 
   def test_runner_notes_for_a_remote_server(self):
     """Test the runner's notes about addresses a remote server lacks."""

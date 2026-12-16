@@ -44,11 +44,14 @@ class AgentProfileServer:
   # request references).
   UNSUPPORTED_VERSION_PROFILE_PATH = "/profiles/agent-unsupported-version.json"
   UNSUPPORTED_VERSION = "2099-01-01"
-  # The same profile with cart as its only capability, for the
-  # capabilities_incompatible check on checkout (overview/index.md,
-  # Request-Time Validation).
-  CART_ONLY_PROFILE_PATH = "/profiles/agent-cart-only.json"
-  CART_ONLY_CAPABILITY = "dev.ucp.shopping.cart"
+  # The same profile listing checkout only at a version no business
+  # implements, for the capabilities_incompatible check (overview/index.md,
+  # Request-Time Validation step 3).
+  UNSUPPORTED_CHECKOUT_PROFILE_PATH = (
+    "/profiles/agent-unsupported-checkout.json"
+  )
+  UNSUPPORTED_CHECKOUT_VERSION = "2000-01-01"
+  CHECKOUT_CAPABILITY = "dev.ucp.shopping.checkout"
 
   def __init__(
     self,
@@ -116,15 +119,11 @@ class AgentProfileServer:
     )
     return json.loads(content)
 
-  def render_cart_only_profile(self) -> dict[str, Any]:
-    """Return the profile with every capability but cart removed."""
+  def render_unsupported_checkout_profile(self) -> dict[str, Any]:
+    """Return the profile with checkout only at an unsupported version."""
     profile = self.render_profile()
-    capabilities = profile["ucp"].get("capabilities", {})
-    profile["ucp"]["capabilities"] = {
-      name: entries
-      for name, entries in capabilities.items()
-      if name == self.CART_ONLY_CAPABILITY
-    }
+    for entry in profile["ucp"]["capabilities"][self.CHECKOUT_CAPABILITY]:
+      entry["version"] = self.UNSUPPORTED_CHECKOUT_VERSION
     return profile
 
   def _setup_routes(self) -> None:
@@ -136,8 +135,8 @@ class AgentProfileServer:
         content=self.render_profile(version=self.UNSUPPORTED_VERSION)
       )
 
-    async def _respond_cart_only_profile() -> JSONResponse:
-      return JSONResponse(content=self.render_cart_only_profile())
+    async def _respond_unsupported_checkout_profile() -> JSONResponse:
+      return JSONResponse(content=self.render_unsupported_checkout_profile())
 
     self.app.get(self.PROFILE_PATH, response_model=None)(_respond_profile)
     self.app.get(self.LEGACY_PROFILE_PATH, response_model=None)(
@@ -146,8 +145,8 @@ class AgentProfileServer:
     self.app.get(self.UNSUPPORTED_VERSION_PROFILE_PATH, response_model=None)(
       _respond_unsupported_version_profile
     )
-    self.app.get(self.CART_ONLY_PROFILE_PATH, response_model=None)(
-      _respond_cart_only_profile
+    self.app.get(self.UNSUPPORTED_CHECKOUT_PROFILE_PATH, response_model=None)(
+      _respond_unsupported_checkout_profile
     )
 
     @self.app.get("/healthz")
