@@ -58,7 +58,7 @@ class _PickupStore(strict_store.StrictStore):
     locations: The destinations it lists under the pickup method.
     on_create: List the pickup method on create already.
     refuse: Refuse a pickup request: "in_band" with an HTTP 200 Error
-      Response, "http" with a 400.
+      Response, "http" with a 400, "crash" with a 500.
     forget_on_read: Drop the pickup method again on Get Checkout.
 
   """
@@ -98,6 +98,8 @@ class _PickupStore(strict_store.StrictStore):
         )
       if self.refuse == "http":
         return httpx.Response(400, json={"detail": "no pickup"})
+      if self.refuse == "crash":
+        return httpx.Response(500, json={"detail": "internal error"})
       checkout = self.checkouts[request.url.path.rsplit("/", 1)[-1]]
       self.requests.append(request)
       checkout["fulfillment"] = {"methods": [self._pickup_method(checkout)]}
@@ -157,6 +159,11 @@ class BusinessLocationTest(unittest.TestCase):
       with self.subTest(refuse=refuse):
         category, _ = strict_store.skipped(_check(_PickupStore(refuse=refuse)))
         self.assertEqual(category, NOT_EXERCISED)
+
+  def test_fails_when_the_pickup_request_crashes_the_server(self):
+    """A 5xx on the pickup request is a server error, not a refusal."""
+    message = strict_store.failure(_check(_PickupStore(refuse="crash")))
+    self.assertIn("500", message)
 
   def test_skips_against_the_plain_strict_store(self):
     """A store that ignores the pickup method returns no location."""

@@ -139,8 +139,9 @@ class BusinessLocationTest(ShoppingIntegrationTestBase):
         ),
         headers=self.get_headers(),
       )
-      # A business without pickup may refuse the method; the rule does not
-      # cover that, so a refusal leaves nothing to check.
+      # A business without pickup may refuse the method with a 4xx or an
+      # in-band Error Response; the rule does not cover that, so a refusal
+      # leaves nothing to check. A 5xx is a server error, not a refusal.
       if response.status_code == 200:
         body = response.json()
         if refusal_problem(body, "Update Checkout") is None:
@@ -149,6 +150,8 @@ class BusinessLocationTest(ShoppingIntegrationTestBase):
           self.assert_response_status(response, 200)
           read = self.checkout_from(response, "Get Checkout")
           seen["Get Checkout after the update"] = business_locations(read)
+      elif not 400 <= response.status_code < 500:
+        self.assert_response_status(response, 200)
 
     if not any(seen.values()):
       self.skip_not_exercised(
