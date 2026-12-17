@@ -50,6 +50,7 @@ from framework.sdk_models import (
   PaymentHandlerBase,
   PaymentUpdateRequest,
   ShippingDestinationCreateRequest,
+  model_json,
   shipping_method_create_request,
 )
 import httpx
@@ -2121,19 +2122,14 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     """
     currency = currency if currency is not None else checkout_obj.currency
 
-    def to_json(obj):
-      if obj is not None and hasattr(obj, "model_dump"):
-        return obj.model_dump(mode="json", exclude_none=True)
-      return obj
-
     if buyer is None:
-      buyer = to_json(getattr(checkout_obj, "buyer", None))
+      buyer = model_json(getattr(checkout_obj, "buyer", None))
     if fulfillment is None:
-      fulfillment = to_json(getattr(checkout_obj, "fulfillment", None))
+      fulfillment = model_json(getattr(checkout_obj, "fulfillment", None))
     if discounts is None:
-      discounts = to_json(getattr(checkout_obj, "discounts", None))
+      discounts = model_json(getattr(checkout_obj, "discounts", None))
     if platform is None:
-      platform = to_json(getattr(checkout_obj, "platform", None))
+      platform = model_json(getattr(checkout_obj, "platform", None))
     if context is None:
       # Carried over like every other optional member, from the checkout the
       # caller passed in. A test that puts something in `context`, an
@@ -2144,7 +2140,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       # This fallback reads the BUSINESS response, which is allowed not to
       # carry `context` at all, so a caller whose claim has to survive the
       # update passes it explicitly rather than relying on this.
-      context = to_json(getattr(checkout_obj, "context", None))
+      context = model_json(getattr(checkout_obj, "context", None))
 
     if line_items is None:
       line_items = []
@@ -2167,7 +2163,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       # request model's validator rejects them as they are.
       payment = PaymentUpdateRequest(
         instruments=[
-          to_json(i)
+          model_json(i)
           for i in getattr(checkout_obj.payment, "instruments", None) or []
         ],
       )

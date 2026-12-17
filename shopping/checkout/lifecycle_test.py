@@ -30,6 +30,7 @@ from framework.sdk_models import (
   ItemUpdateRequest,
   LineItemUpdateRequest,
   ShippingDestinationUpdateRequest,
+  fulfillment_json,
   shipping_method_update_request,
 )
 import httpx
@@ -142,7 +143,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       )
     ]
 
-    existing_method = checkout_obj.fulfillment["methods"][0]
+    existing_method = fulfillment_json(checkout_obj)["methods"][0]
     existing_group = existing_method["groups"][0]
 
     group_updates = [

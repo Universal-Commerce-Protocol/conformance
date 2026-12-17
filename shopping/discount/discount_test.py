@@ -22,7 +22,7 @@ from framework.decorators import (
   no_rule,
   requires_capability,
 )
-from framework.sdk_models import Checkout, DiscountsObject
+from framework.sdk_models import Checkout, discounts_model
 from shopping.base import ShoppingIntegrationTestBase, discount_amounts
 
 
@@ -132,11 +132,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
       discounted_checkout, expected_price, expected_discount=expected_discount
     )
 
-    # Parse discounts from extra fields
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
 
     self.assertTrue(
       discounts_obj and discounts_obj.applied,
@@ -191,10 +187,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
     # Verify both submitted codes are present in the applied list. The applied
     # list also carries any automatic discounts (discount.md: applied contains
     # code-based + automatic), so assert membership rather than an exact count.
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
     self.assertTrue(discounts_obj and discounts_obj.applied)
     applied_codes = [d.code for d in discounts_obj.applied]
     self.assertIn(valid_code_1, applied_codes)
@@ -236,10 +229,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
     # Verify the valid code is present in the applied list. The applied list
     # also carries any automatic discounts, so assert membership rather than an
     # exact count or a fixed position (automatic discounts have no code).
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
     self.assertTrue(discounts_obj and discounts_obj.applied)
     applied_codes = [d.code for d in discounts_obj.applied]
     self.assertIn(valid_code, applied_codes)
@@ -276,11 +266,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
       discounted_checkout, expected_price, expected_discount=expected_discount
     )
 
-    # Parse discounts from extra fields
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
 
     self.assertTrue(
       discounts_obj and discounts_obj.applied,

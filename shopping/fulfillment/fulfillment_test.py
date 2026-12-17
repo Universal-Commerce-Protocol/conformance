@@ -25,7 +25,7 @@ from framework.decorators import (
   scenario,
   spec_assert,
 )
-from framework.sdk_models import Checkout, PostalAddress
+from framework.sdk_models import Checkout, PostalAddress, fulfillment_json
 from shopping.base import CustomerFixture
 from shopping.base import first_non_none
 from shopping.base import shopping_test_data
@@ -247,9 +247,9 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     domestic_checkout = Checkout(**response_json)
 
     # Check that the declared domestic option is available
-    options = domestic_checkout.model_extra["fulfillment"]["methods"][0][
-      "groups"
-    ][0]["options"]
+    options = fulfillment_json(domestic_checkout)["methods"][0]["groups"][0][
+      "options"
+    ]
     self.assertTrue(
       options
       and any(o["id"] == domestic["expected_option_id"] for o in options),
@@ -281,9 +281,9 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     international_checkout = Checkout(**response_json)
 
     # Check that the declared international option is available
-    options = international_checkout.model_extra["fulfillment"]["methods"][0][
-      "groups"
-    ][0]["options"]
+    options = fulfillment_json(international_checkout)["methods"][0]["groups"][
+      0
+    ]["options"]
     self.assertTrue(
       options
       and any(o["id"] == international["expected_option_id"] for o in options),
@@ -324,7 +324,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     updated_checkout = Checkout(**response_json)
 
     # Verify no destinations injected
-    method = updated_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(updated_checkout)["methods"][0]
     destinations = method.get("destinations")
     self.assertTrue(destinations is None or len(destinations) == 0)
 
@@ -357,7 +357,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = Checkout(**response_json)
 
-    method = updated_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(updated_checkout)["methods"][0]
     destinations = method.get("destinations")
     self.assertTrue(destinations is None or len(destinations) == 0)
 
@@ -393,7 +393,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = Checkout(**response_json)
 
-    method = updated_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(updated_checkout)["methods"][0]
     destinations = method.get("destinations")
     self.assertTrue(destinations, "Stored addresses were not injected")
     self.assertGreaterEqual(len(destinations), len(stored_addresses))
@@ -437,7 +437,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = Checkout(**response_json)
 
-    method = updated_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(updated_checkout)["methods"][0]
     destinations = method.get("destinations") or []
     self.assertGreaterEqual(len(destinations), len(stored_addresses))
 
@@ -473,14 +473,12 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
 
     # Verify selection in hierarchical model
     self.assertEqual(
-      final_checkout.model_extra["fulfillment"]["methods"][0][
-        "selected_destination_id"
-      ],
+      fulfillment_json(final_checkout)["methods"][0]["selected_destination_id"],
       target_id,
     )
 
     # Verify the selected destination carries the expected address content
-    method = final_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(final_checkout)["methods"][0]
     selected_dest = next(
       d for d in method["destinations"] if d["id"] == target_id
     )
@@ -543,7 +541,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = Checkout(**response_json)
 
-    method = updated_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(updated_checkout)["methods"][0]
 
     # Should see the new address (and potentially the injected ones if the
     # server merges them). The server returns a union of known + provided.
@@ -613,7 +611,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
       },
     )
     injected_checkout = Checkout(**response_json)
-    method = injected_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(injected_checkout)["methods"][0]
     injected = self._find_matching_destination(
       method.get("destinations") or [], stored_address
     )
@@ -643,7 +641,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = Checkout(**response_json)
 
-    method = updated_checkout.model_extra["fulfillment"]["methods"][0]
+    method = fulfillment_json(updated_checkout)["methods"][0]
     self.assertIsNotNone(method["destinations"])
     self.assertGreaterEqual(len(method["destinations"]), 1)
 
@@ -798,9 +796,9 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = Checkout(**response_json)
 
-    options = updated_checkout.model_extra["fulfillment"]["methods"][0][
-      "groups"
-    ][0]["options"]
+    options = fulfillment_json(updated_checkout)["methods"][0]["groups"][0][
+      "options"
+    ]
 
     # A zero-cost option must be offered; its id and title are the
     # server's own to choose.
@@ -843,9 +841,9 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = Checkout(**response_json)
 
-    options = updated_checkout.model_extra["fulfillment"]["methods"][0][
-      "groups"
-    ][0]["options"]
+    options = fulfillment_json(updated_checkout)["methods"][0]["groups"][0][
+      "options"
+    ]
 
     # A zero-cost option must be offered; its id and title are the
     # server's own to choose.

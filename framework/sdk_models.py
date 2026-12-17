@@ -80,12 +80,15 @@ __all__ = [
   "Total",
   "UcpBusinessSchema",
   "UcpPlatformSchema",
+  "discounts_model",
+  "fulfillment_json",
+  "model_json",
   "shipping_method_create_request",
   "shipping_method_update_request",
 ]
 
 if hasattr(ucp_sdk.models.schemas, "Checkout"):
-  # ucp-sdk 20260825.0.0 and later: one flat namespace.
+  # ucp-sdk 20260825.0.0: one flat namespace.
   from ucp_sdk.models.schemas import (
     Adjustment,
     BuyerUpdateRequest,
@@ -212,11 +215,50 @@ else:
   )
 
 
-def shipping_method_create_request(**fields: Any) -> BaseModel:
+def shipping_method_create_request(**fields: Any) -> _ShippingMethodCreate:
   """Return a create request for a shipping fulfillment method."""
   return _ShippingMethodCreate(type="shipping", **fields)
 
 
-def shipping_method_update_request(**fields: Any) -> BaseModel:
+def shipping_method_update_request(**fields: Any) -> _ShippingMethodUpdate:
   """Return an update request for a shipping fulfillment method."""
   return _ShippingMethodUpdate(type="shipping", **fields)
+
+
+def model_json(value: Any) -> Any:
+  """Return a member of a business response as JSON data, to send it back.
+
+  This is how the suite carries what a business returned over into the next
+  request: the update carry-over in `checkout_update_payload` and fulfillment
+  reads. A model gives the fields the business sent, under their wire names
+  (`schema`, not `schema_`), without null values, so model defaults nobody
+  sent stay out; any other value is returned as it is. Extra fields a model
+  kept count as sent and are kept, but an extra field set to null is dropped
+  too. Nulls inside a plain dict or list value are kept as they came.
+  """
+  if isinstance(value, BaseModel):
+    return value.model_dump(
+      mode="json", by_alias=True, exclude_unset=True, exclude_none=True
+    )
+  return value
+
+
+def fulfillment_json(checkout: Any) -> Any:
+  """Return a checkout's `fulfillment` member as JSON data, or None.
+
+  The member is a model in 20260825.0.0 and the business's dict, kept as an
+  extra field, before it; `model_json` gives the same dict for both.
+  """
+  return model_json(getattr(checkout, "fulfillment", None))
+
+
+def discounts_model(checkout: Any) -> Any:
+  """Return a checkout's `discounts` member as a `DiscountsObject`, or None.
+
+  The member is a `DiscountsObject` in 20260825.0.0 and the business's dict,
+  kept as an extra field, before it; `model_validate` takes both.
+  """
+  discounts = getattr(checkout, "discounts", None)
+  if discounts is None:
+    return None
+  return DiscountsObject.model_validate(discounts)
