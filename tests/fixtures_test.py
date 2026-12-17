@@ -49,8 +49,9 @@ README = ROOT / "shopping" / "fixtures" / "README.md"
 FLOWER_SHOP = json.loads(Path(DEFAULT_FIXTURE_CONFIG).read_text("utf-8"))
 
 
-CATALOG_TRIGGERS = frozenset(
+UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
   {
+    "action_item_sku",
     "catalog_product_with_options",
     "catalog_variant",
     "catalog_unit_price_item_sku",
@@ -76,7 +77,8 @@ class TriggerTest(unittest.TestCase):
       DynamicFixtureContext.TRIGGERS
     )
     self.assertEqual(
-      declared, set(DynamicFixtureContext.TRIGGERS) - CATALOG_TRIGGERS
+      declared,
+      set(DynamicFixtureContext.TRIGGERS) - UNSUPPORTED_BY_FLOWER_SHOP,
     )
     for key in DynamicFixtureContext.TRIGGERS:
       with self.subTest(key=key):
@@ -103,6 +105,7 @@ class TriggerTest(unittest.TestCase):
     merged = json.loads(json.dumps(FLOWER_SHOP))
     merged["test_fixtures"].update(
       {
+        "action_item_sku": "warranty_registration_bouquet",
         "catalog_product_with_options": {
           "id": "prod_runner",
           "selected": [{"name": "Color", "label": "Blue"}],
@@ -166,6 +169,7 @@ class TriggerTest(unittest.TestCase):
         "valid_discount_code_2",
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
+        "action_item_sku",
         "catalog_unit_price_item_sku",
         "unit_price_item_sku",
       ):
