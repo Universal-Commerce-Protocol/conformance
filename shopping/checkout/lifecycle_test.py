@@ -23,6 +23,15 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
+from framework.sdk_models import (
+  BuyerUpdateRequest,
+  Checkout,
+  FulfillmentGroupUpdateRequest,
+  ItemUpdateRequest,
+  LineItemUpdateRequest,
+  ShippingDestinationUpdateRequest,
+  shipping_method_update_request,
+)
 import httpx
 from shopping.base import (
   completion_problem,
@@ -31,29 +40,6 @@ from shopping.base import (
   placed_order,
   ShoppingIntegrationTestBase,
 )
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-from ucp_sdk.models.schemas.shopping.types import buyer_update_request
-from ucp_sdk.models.schemas.shopping.types import (
-  fulfillment_group_update_request,
-)
-from ucp_sdk.models.schemas.shopping.types import (
-  fulfillment_method_update_request,
-  item_update_request,
-  line_item_update_request,
-  shipping_destination_update_request,
-)
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 @requires_capability("dev.ucp.shopping.checkout")
@@ -81,7 +67,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     Then the response should have a 200/201 status and include a checkout ID.
     """
     response_json = self.create_checkout_session()
-    created_checkout = checkout.Checkout(**response_json)
+    created_checkout = Checkout(**response_json)
     self.assertTrue(created_checkout.id, "Created checkout missing ID")
 
   @no_rule(
@@ -96,7 +82,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     Then the response should be 200 OK and return the correct checkout data.
     """
     response_json = self.create_checkout_session()
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     response = self.client.get(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
@@ -104,7 +90,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(response, 200)
 
-    retrieved_checkout = checkout.Checkout(**response.json())
+    retrieved_checkout = Checkout(**response.json())
     self.assertEqual(
       retrieved_checkout.id,
       checkout_id,
@@ -125,28 +111,28 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     Then the response should be 200 OK and reflect the updates.
     """
     response_json = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     # Construct Update Request
-    item_update = item_update_request.ItemUpdateRequest(
+    item_update = ItemUpdateRequest(
       id=checkout_obj.line_items[0].item.id,
     )
-    line_item_update = line_item_update_request.LineItemUpdateRequest(
+    line_item_update = LineItemUpdateRequest(
       id=checkout_obj.line_items[0].id,
       item=item_update,
       quantity=2,
     )
 
-    buyer_update = buyer_update_request.BuyerUpdateRequest(
+    buyer_update = BuyerUpdateRequest(
       email="update-checkout-buyer@example.com",
       first_name="Jane",
       last_name="Doe",
       phone_number="+15555555556",
     )
 
-    new_destination = (
-      shipping_destination_update_request.ShippingDestinationUpdateRequest(
+    new_destinations = [
+      ShippingDestinationUpdateRequest(
         id="dest_2",
         address_country="US",
         postal_code="90210",
@@ -154,28 +140,25 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
         address_region="CA",
         street_address="456 Elm St",
       )
-    )
+    ]
 
     existing_method = checkout_obj.fulfillment["methods"][0]
     existing_group = existing_method["groups"][0]
 
-    group_update = (
-      fulfillment_group_update_request.FulfillmentGroupUpdateRequest(
+    group_updates = [
+      FulfillmentGroupUpdateRequest(
         id=existing_group["id"],
         selected_option_id=existing_group["selected_option_id"],
         line_item_ids=existing_group["line_item_ids"],
       )
-    )
+    ]
 
-    method_update = (
-      fulfillment_method_update_request.FulfillmentMethodUpdateRequest(
-        id=existing_method["id"],
-        type="shipping",
-        destinations=[new_destination],
-        selected_destination_id="dest_2",
-        line_item_ids=[li.id for li in checkout_obj.line_items],
-        groups=[group_update],
-      )
+    method_update = shipping_method_update_request(
+      id=existing_method["id"],
+      destinations=new_destinations,
+      selected_destination_id="dest_2",
+      line_item_ids=[li.id for li in checkout_obj.line_items],
+      groups=group_updates,
     )
 
     fulfillment_update = {
@@ -237,7 +220,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     'canceled'.
     """
     response_json = self.create_checkout_session()
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     response = self.client.post(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}/cancel"),
@@ -245,7 +228,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(response, 200)
 
-    canceled_checkout = checkout.Checkout(**response.json())
+    canceled_checkout = Checkout(**response.json())
     self.assertEqual(
       canceled_checkout.status,
       "canceled",
@@ -265,7 +248,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     order ID should be generated.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     response = self.client.post(
@@ -276,7 +259,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
 
     self.assert_response_status(response, 200)
 
-    completed_checkout = checkout.Checkout(**response.json())
+    completed_checkout = Checkout(**response.json())
     self.assertEqual(
       completed_checkout.status,
       "completed",
@@ -498,7 +481,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     with messages).
     """
     response_json = self.create_checkout_session()
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     self._cancel_checkout(checkout_id)
 
@@ -519,7 +502,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       and not error_messages(body)
     ):
       # Idempotent success: the same canceled checkout again.
-      repeated_checkout = checkout.Checkout(**body)
+      repeated_checkout = Checkout(**body)
       self.assertEqual(
         repeated_checkout.id,
         checkout_id,
@@ -556,7 +539,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     Response or the unchanged canceled checkout carrying an error message.
     """
     response_json = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     self._cancel_checkout(checkout_id)
@@ -596,7 +579,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     Response or the unchanged canceled checkout carrying an error message.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     self._cancel_checkout(checkout_id)
 
@@ -634,7 +617,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     Error Response or the completed checkout carrying an error message.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     completed = self._complete_checkout(checkout_id)
 
@@ -673,7 +656,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     Response or the unchanged completed checkout carrying an error message.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     self._complete_checkout(checkout_id)
@@ -713,7 +696,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     message. The spec names no status code for it.
     """
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     self._complete_checkout(checkout_id)
 

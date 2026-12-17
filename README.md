@@ -25,6 +25,9 @@ The test suite follows a 4-tier modular architecture per UCP RFC #520:
 - **`framework/`**: Shared testing harness decoupled from any business vertical.
   Provides capability discovery, platform profile evaluation, mock webhook and
   agent servers, base test cases, and capability decorators.
+  `framework/sdk_models.py` is the only module that imports `ucp_sdk`; import
+  models from `framework.sdk_models`, which reads the ucp-sdk 0.4.x, 0.5.x
+  and 20260825.0.0 layouts.
 - **`core/`**: Agnostic protocol tests (`protocol_test`, `binding_test`) that
   only need the discovery document. Can be run against any UCP server
   regardless of business vertical.

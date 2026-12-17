@@ -38,44 +38,21 @@ from framework.base_test import (
   redact_secrets,
 )
 from framework.decorators import requires_capability
-import httpx
-from ucp_sdk.models.schemas import payment_handler
-from ucp_sdk.models.schemas.shopping import checkout as f_models
-from ucp_sdk.models.schemas.shopping import checkout_create_request
-from ucp_sdk.models.schemas.shopping.checkout_update_request import (
+from framework.sdk_models import (
+  Checkout,
+  CheckoutCreateRequest,
   CheckoutUpdateRequest,
+  ItemCreateRequest,
+  ItemUpdateRequest,
+  LineItemCreateRequest,
+  LineItemUpdateRequest,
+  PaymentCreateRequest,
+  PaymentHandlerBase,
+  PaymentUpdateRequest,
+  ShippingDestinationCreateRequest,
+  shipping_method_create_request,
 )
-from ucp_sdk.models.schemas.shopping.types import (
-  fulfillment_method_create_request,
-  item_create_request,
-  item_update_request,
-  line_item_create_request,
-  line_item_update_request,
-  shipping_destination_create_request,
-)
-
-try:
-  from ucp_sdk.models.schemas.shopping import (
-    payment_create_request,
-    payment_update_request,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types import (
-    payment_create_request,
-    payment_update_request,
-  )
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-# Rebuild models to resolve forward references
-f_models.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
+import httpx
 
 # The `totals[]` types a discount is reported under (extensions/discount.md,
 # Impact on Line Items and Totals): "If a discount has `allocations`
@@ -1526,7 +1503,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     buyer: dict[str, Any] | None = None,
     include_fulfillment: bool = True,
     context: dict[str, Any] | None = None,
-  ) -> checkout_create_request.CheckoutCreateRequest:
+  ) -> CheckoutCreateRequest:
     """Create a valid checkout creation payload.
 
     The body carries what Create Checkout takes as input: the line items,
@@ -1544,7 +1521,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
 
     if handlers is None:
       handlers = [
-        payment_handler.Base(
+        PaymentHandlerBase(
           id="google_pay",
           name="google.pay",
           version=self.ucp_version,
@@ -1555,12 +1532,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         )
       ]
 
-    item = item_create_request.ItemCreateRequest(id=item_id)
-    line_item = line_item_create_request.LineItemCreateRequest(
-      quantity=quantity, item=item
-    )
+    item = ItemCreateRequest(id=item_id)
+    line_item = LineItemCreateRequest(quantity=quantity, item=item)
 
-    payment = payment_create_request.PaymentCreateRequest(
+    payment = PaymentCreateRequest(
       instruments=[],
       handlers=[h.model_dump(mode="json", exclude_none=True) for h in handlers],
     )
@@ -1572,8 +1547,8 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       # from it; ensure_fulfillment_ready then selects the first option it
       # offers, so no option id is guessed here.
       dest_data = ctx.get_test_destination()
-      destination = (
-        shipping_destination_create_request.ShippingDestinationCreateRequest(
+      destinations = [
+        ShippingDestinationCreateRequest(
           id="dest_1",
           type="shipping_address",
           address_country=dest_data.get(
@@ -1590,10 +1565,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
             "street_address", dest_data.get("street")
           ),
         )
-      )
-      method = fulfillment_method_create_request.FulfillmentMethodCreateRequest(
-        type="shipping",
-        destinations=[destination],
+      ]
+      method = shipping_method_create_request(
+        destinations=destinations,
         selected_destination_id="dest_1",
       )
       fulfillment = {
@@ -1605,7 +1579,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     # Only what Create Checkout takes as input (checkout/index.md, Create
     # Checkout): no id, status, currency, totals or links, which the business
     # sets, and no line item id or price, which it assigns.
-    return checkout_create_request.CheckoutCreateRequest(
+    return CheckoutCreateRequest(
       line_items=[line_item],
       payment=payment,
       buyer=buyer,
@@ -1921,7 +1895,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     if is_ready(checkout_data):
       return checkout_data
 
-    checkout_obj = f_models.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
 
     has_destinations = (
       checkout_data.get("fulfillment")
@@ -1956,7 +1930,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         fulfillment={"methods": [method_payload]},
         context=context,
       )
-      checkout_obj = f_models.Checkout(**checkout_data)
+      checkout_obj = Checkout(**checkout_data)
 
     method = checkout_data["fulfillment"]["methods"][0]
     if not method.get("selected_destination_id") and method.get("destinations"):
@@ -1969,7 +1943,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         fulfillment={"methods": [method_payload]},
         context=context,
       )
-      checkout_obj = f_models.Checkout(**checkout_data)
+      checkout_obj = Checkout(**checkout_data)
 
     method = checkout_data["fulfillment"]["methods"][0]
     has_selection = False
@@ -2037,7 +2011,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       if current.get("email"):
         return checkout_data
       buyer = self.DEFAULT_BUYER
-    checkout_obj = f_models.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
     updated = self.update_checkout_session(
       checkout_obj, buyer=buyer, context=context
     )
@@ -2175,11 +2149,11 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     if line_items is None:
       line_items = []
       for li in checkout_obj.line_items:
-        item_update = item_update_request.ItemUpdateRequest(
+        item_update = ItemUpdateRequest(
           id=li.item.id,
         )
         line_items.append(
-          line_item_update_request.LineItemUpdateRequest(
+          LineItemUpdateRequest(
             id=li.id,
             item=item_update,
             quantity=li.quantity,
@@ -2191,7 +2165,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       # As JSON, like the other carried-over fields: the response model's
       # instrument objects are not instances of the request model's, so the
       # request model's validator rejects them as they are.
-      payment = payment_update_request.PaymentUpdateRequest(
+      payment = PaymentUpdateRequest(
         instruments=[
           to_json(i)
           for i in getattr(checkout_obj.payment, "instruments", None) or []

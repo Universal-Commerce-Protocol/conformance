@@ -37,17 +37,8 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
+from framework.sdk_models import Checkout
 from shopping.base import DISCOUNT_TOTAL_TYPES, ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import Payment
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import Payment
-
-# Rebuild models to resolve forward references (needed to parse a full
-# checkout response before driving a discount update).
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 # Entry types whose amount is an additive charge and MUST be non-negative
 # (total.json: minimum 0 for these types).
@@ -90,7 +81,7 @@ class TotalsTest(ShoppingIntegrationTestBase):
 
     """
     checkout_json = self.create_checkout_session(select_fulfillment=True)
-    checkout_obj = checkout.Checkout(**checkout_json)
+    checkout_obj = Checkout(**checkout_json)
     discount_code = self.fixture_ctx.get_test_discount_code()
     updated = self.update_checkout_session(
       checkout_obj, discounts={"codes": [discount_code]}

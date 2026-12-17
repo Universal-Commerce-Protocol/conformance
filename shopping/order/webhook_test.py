@@ -27,20 +27,8 @@ from framework.decorators import (
   spec_assert,
 )
 from framework.mock_webhook_server import MockWebhookServer
+from framework.sdk_models import Checkout
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 # Webhooks are configured through the order capability's `webhook_url`
@@ -127,7 +115,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
     # 1. Create checkout (webhook URL passed via UCP-Agent header)
     checkout_data = self.create_checkout_session(headers=self.get_headers())
 
-    checkout_obj = checkout.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
     checkout_id = checkout_obj.id
 
     # 2. Complete Checkout
@@ -184,7 +172,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
       "email": customer["email"],
     }
     checkout_data = self.create_checkout_session(buyer=buyer_info)
-    checkout_obj = checkout.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
 
     # Update to trigger address injection and selection
     self.update_checkout_session(
@@ -206,7 +194,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
     checkout_data = response.json()
-    checkout_obj = checkout.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
 
     self.assertTrue(
       getattr(checkout_obj, "model_extra", None)
@@ -240,7 +228,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
         self.get_shopping_url(f"/checkout-sessions/{checkout_obj.id}"),
         headers=self.get_headers(),
       )
-      checkout_obj = checkout.Checkout(**response.json())
+      checkout_obj = Checkout(**response.json())
       method = checkout_obj.model_extra["fulfillment"]["methods"][0]
       if method.get("groups", []) and method.get("groups", [])[0].get(
         "options", []
@@ -303,7 +291,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
       "email": customer["email"],
     }
     checkout_data = self.create_checkout_session(buyer=buyer_info)
-    checkout_obj = checkout.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
 
     new_address = {
       "id": "dest_new_webhook",
@@ -330,7 +318,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
       self.get_shopping_url(f"/checkout-sessions/{checkout_obj.id}"),
       headers=self.get_headers(),
     )
-    checkout_obj = checkout.Checkout(**response.json())
+    checkout_obj = Checkout(**response.json())
     method = checkout_obj.model_extra["fulfillment"]["methods"][0]
 
     if method.get("groups", []) and method.get("groups", [])[0].get(

@@ -19,24 +19,13 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
+from framework.sdk_models import (
+  Checkout,
+  ItemUpdateRequest,
+  LineItemUpdateRequest,
+)
 from shopping.base import get_valid_payment_payload
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-from ucp_sdk.models.schemas.shopping.types import item_update_request
-from ucp_sdk.models.schemas.shopping.types import line_item_update_request
-
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 @requires_capability("dev.ucp.shopping.checkout")
@@ -103,14 +92,14 @@ class ValidationTest(ShoppingIntegrationTestBase):
     units than are in stock).
     """
     response_json = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     # Update to excessive quantity (e.g. 10000)
-    item_update = item_update_request.ItemUpdateRequest(
+    item_update = ItemUpdateRequest(
       id=checkout_obj.line_items[0].item.id,
     )
-    line_item_update = line_item_update_request.LineItemUpdateRequest(
+    line_item_update = LineItemUpdateRequest(
       id=checkout_obj.line_items[0].id,
       item=item_update,
       quantity=10001,
@@ -211,7 +200,7 @@ class ValidationTest(ShoppingIntegrationTestBase):
     response_json = self.create_checkout_session(
       handlers=[], buyer=self.DEFAULT_BUYER
     )
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     # Use the helper to get valid structure, but request the failing instrument
     # 'instr_fail' is loaded from payment_instruments.csv

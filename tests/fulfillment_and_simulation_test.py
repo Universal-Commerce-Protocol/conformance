@@ -17,15 +17,15 @@
 import unittest
 
 from absl.testing import flagsaver
+from framework.sdk_models import Checkout
 import httpx
 from shopping import base
 from shopping.order import simulation_url_security_test
-from ucp_sdk.models.schemas.shopping import checkout as checkout_model
 
 
-def _make_checkout_with_totals(totals: list[dict]) -> checkout_model.Checkout:
+def _make_checkout_with_totals(totals: list[dict]) -> Checkout:
   """Construct a Checkout model carrying `totals`."""
-  return checkout_model.Checkout(
+  return Checkout(
     ucp={
       "version": "2026-04-08",
       "capabilities": {},

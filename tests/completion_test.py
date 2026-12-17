@@ -26,6 +26,7 @@ import json
 import unittest
 from unittest import mock
 
+from framework.sdk_models import Checkout
 from shopping import base
 from tests import strict_store
 
@@ -310,7 +311,7 @@ class CompletionAgainstStrictStoreTest(unittest.TestCase):
     probe = make_probe(store)
     created = probe.create_checkout_session(select_fulfillment=False)
     self.assertNotIn("payment", created)
-    checkout_obj = base.f_models.Checkout(**created)
+    checkout_obj = Checkout(**created)
 
     payload = probe.checkout_update_payload(
       checkout_obj, buyer={"email": "x@example.com", "first_name": "X"}
@@ -338,7 +339,7 @@ class CompletionAgainstStrictStoreTest(unittest.TestCase):
         }
       ]
     }
-    checkout_obj = base.f_models.Checkout(**created)
+    checkout_obj = Checkout(**created)
 
     payload = probe.checkout_update_payload(
       checkout_obj, buyer={"email": "x@example.com"}
