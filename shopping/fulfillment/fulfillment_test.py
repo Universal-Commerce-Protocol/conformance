@@ -84,6 +84,78 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
       (d for d in destinations if self._address_matches(d, address)), None
     )
 
+  def _zero_cost_offered_at(
+    self, quantity: int = 1, item_id: str | None = None
+  ) -> bool:
+    """Run the create-then-destination flow; report a zero-cost option.
+
+    Used as the attribution control for both free-shipping rules, so a control
+    leg and the leg it attributes differ in exactly one variable, the quantity
+    for the order-value rule and the ordered item for the item rule.
+    """
+    response_json = self.create_checkout_session(
+      quantity=quantity, item_id=item_id
+    )
+    checkout_obj = checkout.Checkout(**response_json)
+    dest_data = self.fixture_ctx.get_test_destination()
+    payload = {
+      "methods": [
+        {
+          "type": "shipping",
+          "id": "method_1",
+          "line_item_ids": [checkout_obj.line_items[0].id],
+          "destinations": [
+            {
+              "id": "dest_ship",
+              "address_country": dest_data["address_country"],
+              "postal_code": dest_data["postal_code"],
+            }
+          ],
+          "selected_destination_id": "dest_ship",
+        }
+      ]
+    }
+    updated = checkout.Checkout(
+      **self.update_checkout_session(checkout_obj, fulfillment=payload)
+    )
+    options = updated.model_extra["fulfillment"]["methods"][0]["groups"][0][
+      "options"
+    ]
+    return self._get_free_shipping_option(options) is not None
+
+  def _checkout_with_option_selected(
+    self, checkout_obj, group: dict, option_id: str, address: dict
+  ):
+    """Select one option and return the checkout that comes back.
+
+    Offering a zero-cost option and charging nothing for it are two claims.
+    A test that only reads the offered options checks the first and says
+    nothing about the second, and reading only the `fulfillment` entries
+    would still miss a server that leaves that entry at zero and puts the
+    charge in the grand total instead.
+    """
+    payload = {
+      "methods": [
+        {
+          "type": "shipping",
+          "id": "method_1",
+          "line_item_ids": group.get("line_item_ids", []),
+          "destinations": [address],
+          "selected_destination_id": address["id"],
+          "groups": [
+            {
+              "id": group.get("id", "group_1"),
+              "line_item_ids": group.get("line_item_ids", []),
+              "selected_option_id": option_id,
+            }
+          ],
+        }
+      ]
+    }
+    return checkout.Checkout(
+      **self.update_checkout_session(checkout_obj, fulfillment=payload)
+    )
+
   def _get_free_shipping_option(self, options: list[dict]) -> dict | None:
     """Find a fulfillment option offered at a total cost of zero."""
     for option in options:
@@ -179,47 +251,66 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
       f"Fulfillment options not generated. Resp: {response_json}",
     )
 
-    # 2. Select Option
-    option_id = options[0]["id"]
-    option_cost = next(
-      (t["amount"] for t in options[0]["totals"] if t["type"] == "total"), 0
-    )
+    # 2. Select each kind of option the server offers
+    # The totals assertion below compares the `fulfillment` entry against the
+    # cost of the option selected here, so the two kinds of option test
+    # different things: a priced one proves the cost reaches the totals, and
+    # a zero-cost one proves the buyer is charged nothing for it. Checking
+    # only the first listed leaves the other kind unchecked, so both are
+    # selected in turn when the server offers both. A zero-cost selection
+    # does not distinguish a `fulfillment` entry of zero from no entry at
+    # all, since both sum to zero, and the spec does not require one.
+    def _option_total(option: dict) -> int:
+      return next(
+        (t["amount"] for t in option["totals"] if t["type"] == "total"), 0
+      )
 
-    # Update payload to select the option
-    # We must preserve the destination to keep options available
-    fulfillment_payload["methods"][0]["groups"] = [
-      {
-        "id": group.get("id", "group_1"),
-        "line_item_ids": group.get("line_item_ids", []),
-        "selected_option_id": option_id,
-      }
-    ]
+    priced = next((o for o in options if _option_total(o) != 0), None)
+    free = next((o for o in options if _option_total(o) == 0), None)
+    selections = [o for o in (priced, free) if o is not None]
 
-    response_json = self.update_checkout_session(
-      checkout_with_options, fulfillment=fulfillment_payload
-    )
-    final_checkout = checkout.Checkout(**response_json)
+    for selected in selections:
+      option_id = selected["id"]
+      option_cost = _option_total(selected)
 
-    # The selected option's cost appears as the checkout's `fulfillment`
-    # total(s), and the grand total obeys the spec's own check
-    # (checkout/index.md, Verification): the sum of every non-`total` entry
-    # equals the `total` entry. Tax, fees and discounts are the business's
-    # own, so the total is not assumed to be price + shipping.
-    entries = [(t.type, t.amount) for t in final_checkout.totals]
-    fulfillment_total = sum(
-      t.amount for t in final_checkout.totals if t.type == "fulfillment"
-    )
-    self.assertEqual(
-      fulfillment_total,
-      option_cost,
-      msg=(
-        f"The fulfillment totals should add up to the selected option's cost"
-        f" {option_cost}; the totals are {entries}"
-      ),
-    )
-    self.assert_totals_consistent(
-      final_checkout, self.fixture_ctx.get_test_price()
-    )
+      # Update payload to select the option
+      # We must preserve the destination to keep options available
+      fulfillment_payload["methods"][0]["groups"] = [
+        {
+          "id": group.get("id", "group_1"),
+          "line_item_ids": group.get("line_item_ids", []),
+          "selected_option_id": option_id,
+        }
+      ]
+
+      response_json = self.update_checkout_session(
+        checkout_with_options, fulfillment=fulfillment_payload
+      )
+      final_checkout = checkout.Checkout(**response_json)
+
+      # The selected option's cost appears as the checkout's `fulfillment`
+      # total(s), and the grand total obeys the spec's own check
+      # (checkout/index.md, Verification): the sum of every non-`total` entry
+      # equals the `total` entry. Tax, fees and discounts are the business's
+      # own, so the total is not assumed to be price + shipping.
+      entries = [(t.type, t.amount) for t in final_checkout.totals]
+      fulfillment_total = sum(
+        t.amount for t in final_checkout.totals if t.type == "fulfillment"
+      )
+      self.assertEqual(
+        fulfillment_total,
+        option_cost,
+        msg=(
+          f"The fulfillment totals should add up to the cost of the selected"
+          f" option {option_id!r}, {option_cost}; the totals are {entries}"
+        ),
+      )
+      # Inside the loop on purpose. Run once after it and this only ever
+      # checks the last selection, which hides a grand total that is wrong
+      # for a priced option whenever a free one is offered alongside.
+      self.assert_totals_consistent(
+        final_checkout, self.fixture_ctx.get_test_price()
+      )
 
   @scenario(
     "the domestic and international destinations offer the option IDs set "
@@ -787,6 +878,7 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     # Order enough items to push the subtotal strictly above the threshold.
     price = self.fixture_ctx.get_test_price()
     quantity = threshold // price + 1
+
     response_json = self.create_checkout_session(quantity=quantity)
     checkout_obj = checkout.Checkout(**response_json)
 
@@ -814,9 +906,10 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = checkout.Checkout(**response_json)
 
-    options = updated_checkout.model_extra["fulfillment"]["methods"][0][
-      "groups"
-    ][0]["options"]
+    group = updated_checkout.model_extra["fulfillment"]["methods"][0]["groups"][
+      0
+    ]
+    options = group["options"]
 
     # A zero-cost option must be offered; its id and title are the
     # server's own to choose.
@@ -826,6 +919,58 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
       "No zero-cost fulfillment option offered above the configured"
       f" free-shipping threshold. Options: {options}",
     )
+
+    # The assertion held. Decide whether it can be credited to the order-value
+    # rule, by repeating the flow strictly below the threshold. A zero-cost
+    # option there means something else is paying for shipping, so this run
+    # shows nothing about the rule under test. Withdraw the pass; never
+    # suppress the failure above, which is why this runs after the assertion.
+    # `(threshold - 1) // price` is the largest quantity whose subtotal is
+    # strictly below the threshold, which matters when the threshold is an
+    # exact multiple of the price: `quantity - 1` would land on it, and the
+    # rule is `subtotal >= threshold`.
+    below_quantity = (threshold - 1) // price
+    if below_quantity < 1:
+      self.skip_no_trigger(
+        "free_shipping_min_subtotal above the price of valid_item, so that"
+        " some smaller order falls below the threshold: one unit of"
+        f" {self.fixture_ctx.get_test_sku()} costs {price} minor units and"
+        f" the declared threshold is {threshold}, so every order already"
+        " meets it and a zero-cost option cannot be attributed to the"
+        " order-value rule"
+      )
+    if self._zero_cost_offered_at(quantity=below_quantity):
+      self.skip_not_exercised(
+        "a zero-cost fulfillment option is offered below the declared"
+        f" free-shipping threshold as well ({threshold} minor units, probed at"
+        f" quantity {below_quantity}), so this server offers one either side"
+        " of the threshold and the result cannot be attributed to the"
+        " order-value rule."
+      )
+
+    # Offering the option and charging nothing for it are two claims. Select
+    # it and read the resulting `fulfillment` total, so a server that lists a
+    # zero-cost option and then bills for it does not pass.
+    selected = self._checkout_with_option_selected(
+      updated_checkout, group, free_shipping_option["id"], address
+    )
+    charged = sum(
+      total.amount for total in selected.totals if total.type == "fulfillment"
+    )
+    self.assertEqual(
+      charged,
+      0,
+      "The server offered a zero-cost fulfillment option above the"
+      f" free-shipping threshold but charged {charged} minor units once it"
+      " was selected.",
+    )
+    # The entries alone would miss a charge that reaches only the grand
+    # total, so the spec formula is checked on this selection too. The
+    # expected subtotal comes from the declared fixtures, not from any
+    # response: a server that inflates the subtotal does so in every
+    # response, so comparing one of its answers with another of its answers
+    # would agree with itself whatever it charged.
+    self.assert_totals_consistent(selected, price * quantity)
 
   @scenario("a zero-cost option for the store's free-shipping item (fixtures)")
   def test_free_shipping_for_specific_item(self) -> None:
@@ -859,9 +1004,10 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     )
     updated_checkout = checkout.Checkout(**response_json)
 
-    options = updated_checkout.model_extra["fulfillment"]["methods"][0][
-      "groups"
-    ][0]["options"]
+    group = updated_checkout.model_extra["fulfillment"]["methods"][0]["groups"][
+      0
+    ]
+    options = group["options"]
 
     # A zero-cost option must be offered; its id and title are the
     # server's own to choose.
@@ -870,6 +1016,76 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
       free_shipping_option,
       "No zero-cost fulfillment option offered for the configured"
       f" free-shipping-eligible item. Options: {options}",
+    )
+
+    # The assertion held. Decide whether it can be credited to the item rule.
+    # Two things can produce a zero-cost option for this cart instead: the
+    # order-value rule reaching it, and shipping that is free for every cart.
+    # The first is arithmetic against the declared threshold, the second needs
+    # a probe, so both run. Either withdraws the pass; neither can suppress
+    # the failure above, which is why they run after it.
+    threshold = self.fixture_ctx.get_free_shipping_min_subtotal()
+    if threshold is not None:
+      subtotal = next(
+        (
+          total.amount
+          for total in checkout_obj.totals
+          if total.type == "subtotal"
+        ),
+        None,
+      )
+      if subtotal is not None and subtotal >= threshold:
+        self.skip_no_trigger(
+          "free_shipping_min_subtotal above the price of"
+          f" free_shipping_item_sku: this cart of {eligible_sku} comes to"
+          f" {subtotal} minor units against a declared threshold of"
+          f" {threshold}, so the order-value rule covers it and a zero-cost"
+          " option cannot be attributed to the item rule"
+        )
+
+    control_sku = self.fixture_ctx.get_test_sku()
+    control_price = self.fixture_ctx.get_test_price()
+    if threshold is not None and control_price >= threshold:
+      self.skip_no_trigger(
+        "free_shipping_min_subtotal above the price of valid_item as well:"
+        f" one {control_sku} costs {control_price} minor units against a"
+        f" declared threshold of {threshold}, so the order-value rule covers"
+        " the control cart too and the probe below cannot tell the two rules"
+        " apart"
+      )
+    if control_sku == eligible_sku:
+      self.skip_no_trigger(
+        "free_shipping_item_sku differing from valid_item.sku, so that some"
+        f" ineligible item exists to compare against: both are {eligible_sku},"
+        " so a zero-cost option cannot be attributed to the item rule"
+      )
+    if self._zero_cost_offered_at(item_id=control_sku):
+      self.skip_not_exercised(
+        f"a zero-cost fulfillment option is offered for `{control_sku}` too,"
+        f" which `free_shipping_item_sku` does not name, so a free option for"
+        f" `{eligible_sku}` cannot be attributed to the item rule"
+      )
+
+    # Same two claims as the threshold test: offered, and not charged for.
+    selected = self._checkout_with_option_selected(
+      updated_checkout, group, free_shipping_option["id"], address
+    )
+    charged = sum(
+      total.amount for total in selected.totals if total.type == "fulfillment"
+    )
+    self.assertEqual(
+      charged,
+      0,
+      "The server offered a zero-cost fulfillment option for"
+      f" `{eligible_sku}` but charged {charged} minor units once it was"
+      " selected.",
+    )
+    # As above. The eligible item has no declared price, so the baseline is
+    # the line items the server echoed back, which is still its own data but
+    # is at least independent of the totals being checked.
+    self.assert_totals_consistent(
+      selected,
+      sum(item.item.price * item.quantity for item in selected.line_items),
     )
 
 

@@ -36,7 +36,7 @@
       "email": "jane.doe@example.com"
     },
     "free_shipping_min_subtotal": 100.0,
-    "free_shipping_item_sku": "bouquet_roses",
+    "free_shipping_item_sku": "bouquet_tulips",
     "dynamic_fulfillment": {
       "domestic": {
         "destination": {
