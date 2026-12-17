@@ -1091,7 +1091,9 @@ class DynamicFixtureContext:
     if not isinstance(val, dict) or "address_country" not in val:
       return None
     if not all(
-      isinstance(field, str) and self._non_blank_string(content) is not None
+      isinstance(field, str)
+      and field.strip()
+      and self._non_blank_string(content) is not None
       for field, content in val.items()
     ):
       return None

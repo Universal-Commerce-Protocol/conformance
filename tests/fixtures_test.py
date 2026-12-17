@@ -286,6 +286,8 @@ class TriggerTest(unittest.TestCase):
       {"address_country": "CA", "postal_code": 12345},
       {"address_country": "CA", "address_region": None},
       {"address_country": "CA", "address_locality": "   "},
+      {"": "x", "address_country": "CA"},
+      {"   ": "x", "address_country": "CA"},
     ):
       with self.subTest(malformed=malformed):
         context = DynamicFixtureContext(

@@ -797,7 +797,7 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
     self.assert_response_status(response, [200, 201])
-    created = response.json()
+    created = self.checkout_from(response, "Create Checkout")
     judge_url("a checkout with a buyer (created)", created, record_status=False)
     ready = self.ensure_fulfillment_ready(created["id"])
     judge_url("a checkout with a buyer and a fulfillment option", ready)

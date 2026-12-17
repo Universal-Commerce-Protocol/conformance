@@ -151,7 +151,7 @@ class TotalsTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
     self.assert_response_status(response, [200, 201])
-    created = response.json()
+    created = self.checkout_from(response, "Create Checkout")
     self.assert_no_problems(problems_of(created.get("totals")), about)
     ready = self.ensure_fulfillment_ready(
       created["id"], destination=payload.get("destination")

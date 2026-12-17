@@ -134,7 +134,11 @@ def _policy_types(body: Any) -> list[str]:
   return [
     policy["type"]
     for policy in (policies if isinstance(policies, list) else [])
-    if isinstance(policy, dict) and isinstance(policy.get("type"), str)
+    if (
+      isinstance(policy, dict)
+      and isinstance(policy.get("type"), str)
+      and policy["type"].strip()
+    )
   ]
 
 
@@ -327,7 +331,8 @@ class ValidationTest(ShoppingIntegrationTestBase):
     same = [line for line in lines if line.get("id") == asked_line.id] or [
       line
       for line in lines
-      if (line.get("item") or {}).get("id") == asked_line.item.id
+      if isinstance(line.get("item"), dict)
+      and line["item"].get("id") == asked_line.item.id
     ]
     if len(same) != 1:
       self.skip_not_exercised(

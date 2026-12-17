@@ -389,6 +389,8 @@ class MessageHelpersTest(unittest.TestCase):
         FINAL_SALE_POLICY,
         {"description": {"plain": "No type"}},
         {"type": 5},
+        {"type": ""},
+        {"type": "   "},
         "policy",
         {"type": "com.example.policy.price_match"},
       ]

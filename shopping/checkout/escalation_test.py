@@ -164,7 +164,7 @@ class CheckoutEscalationTest(ShoppingIntegrationTestBase):
             f"requires_buyer_input or requires_buyer_review: "
             f"{body.get('messages')}",
           )
-        except AssertionError:
+        except Exception:
           subtest_failed = True
           raise
     if unchecked_local_urls and not subtest_failed:
