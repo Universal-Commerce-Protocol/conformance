@@ -1252,6 +1252,28 @@ class SearchTestsTest(CatalogCase):
     )
     self.assertIn("CATALOG-0008", failure(getattr(bad_test, method)))
 
+  def test_search_unit_price_skips_distinct_catch_weight_trigger(self) -> None:
+    """A catch-weight `unit_price_item_sku` is excluded from search check."""
+    method = "test_search_variant_unit_price_invariants"
+    for trigger_id in ("var_cable_0", "prod_cable_0"):
+      with self.subTest(trigger_id=trigger_id):
+        test = self.search_test(
+          method,
+          Business(matches=1, search_unit_price=unit_price(amount=99)),
+          fixtures={"unit_price_item_sku": trigger_id},
+        )
+        self.assertEqual(self.skip_of(getattr(test, method))[0], NOT_EXERCISED)
+    # When catalog_unit_price_item_sku names the same SKU, it is still checked.
+    same_test = self.search_test(
+      method,
+      Business(matches=1, search_unit_price=unit_price(amount=99)),
+      fixtures={
+        "unit_price_item_sku": "var_cable_0",
+        "catalog_unit_price_item_sku": "var_cable_0",
+      },
+    )
+    self.assertIn("CATALOG-0008", failure(getattr(same_test, method)))
+
 
 class LookupTestsTest(CatalogCase):
   """The lookup tests, against businesses that follow the rule or don't."""
@@ -1533,6 +1555,57 @@ class LineItemTestTest(CatalogCase):
       with self.subTest(response=label):
         business = Business(checkout_raw_response=response)
         self.assertIn(expected, failure(self.line_test(business, PRICED)))
+
+  def test_fallback_picks_single_top_level_line_not_bundle_or_promo(
+    self,
+  ) -> None:
+    """Fallback ignores bundle children and skips ambiguous multi-line carts."""
+    normalized_line = {
+      "id": "li_1",
+      "item": {
+        "id": "normalized_apples",
+        "title": "Organic Apples",
+        "price": APPLES_ESTIMATE["amount"],
+        "unit_price": copy.deepcopy(APPLES_UNIT_PRICE),
+      },
+      "quantity": 1,
+    }
+    child_line = {
+      "id": "li_child",
+      "parent_id": "li_1",
+      "item": {"id": "bundle_wrap", "title": "Wrap", "price": 0},
+      "quantity": 1,
+    }
+    promo_line = {
+      "id": "li_promo",
+      "item": {"id": "bonus_bag", "title": "Free Bag", "price": 0},
+      "quantity": 1,
+    }
+    # Prepended bundle child + single normalized top-level line passes.
+    with_child = httpx.Response(
+      201,
+      json={
+        "id": "chk_1",
+        "currency": "USD",
+        "line_items": [child_line, normalized_line],
+      },
+    )
+    self.line_test(Business(checkout_raw_response=with_child), PRICED)()
+    # Two top-level lines with neither matching item_id skips cleanly.
+    ambiguous = httpx.Response(
+      201,
+      json={
+        "id": "chk_1",
+        "currency": "USD",
+        "line_items": [promo_line, normalized_line],
+      },
+    )
+    self.assertEqual(
+      self.skip_of(
+        self.line_test(Business(checkout_raw_response=ambiguous), PRICED)
+      )[0],
+      NO_TRIGGER,
+    )
 
   def test_a_line_without_the_unit_price_fails(self) -> None:
     """The item is declared as priced on another basis: the line must say so."""

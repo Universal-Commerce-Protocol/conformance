@@ -483,18 +483,30 @@ class CatalogSearchTest(CatalogTestBase):
 
     Search and Lookup may be adopted independently (`catalog/rest.md`), so
     this validates `unit_price` on variants returned by `/catalog/search`
-    even when Lookup is not advertised. Skips as not exercised when no
-    returned variant carries `unit_price`.
+    even when Lookup is not advertised. Skips variants matching a distinct
+    `unit_price_item_sku` catch-weight fixture so `unit_price_problems()`
+    does not false-fail estimate-based pricing. Skips as not exercised when
+    no eligible returned variant carries `unit_price`.
     """
     body = self.search()
+    catch_weight_sku = self.fixture_ctx.get_unit_price_item_sku()
+    catalog_sku = self.fixture_ctx.get_catalog_unit_price_item_sku()
+    skip_sku = (
+      catch_weight_sku
+      if catch_weight_sku and catch_weight_sku != catalog_sku
+      else None
+    )
     checked = 0
     problems: list[str] = []
     for product in self.products_of(body):
+      product_id = product.get("id")
       for variant in self.variants_of(product):
         if variant.get("unit_price") is None:
           continue
-        checked += 1
         variant_id = variant.get("id")
+        if skip_sku is not None and skip_sku in (variant_id, product_id):
+          continue
+        checked += 1
         problems += unit_price_problems(
           variant["unit_price"],
           variant.get("price"),
@@ -897,13 +909,15 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
   """The catalog's rule for transaction lines, checked on a checkout.
 
   The test creates a checkout, so it builds on the checkout tests' base and
-  needs the checkout capability as well as Lookup.
+  needs the checkout capability as well as Lookup (a Search + Checkout
+  server without Lookup is currently skipped).
   """
 
   @spec_assert(
     partly(
       "REQ-SHOPPING-CATALOG-0011",  # `unit_price` echoed on transaction lines
-      "Create Checkout only; cart and order lines are not checked",
+      "Create Checkout only (cart and order lines are not checked) and "
+      "requires catalog.lookup (Search-only servers are skipped)",
     ),
   )
   def test_line_item_echoes_unit_price_when_pricing_basis_differs(self) -> None:
@@ -955,8 +969,16 @@ class CatalogLineItemTest(ShoppingIntegrationTestBase):
           and isinstance(entry.get("item"), dict)
           and entry["item"].get("id") == item_id
         ),
-        lines[0],
+        None,
       )
+      if line is None:
+        top_level = [
+          entry
+          for entry in lines
+          if isinstance(entry, dict) and not entry.get("parent_id")
+        ]
+        if len(top_level) == 1:
+          line = top_level[0]
     item = line.get("item") if isinstance(line, dict) else None
     if not isinstance(item, dict):
       self.skip_no_trigger(
