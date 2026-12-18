@@ -52,6 +52,11 @@ FLOWER_SHOP = json.loads(Path(DEFAULT_FIXTURE_CONFIG).read_text("utf-8"))
 UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
   {
     "action_item_sku",
+    "catalog_product_with_options",
+    "catalog_variant",
+    "catalog_unit_price_item_sku",
+    "unit_price_item_sku",
+    "catalog_search_default_page_size",
     "custom_total_item_sku",
     "total_lines_item_sku",
     "total_lines_destination",
@@ -106,6 +111,17 @@ class TriggerTest(unittest.TestCase):
     merged["test_fixtures"].update(
       {
         "action_item_sku": "warranty_registration_bouquet",
+        "catalog_product_with_options": {
+          "id": "prod_runner",
+          "selected": [{"name": "Color", "label": "Blue"}],
+        },
+        "catalog_variant": {
+          "product_id": "prod_runner",
+          "variant_id": "prod_runner_blue_10",
+        },
+        "catalog_unit_price_item_sku": "cable_50m",
+        "unit_price_item_sku": "apples_lb",
+        "catalog_search_default_page_size": 10,
         "custom_total_item_sku": "bottle_deposit_bouquet",
         "total_lines_item_sku": "split_tax_bouquet",
         "total_lines_destination": {
@@ -144,6 +160,9 @@ class TriggerTest(unittest.TestCase):
             }
           },
           "order_update_request": {"method": "POST"},
+          "catalog_product_with_options": {"id": "prod_runner"},
+          "catalog_variant": {"product_id": "prod_runner"},
+          "catalog_search_default_page_size": 0,
         }
       }
     )
@@ -152,6 +171,9 @@ class TriggerTest(unittest.TestCase):
       "known_customer_without_address",
       "dynamic_fulfillment",
       "order_update_request",
+      "catalog_product_with_options",
+      "catalog_variant",
+      "catalog_search_default_page_size",
     ):
       with self.subTest(key=key):
         self.assertIsNone(context.trigger(key))
@@ -162,6 +184,8 @@ class TriggerTest(unittest.TestCase):
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
         "action_item_sku",
+        "catalog_unit_price_item_sku",
+        "unit_price_item_sku",
         "custom_total_item_sku",
         "total_lines_item_sku",
         "disclosure_item_sku",
@@ -412,6 +436,78 @@ class TriggerTest(unittest.TestCase):
               }
             }
           )
+          self.assertIsNone(context.trigger(key))
+
+  def test_catalog_triggers_validation(self):
+    """Test the shapes the catalog triggers take, and those they refuse.
+
+    A product with options needs an `id` and a `selected` list of
+    `{"name", "label"}` entries that names each option once, as a Get
+    Product request must. A variant needs a `product_id` and a different
+    `variant_id`. The default page size is a whole number of at least 1.
+    """
+    blue = {"name": "Color", "label": "Blue"}
+    cases = {
+      "catalog_product_with_options": (
+        (
+          {"id": "prod_runner", "selected": [blue]},
+          {
+            "id": "prod_runner",
+            "selected": [blue, {"name": "Size", "label": "10", "id": "s10"}],
+          },
+        ),
+        (
+          "prod_runner",
+          {"selected": [blue]},
+          {"id": "  ", "selected": [blue]},
+          {"id": 7, "selected": [blue]},
+          {"id": "prod_runner"},
+          {"id": "prod_runner", "selected": []},
+          {"id": "prod_runner", "selected": blue},
+          {"id": "prod_runner", "selected": ["Color: Blue"]},
+          {"id": "prod_runner", "selected": [{"name": "Color"}]},
+          {"id": "prod_runner", "selected": [{"label": "Blue"}]},
+          {"id": "prod_runner", "selected": [{"name": " ", "label": "Blue"}]},
+          {"id": "prod_runner", "selected": [{"name": "Color", "label": 3}]},
+          {
+            "id": "prod_runner",
+            "selected": [{"name": "Color", "label": "Blue", "id": "  "}],
+          },
+          {
+            "id": "prod_runner",
+            "selected": [{"name": "Color", "label": "Blue", "id": 123}],
+          },
+          {
+            "id": "prod_runner",
+            "selected": [blue, {"name": "Color", "label": "Red"}],
+          },
+        ),
+      ),
+      "catalog_variant": (
+        ({"product_id": "prod_runner", "variant_id": "prod_runner_blue_10"},),
+        (
+          "prod_runner",
+          ["prod_runner", "prod_runner_blue_10"],
+          {"product_id": "prod_runner"},
+          {"variant_id": "prod_runner_blue_10"},
+          {"product_id": "prod_runner", "variant_id": "  "},
+          {"product_id": 1, "variant_id": "prod_runner_blue_10"},
+          {"product_id": "prod_runner", "variant_id": "prod_runner"},
+        ),
+      ),
+      "catalog_search_default_page_size": (
+        (1, 10, 250),
+        (0, -5, True, False, 10.0, 2.5, "10", "", [10], {"limit": 10}),
+      ),
+    }
+    for key, (valid, malformed) in cases.items():
+      for value in valid:
+        with self.subTest(key=key, valid=value):
+          context = DynamicFixtureContext({"test_fixtures": {key: value}})
+          self.assertEqual(context.trigger(key), value)
+      for value in malformed:
+        with self.subTest(key=key, malformed=value):
+          context = DynamicFixtureContext({"test_fixtures": {key: value}})
           self.assertIsNone(context.trigger(key))
 
   def test_fallback_config(self):
