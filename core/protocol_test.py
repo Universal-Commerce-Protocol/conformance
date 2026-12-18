@@ -276,6 +276,46 @@ class ProtocolTest(BaseIntegrationTest):
         "payment_handlers is present but contains no handlers",
       )
 
+  def test_profile_is_served_without_redirect_and_cacheable(self):
+    """The profile is not a redirect and carries a shared-cache policy.
+
+    overview.md, Profile Requirements, Hosting: profile endpoints MUST NOT
+    redirect, and the profile MUST carry Cache-Control with `public` and a
+    `max-age` of at least 60, and none of `private`, `no-store` or
+    `no-cache`. The request is unconditional, so the 304 the rule allows
+    can't come back.
+    """
+    self.skip_unless_server_implements(
+      "2026-04-08",
+      what="that the profile must not redirect and must be cacheable",
+    )
+    response = self.client.get("/.well-known/ucp", follow_redirects=False)
+    self.assertFalse(
+      response.is_redirect,
+      f"/.well-known/ucp answered {response.status_code} to "
+      f"{response.headers.get('location')!r}; profile endpoints MUST NOT "
+      "redirect (overview.md Hosting)",
+    )
+    self.assert_response_status(response, 200)
+
+    cache_control = response.headers.get("cache-control", "")
+    directives = {}
+    for part in cache_control.split(","):
+      name, _, value = part.strip().partition("=")
+      if name:
+        directives[name.lower()] = value.strip('"')
+    where = f"Cache-Control {cache_control!r} (overview.md Hosting)"
+    self.assertIn("public", directives, f"no `public` directive in {where}")
+    max_age = directives.get("max-age", "")
+    self.assertTrue(
+      max_age.isdigit() and int(max_age) >= 60,
+      f"`max-age` is missing or under 60 seconds in {where}",
+    )
+    forbidden = [
+      d for d in ("private", "no-store", "no-cache") if d in directives
+    ]
+    self.assertFalse(forbidden, f"{forbidden} MUST NOT be used in {where}")
+
   # Version negotiation can only be observed on a request the server
   # validates; discovery is a public GET that returns 200 regardless of the
   # UCP-Agent profile version. The check lives with the shopping checkout suite
