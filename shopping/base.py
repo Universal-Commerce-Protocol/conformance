@@ -333,6 +333,14 @@ class CatalogVariantFixture(TypedDict):
   variant_id: str
 
 
+class ConsentWithDependencyFixture(TypedDict, total=False):
+  """An advertised consent purpose/segment and the buyer field it requires."""
+
+  purpose: str
+  segment: str
+  missing_buyer_field: str
+
+
 class OrderUpdateRequestFixture(TypedDict, total=False):
   """A request that makes the server under test update a completed order.
 
@@ -815,6 +823,9 @@ class DynamicFixtureContext:
     "catalog_unit_price_item_sku": "get_catalog_unit_price_item_sku",
     "unit_price_item_sku": "get_unit_price_item_sku",
     "catalog_search_default_page_size": "get_catalog_search_default_page_size",
+    "measured_item_sku": "get_measured_item_sku",
+    "settlement_item_sku": "get_settlement_item_sku",
+    "consent_with_dependency": "get_consent_with_dependency",
   }
 
   def __init__(
@@ -1254,6 +1265,36 @@ class DynamicFixtureContext:
     """Get an item SKU that surfaces an outstanding Action."""
     return self._non_blank_string(self._get_test_fixture("action_item_sku"))
 
+  def get_measured_item_sku(self) -> str | None:
+    """Get an item SKU whose sale basis differs from the default ('C62', 0)."""
+    return self._non_blank_string(self._get_test_fixture("measured_item_sku"))
+
+  def get_settlement_item_sku(self) -> str | None:
+    """Get an item SKU whose order carries a measurement settlement."""
+    return self._non_blank_string(self._get_test_fixture("settlement_item_sku"))
+
+  def get_consent_with_dependency(
+    self,
+  ) -> ConsentWithDependencyFixture | None:
+    """Get a consent purpose/segment with a buyer data dependency."""
+    val = self._get_test_fixture("consent_with_dependency")
+    if not isinstance(val, dict):
+      return None
+    purpose = val.get("purpose")
+    missing_field = self._non_blank_string(val.get("missing_buyer_field"))
+    if not _is_reverse_domain_name(purpose) or missing_field is None:
+      return None
+    segment = val.get("segment")
+    if segment is not None and not _is_reverse_domain_name(segment):
+      return None
+    result = ConsentWithDependencyFixture(
+      purpose=purpose,
+      missing_buyer_field=missing_field.strip(),
+    )
+    if segment is not None:
+      result["segment"] = segment
+    return result
+
   def get_order_update_request(self) -> OrderUpdateRequestFixture | None:
     """Get the request that makes the server update a completed order.
 
@@ -1679,6 +1720,619 @@ def line_unit_price_problems(
       f"{where}.currency: expected checkout currency {currency!r}, got "
       f"{got_currency!r}"
     )
+  return problems
+
+
+def quantity_unit_machine_identity(
+  descriptor: Any,
+) -> tuple[str, int] | None:
+  """Return the `(unit, effective_scale)` machine identity of a unit object.
+
+  An absent (`None`) `quantity_unit` descriptor represents the default identity
+  `("C62", 0)`. Returns `None` when `descriptor` is malformed.
+  """
+  if descriptor is None:
+    return ("C62", 0)
+  if not isinstance(descriptor, dict):
+    return None
+  unit = descriptor.get("unit")
+  if not isinstance(unit, str) or not unit.strip():
+    return None
+  scale = (
+    0 if "scale" not in descriptor else _json_integer(descriptor.get("scale"))
+  )
+  if scale is None or scale < 0 or scale > MAX_UNIT_SCALE:
+    return None
+  return (unit.strip(), scale)
+
+
+def non_default_quantity_unit_problems(
+  line: Any, where: str = "line_item"
+) -> list[str]:
+  """Return problems for `CHECKOUT-0015` on a non-default sale-basis line.
+
+  Checks:
+  - `REQ-SHOPPING-CHECKOUT-0015`: the Business MUST include `quantity_unit` on
+    the item in every Cart, Checkout, and Order line response whenever the
+    effective identity differs from the default identity `("C62", 0)`.
+  """
+  if not isinstance(line, dict):
+    return [
+      f"{where}: expected a JSON object, got {type(line).__name__} "
+      "(CHECKOUT-0015)"
+    ]
+  item = line.get("item")
+  if not isinstance(item, dict):
+    return [
+      f"{where}.item: expected a JSON object, got {item!r} (CHECKOUT-0015)"
+    ]
+  qu = item.get("quantity_unit")
+  if not isinstance(qu, dict):
+    return [
+      f"{where}.item.quantity_unit: MUST be included whenever the effective "
+      f"identity differs from the default ('C62', 0), got {qu!r} "
+      "(CHECKOUT-0015)"
+    ]
+
+  problems: list[str] = []
+  identity = quantity_unit_machine_identity(qu)
+  if identity is None:
+    problems.append(
+      f"{where}.item.quantity_unit: invalid unit or scale (expected non-empty "
+      f"unit string and integer scale in 0..{MAX_UNIT_SCALE}), got {qu!r} "
+      "(CHECKOUT-0015)"
+    )
+  else:
+    unit, scale = identity
+    if unit == "C62" and scale != 0:
+      problems.append(
+        f"{where}.item.quantity_unit: unit 'C62' requires effective scale 0, "
+        f"got scale={scale} (CHECKOUT-0015)"
+      )
+    if identity == ("C62", 0):
+      problems.append(
+        f"{where}.item.quantity_unit: expected non-default machine identity "
+        f"differing from ('C62', 0) for measured item, got {qu!r} "
+        "(CHECKOUT-0015)"
+      )
+
+  display_text = qu.get("display_text")
+  if not isinstance(display_text, str) or not display_text.strip():
+    problems.append(
+      f"{where}.item.quantity_unit.display_text: must be a non-empty string, "
+      f"got {display_text!r} (CHECKOUT-0015)"
+    )
+
+  return problems
+
+
+def _new_error_messages(
+  after_messages: Any, baseline_messages: Any = None
+) -> list[dict[str, Any]]:
+  """Return `type == 'error'` messages not already present in baseline."""
+  baseline = [
+    m
+    for m in (baseline_messages if isinstance(baseline_messages, list) else [])
+    if isinstance(m, dict) and m.get("type") == "error"
+  ]
+  remaining = list(baseline)
+  added: list[dict[str, Any]] = []
+  for msg in after_messages if isinstance(after_messages, list) else []:
+    if isinstance(msg, dict) and msg.get("type") == "error":
+      if msg in remaining:
+        remaining.remove(msg)
+      else:
+        added.append(msg)
+  return added
+
+
+def quantity_unit_comparison_problems(
+  before_line: Any,
+  matching_checkout: Any,
+  mismatch_response_body: Any,
+  *,
+  baseline_messages: Any = None,
+  after_mismatch_checkout: Any | None = None,
+  expected_matching_qty: int = 2,
+  where: str = "checkout",
+) -> list[str]:
+  """Return problems for `CHECKOUT-0003` and `CHECKOUT-0005` on unit checks.
+
+  Checks:
+  - `REQ-SHOPPING-CHECKOUT-0003`: when the Platform includes `quantity_unit`,
+    the Business MUST compare the asserted and authoritative machine identities
+    `(unit, effective_scale)` (a `display_text` difference is not a mismatch).
+  - `REQ-SHOPPING-CHECKOUT-0005`: if the identities cannot be reconciled, the
+    Business MUST reject the request's effect on that line with a recoverable
+    business outcome (`messages[]` entry with `type: "error"`,
+    `severity: "recoverable"`, non-empty `content`), leaving the line at its
+    previous authoritative state.
+  """
+  if not isinstance(before_line, dict):
+    return [
+      f"{where} initial line: expected a JSON object, got {before_line!r} "
+      "(CHECKOUT-0003)"
+    ]
+  before_item = before_line.get("item")
+  if not isinstance(before_item, dict):
+    return [
+      f"{where} initial line.item: expected a JSON object, got {before_item!r} "
+      "(CHECKOUT-0003)"
+    ]
+  auth_identity = quantity_unit_machine_identity(
+    before_item.get("quantity_unit")
+  )
+  if auth_identity is None:
+    return [
+      f"{where} initial line: malformed authoritative quantity_unit "
+      f"{before_item.get('quantity_unit')!r} (CHECKOUT-0003)"
+    ]
+
+  problems: list[str] = []
+
+  # 1. Matching machine identity (even with different display_text) MUST match.
+  if not isinstance(matching_checkout, dict):
+    problems.append(
+      f"{where} on matching quantity_unit update: expected JSON object, got "
+      f"{type(matching_checkout).__name__} (CHECKOUT-0003)"
+    )
+  else:
+    m_lines = matching_checkout.get("line_items") or []
+    if not isinstance(m_lines, list) or not m_lines:
+      problems.append(
+        f"{where} on matching quantity_unit update: line_items is empty "
+        "(CHECKOUT-0003)"
+      )
+    else:
+      m_line = m_lines[0] if isinstance(m_lines[0], dict) else {}
+      if _json_integer(m_line.get("quantity")) != expected_matching_qty:
+        problems.append(
+          f"{where} on matching quantity_unit update: expected quantity "
+          f"{expected_matching_qty} when asserted machine identity "
+          f"{auth_identity!r} matches authoritative basis, got "
+          f"{m_line.get('quantity')!r} (CHECKOUT-0003)"
+        )
+    added_errors = _new_error_messages(
+      matching_checkout.get("messages"), baseline_messages
+    )
+    if added_errors:
+      problems.append(
+        f"{where} on matching quantity_unit update: unexpected error messages "
+        f"for matching machine identity {auth_identity!r} with alternate "
+        f"display_text: {added_errors!r} (CHECKOUT-0003)"
+      )
+
+  # 2. Incompatible machine identity MUST be rejected with a recoverable error
+  #    and leave the line at its previous authoritative state.
+  if not isinstance(mismatch_response_body, dict):
+    problems.append(
+      f"{where} on mismatched quantity_unit update: expected JSON object, got "
+      f"{type(mismatch_response_body).__name__} "
+      "(CHECKOUT-0003, CHECKOUT-0005)"
+    )
+    return problems
+
+  has_resource = isinstance(mismatch_response_body.get("line_items"), list)
+  state_checkout = (
+    mismatch_response_body if has_resource else after_mismatch_checkout
+  )
+  if not isinstance(state_checkout, dict):
+    problems.append(
+      f"{where} on mismatched quantity_unit update: could not verify checkout "
+      "line state after rejection (CHECKOUT-0005)"
+    )
+  else:
+    mm_lines = state_checkout.get("line_items") or []
+    if not isinstance(mm_lines, list) or not mm_lines:
+      problems.append(
+        f"{where} on mismatched quantity_unit update: line MUST remain at its "
+        "previous authoritative state on an update, but line_items is empty "
+        "(CHECKOUT-0005)"
+      )
+    else:
+      mm_line = mm_lines[0] if isinstance(mm_lines[0], dict) else {}
+      if _json_integer(mm_line.get("quantity")) != expected_matching_qty:
+        problems.append(
+          f"{where} on mismatched quantity_unit update: Business MUST reject "
+          "the request's effect on the line and leave quantity at "
+          f"{expected_matching_qty}, got {mm_line.get('quantity')!r} "
+          "(CHECKOUT-0003, CHECKOUT-0005)"
+        )
+      mm_item = mm_line.get("item") if isinstance(mm_line, dict) else None
+      mm_identity = quantity_unit_machine_identity(
+        mm_item.get("quantity_unit") if isinstance(mm_item, dict) else None
+      )
+      if mm_identity != auth_identity:
+        problems.append(
+          f"{where} on mismatched quantity_unit update: authoritative "
+          f"quantity_unit identity changed from {auth_identity!r} to "
+          f"{mm_identity!r} (CHECKOUT-0005)"
+        )
+
+  messages = mismatch_response_body.get("messages")
+  if not isinstance(messages, list) or not messages:
+    problems.append(
+      f"{where} on mismatched quantity_unit update: expected recoverable error "
+      f"in messages[] naming the authoritative basis, got {messages!r} "
+      "(CHECKOUT-0005)"
+    )
+    return problems
+
+  recoverable_errors = [
+    m
+    for m in messages
+    if isinstance(m, dict)
+    and m.get("type") == "error"
+    and m.get("severity") == "recoverable"
+    and isinstance(m.get("content"), str)
+    and bool(m.get("content", "").strip())
+  ]
+  if not recoverable_errors:
+    problems.append(
+      f"{where} on mismatched quantity_unit update: expected at least one "
+      "messages[] entry with type=='error', severity=='recoverable', and "
+      f"non-empty content, got {messages!r} (CHECKOUT-0005)"
+    )
+
+  return problems
+
+
+def line_pricing_basis_unit_price_problems(
+  line: Any, currency: Any, where: str = "line_item"
+) -> list[str]:
+  """Return problems for `CHECKOUT-0019` on a line with distinct pricing basis.
+
+  Checks:
+  - `REQ-SHOPPING-CHECKOUT-0019`: on authoritative responses the Business MUST
+    include `item.unit_price` on every cart, checkout, and order line whose
+    pricing basis differs from its sale basis.
+  """
+  if not isinstance(line, dict):
+    return [
+      f"{where}: expected a JSON object, got {type(line).__name__} "
+      "(CHECKOUT-0019)"
+    ]
+  item = line.get("item")
+  if not isinstance(item, dict):
+    return [
+      f"{where}.item: expected a JSON object, got {item!r} (CHECKOUT-0019)"
+    ]
+  unit_price = item.get("unit_price")
+  if not isinstance(unit_price, dict):
+    return [
+      f"{where}.item.unit_price: MUST be included when pricing basis differs "
+      f"from sale basis, got {unit_price!r} (CHECKOUT-0019)"
+    ]
+
+  problems = [
+    f"{err} (CHECKOUT-0019)"
+    for err in line_unit_price_problems(
+      unit_price,
+      currency=currency if isinstance(currency, str) else None,
+      where=f"{where}.item.unit_price",
+    )
+  ]
+
+  sale_identity = quantity_unit_machine_identity(item.get("quantity_unit"))
+  pricing_identity = quantity_unit_machine_identity(unit_price.get("measure"))
+  if (
+    sale_identity is not None
+    and pricing_identity is not None
+    and pricing_identity == sale_identity
+  ):
+    problems.append(
+      f"{where}.item.unit_price: expected pricing basis {pricing_identity!r} "
+      f"to differ from sale basis {sale_identity!r} for unit_price_item_sku "
+      "(CHECKOUT-0019)"
+    )
+
+  return problems
+
+
+def order_measurement_settlement_problems(
+  order_body: Any, where: str = "order"
+) -> list[str]:
+  """Return problems for `ORDER-0006` and `ORDER-0007` on settlement.
+
+  Checks:
+  - `REQ-SHOPPING-ORDER-0006`: when the price settles against an actual
+    measurement, the adjustment MUST carry the settled `measure`.
+  - `REQ-SHOPPING-ORDER-0007`: its unit identity MUST match the pricing basis
+    (no conversion), and a pure price settlement uses `quantity: 0` so the
+    count is untouched.
+  """
+  if not isinstance(order_body, dict):
+    return [
+      f"{where}: expected a JSON object, got {type(order_body).__name__} "
+      "(ORDER-0006, ORDER-0007)"
+    ]
+
+  order_lines = order_body.get("line_items")
+  if not isinstance(order_lines, list) or not order_lines:
+    return [
+      f"{where}.line_items: expected non-empty list, got {order_lines!r} "
+      "(ORDER-0006, ORDER-0007)"
+    ]
+  lines_by_id = {
+    li.get("id"): li
+    for li in order_lines
+    if isinstance(li, dict) and isinstance(li.get("id"), str)
+  }
+
+  adjustments = order_body.get("adjustments")
+  if not isinstance(adjustments, list) or not adjustments:
+    return [
+      f"{where}.adjustments: expected at least one measurement settlement "
+      f"adjustment, got {adjustments!r} (ORDER-0006, ORDER-0007)"
+    ]
+
+  problems: list[str] = []
+  settled_entries: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
+  for adj_idx, adj in enumerate(adjustments):
+    if not isinstance(adj, dict):
+      continue
+    adj_lines = adj.get("line_items")
+    if not isinstance(adj_lines, list):
+      continue
+    for li_idx, adj_li in enumerate(adj_lines):
+      if isinstance(adj_li, dict) and adj_li.get("measure") is not None:
+        settled_entries.append((adj_idx, li_idx, adj, adj_li))
+
+  if not settled_entries:
+    problems.append(
+      f"{where}.adjustments: no adjustment line_items[] entry carries a "
+      "settled 'measure' when settling against an actual measurement, got "
+      f"{adjustments!r} (ORDER-0006)"
+    )
+    return problems
+
+  for adj_idx, li_idx, adj, adj_li in settled_entries:
+    prefix = f"{where}.adjustments[{adj_idx}].line_items[{li_idx}]"
+    measure = adj_li.get("measure")
+    if not isinstance(measure, dict):
+      problems.append(
+        f"{prefix}.measure: expected a JSON object, got {measure!r} "
+        "(ORDER-0006)"
+      )
+      continue
+
+    m_val = _json_integer(measure.get("value"))
+    if m_val is None or m_val < 0:
+      problems.append(
+        f"{prefix}.measure.value: must be a non-negative integer, got "
+        f"{measure.get('value')!r} (ORDER-0006)"
+      )
+    m_display = measure.get("display_text")
+    if not isinstance(m_display, str) or not m_display.strip():
+      problems.append(
+        f"{prefix}.measure.display_text: must be a non-empty string, got "
+        f"{m_display!r} (ORDER-0006)"
+      )
+    settled_identity = quantity_unit_machine_identity(measure)
+    if settled_identity is None:
+      problems.append(
+        f"{prefix}.measure: invalid unit or scale in {measure!r} "
+        "(ORDER-0006, ORDER-0007)"
+      )
+
+    line_id = adj_li.get("id")
+    order_li = lines_by_id.get(line_id)
+    if not isinstance(order_li, dict):
+      problems.append(
+        f"{prefix}.id: references unknown order line {line_id!r} (ORDER-0007)"
+      )
+      continue
+
+    item = order_li.get("item")
+    unit_price = item.get("unit_price") if isinstance(item, dict) else None
+    up_measure = (
+      unit_price.get("measure") if isinstance(unit_price, dict) else None
+    )
+    pricing_identity = (
+      quantity_unit_machine_identity(up_measure)
+      if isinstance(up_measure, dict)
+      else None
+    )
+    if pricing_identity is None:
+      problems.append(
+        f"{where}.line_items[id={line_id!r}].item.unit_price.measure: "
+        "missing or invalid pricing basis for measurement settlement, got "
+        f"{unit_price!r} (ORDER-0007)"
+      )
+    elif settled_identity is not None and settled_identity != pricing_identity:
+      problems.append(
+        f"{prefix}.measure: unit identity {settled_identity!r} MUST match "
+        f"the line's pricing basis {pricing_identity!r} (no conversion) "
+        "(ORDER-0007)"
+      )
+
+    qty_obj = order_li.get("quantity")
+    is_pure_price_settlement = adj.get("type") == "price_adjustment" or (
+      isinstance(qty_obj, dict)
+      and qty_obj.get("original") is not None
+      and qty_obj.get("total") == qty_obj.get("original")
+    )
+    if is_pure_price_settlement:
+      if _json_integer(adj_li.get("quantity")) != 0:
+        problems.append(
+          f"{prefix}.quantity: pure price settlement MUST use quantity: 0 so "
+          f"the count is untouched, got {adj_li.get('quantity')!r} "
+          "(ORDER-0007)"
+        )
+      if (
+        isinstance(qty_obj, dict)
+        and qty_obj.get("original") is not None
+        and qty_obj.get("total") != qty_obj.get("original")
+      ):
+        problems.append(
+          f"{where}.line_items[id={line_id!r}].quantity: pure price settlement "
+          f"MUST leave count untouched (total == original), got {qty_obj!r} "
+          "(ORDER-0007)"
+        )
+
+  return problems
+
+
+def build_consent_confirmation(
+  advertised_consent: Any,
+  *,
+  grant_purpose: str | None = None,
+  grant_segment: str | None = None,
+) -> dict[str, Any]:
+  """Build a platform `buyer.consent` confirmation map from advertised consent.
+
+  Per `extensions/buyer-consent.md`, a confirm map echoes every advertised
+  purpose and segment key with `granted` and `source` (omitting response-only
+  `description` and `links`), optionally setting `grant_purpose` /
+  `grant_segment` to `granted: True, source: "platform"`.
+  """
+  confirmed: dict[str, Any] = {}
+  if isinstance(advertised_consent, dict):
+    for p_key, p_val in advertised_consent.items():
+      if not _is_reverse_domain_name(p_key) or not isinstance(p_val, dict):
+        continue
+      p_entry: dict[str, Any] = {
+        "granted": bool(p_val.get("granted", False)),
+        "source": (
+          p_val["source"]
+          if p_val.get("source") in ("business", "platform")
+          else "business"
+        ),
+      }
+      raw_segments = p_val.get("segments")
+      if isinstance(raw_segments, dict) and raw_segments:
+        segments: dict[str, Any] = {}
+        for s_key, s_val in raw_segments.items():
+          if not _is_reverse_domain_name(s_key) or not isinstance(s_val, dict):
+            continue
+          segments[s_key] = {
+            "granted": bool(s_val.get("granted", False)),
+            "source": (
+              s_val["source"]
+              if s_val.get("source") in ("business", "platform")
+              else "business"
+            ),
+          }
+        if segments:
+          p_entry["segments"] = segments
+      confirmed[p_key] = p_entry
+
+  if grant_purpose is not None:
+    p_entry = dict(
+      confirmed.get(grant_purpose, {"granted": False, "source": "business"})
+    )
+    if grant_segment is None:
+      p_entry["granted"] = True
+      p_entry["source"] = "platform"
+    else:
+      segments = dict(p_entry.get("segments") or {})
+      segments[grant_segment] = {"granted": True, "source": "platform"}
+      p_entry["segments"] = segments
+    confirmed[grant_purpose] = p_entry
+
+  return confirmed
+
+
+def consent_unmet_dependency_completion_problems(
+  complete_resp: Any,
+  after_checkout: Any | None = None,
+  where: str = "complete_checkout",
+) -> list[str]:
+  """Return violations of `REQ-SHOPPING-BUYER-CONSENT-0003` and `-0004`.
+
+  Checks `extensions/buyer-consent.md` (Data dependencies):
+  - `REQ-SHOPPING-BUYER-CONSENT-0003`: On `complete_checkout`, businesses MUST
+    NOT transition the checkout to `completed` while a confirmed consent
+    decision has unmet data dependencies.
+  - `REQ-SHOPPING-BUYER-CONSENT-0004`: Missing dependencies MUST be surfaced
+    via the standard Error Handling flow.
+  """
+  status_code: int | None = None
+  if hasattr(complete_resp, "status_code") and hasattr(complete_resp, "json"):
+    status_code = complete_resp.status_code
+    if status_code not in (200, 201) and not (400 <= status_code < 500):
+      return [
+        f"{where}: expected HTTP 200/201 or 4xx Error Response for unmet "
+        f"consent dependency, got HTTP {status_code} (BUYER-CONSENT-0004)"
+      ]
+    try:
+      body = complete_resp.json()
+    except ValueError as exc:
+      return [
+        f"{where}: response (HTTP {status_code}) is not valid JSON: {exc} "
+        "(BUYER-CONSENT-0004)"
+      ]
+  elif isinstance(complete_resp, dict):
+    body = complete_resp
+  else:
+    return [f"{where}: response is not a JSON object ({complete_resp!r})"]
+
+  if not isinstance(body, dict):
+    return [f"{where}: response body is not a JSON object ({body!r})"]
+
+  problems: list[str] = []
+  if body.get("status") == "completed":
+    problems.append(
+      f"{where}.status: checkout MUST NOT transition to 'completed' while a "
+      "confirmed consent decision has unmet data dependencies "
+      "(BUYER-CONSENT-0003)"
+    )
+  if body.get("order") is not None:
+    problems.append(
+      f"{where}.order: checkout with unmet consent data dependencies MUST NOT "
+      f"produce a completed order, got {body.get('order')!r} "
+      "(BUYER-CONSENT-0003)"
+    )
+
+  if isinstance(after_checkout, dict):
+    if after_checkout.get("status") == "completed":
+      problems.append(
+        f"{where} (subsequent GET): checkout transitioned to 'completed' "
+        "despite unmet consent data dependencies (BUYER-CONSENT-0003)"
+      )
+    if after_checkout.get("order") is not None:
+      problems.append(
+        f"{where} (subsequent GET): checkout produced an order despite unmet "
+        f"consent data dependencies, got {after_checkout.get('order')!r} "
+        "(BUYER-CONSENT-0003)"
+      )
+
+  messages = body.get("messages")
+  if isinstance(messages, list) and messages:
+    error_msgs = [
+      m
+      for m in messages
+      if isinstance(m, dict)
+      and m.get("type") == "error"
+      and isinstance(m.get("code"), str)
+      and m["code"].strip()
+      and isinstance(m.get("content"), str)
+      and m["content"].strip()
+      and isinstance(m.get("severity"), str)
+      and m["severity"].strip()
+    ]
+    if not error_msgs:
+      problems.append(
+        f"{where}.messages: expected at least one error Message with non-empty "
+        "'code', 'content', and 'severity' surfacing the missing consent "
+        f"dependency, got {messages!r} (BUYER-CONSENT-0004)"
+      )
+  elif (
+    status_code is not None
+    and 400 <= status_code < 500
+    and isinstance(body.get("code"), str)
+    and body["code"].strip()
+    and isinstance(body.get("content"), str)
+    and body["content"].strip()
+  ):
+    pass
+  else:
+    problems.append(
+      f"{where}.messages: missing dependencies MUST be surfaced via the "
+      f"standard Error Handling flow (messages[]), got {body!r} "
+      "(BUYER-CONSENT-0004)"
+    )
+
   return problems
 
 
@@ -2212,11 +2866,15 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     if headers:
       request_headers.update(headers)
 
+    payload_dict = create_payload.model_dump(
+      mode="json", by_alias=True, exclude_none=True
+    )
+    if isinstance(buyer, dict) and "consent" in buyer:
+      payload_dict.setdefault("buyer", {})["consent"] = buyer["consent"]
+
     response = self.client.post(
       self.get_shopping_url("/checkout-sessions"),
-      json=create_payload.model_dump(
-        mode="json", by_alias=True, exclude_none=True
-      ),
+      json=payload_dict,
       headers=request_headers,
     )
     self.assert_response_status(response, [200, 201])
@@ -2789,9 +3447,12 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       platform=platform,
       context=context,
     )
-    return update_payload.model_dump(
+    dumped = update_payload.model_dump(
       mode="json", by_alias=True, exclude_none=True
     )
+    if isinstance(buyer, dict) and "consent" in buyer:
+      dumped.setdefault("buyer", {})["consent"] = buyer["consent"]
+    return dumped
 
   def update_checkout_session(
     self,
@@ -2885,6 +3546,84 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     self.assertFalse(
       problems,
       f"{where} violates embedded service binding rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def assert_non_default_quantity_unit(
+    self, line: Any, where: str = "line_item"
+  ) -> None:
+    """Assert `line` includes a non-default `item.quantity_unit`."""
+    problems = non_default_quantity_unit_problems(line, where=where)
+    self.assertFalse(
+      problems,
+      f"{where} violates non-default quantity_unit rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def assert_quantity_unit_comparison(
+    self,
+    before_line: Any,
+    matching_checkout: Any,
+    mismatch_response_body: Any,
+    *,
+    baseline_messages: Any = None,
+    after_mismatch_checkout: Any | None = None,
+    expected_matching_qty: int = 2,
+    where: str = "checkout",
+  ) -> None:
+    """Assert `quantity_unit` machine-identity comparison and rejection."""
+    problems = quantity_unit_comparison_problems(
+      before_line,
+      matching_checkout,
+      mismatch_response_body,
+      baseline_messages=baseline_messages,
+      after_mismatch_checkout=after_mismatch_checkout,
+      expected_matching_qty=expected_matching_qty,
+      where=where,
+    )
+    self.assertFalse(
+      problems,
+      f"{where} violates quantity_unit machine-identity rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def assert_line_pricing_basis_unit_price(
+    self, line: Any, currency: Any, where: str = "line_item"
+  ) -> None:
+    """Assert `line` includes `item.unit_price` when pricing basis differs."""
+    problems = line_pricing_basis_unit_price_problems(
+      line, currency, where=where
+    )
+    self.assertFalse(
+      problems,
+      f"{where} violates line pricing-basis unit_price rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def assert_order_measurement_settlement(
+    self, order_body: Any, where: str = "order"
+  ) -> None:
+    """Assert `order_body` records a valid measurement settlement adjustment."""
+    problems = order_measurement_settlement_problems(order_body, where=where)
+    self.assertFalse(
+      problems,
+      f"{where} violates measurement settlement adjustment rules:\n  "
+      + "\n  ".join(problems),
+    )
+
+  def assert_consent_unmet_dependency_completion(
+    self,
+    complete_resp: Any,
+    after_checkout: Any | None = None,
+    where: str = "complete_checkout",
+  ) -> None:
+    """Assert unmet consent data dependency prevents completion with error."""
+    problems = consent_unmet_dependency_completion_problems(
+      complete_resp, after_checkout=after_checkout, where=where
+    )
+    self.assertFalse(
+      problems,
+      f"{where} violates consent data-dependency completion rules:\n  "
       + "\n  ".join(problems),
     )
 

@@ -57,6 +57,9 @@ UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
     "catalog_unit_price_item_sku",
     "unit_price_item_sku",
     "catalog_search_default_page_size",
+    "measured_item_sku",
+    "settlement_item_sku",
+    "consent_with_dependency",
   }
 )
 
@@ -117,6 +120,13 @@ class TriggerTest(unittest.TestCase):
         "catalog_unit_price_item_sku": "cable_50m",
         "unit_price_item_sku": "apples_lb",
         "catalog_search_default_page_size": 10,
+        "measured_item_sku": "ribbon_meter",
+        "settlement_item_sku": "cheese_wheel",
+        "consent_with_dependency": {
+          "purpose": "com.example.marketing",
+          "segment": "com.example.sms",
+          "missing_buyer_field": "phone_number",
+        },
       }
     )
     context = DynamicFixtureContext(merged)
@@ -149,6 +159,7 @@ class TriggerTest(unittest.TestCase):
           "catalog_product_with_options": {"id": "prod_runner"},
           "catalog_variant": {"product_id": "prod_runner"},
           "catalog_search_default_page_size": 0,
+          "consent_with_dependency": {"purpose": "com.example.marketing"},
         }
       }
     )
@@ -160,6 +171,7 @@ class TriggerTest(unittest.TestCase):
       "catalog_product_with_options",
       "catalog_variant",
       "catalog_search_default_page_size",
+      "consent_with_dependency",
     ):
       with self.subTest(key=key):
         self.assertIsNone(context.trigger(key))
@@ -172,6 +184,8 @@ class TriggerTest(unittest.TestCase):
         "action_item_sku",
         "catalog_unit_price_item_sku",
         "unit_price_item_sku",
+        "measured_item_sku",
+        "settlement_item_sku",
       ):
         with self.subTest(key=key, value=blank):
           ctx = DynamicFixtureContext({"test_fixtures": {key: blank}})
@@ -444,6 +458,36 @@ class TriggerTest(unittest.TestCase):
       "catalog_search_default_page_size": (
         (1, 10, 250),
         (0, -5, True, False, 10.0, 2.5, "10", "", [10], {"limit": 10}),
+      ),
+      "consent_with_dependency": (
+        (
+          {
+            "purpose": "com.example.marketing",
+            "missing_buyer_field": "email",
+          },
+          {
+            "purpose": "com.example.marketing",
+            "segment": "com.example.sms",
+            "missing_buyer_field": "phone_number",
+          },
+        ),
+        (
+          "com.example.marketing",
+          {},
+          {"purpose": "marketing", "missing_buyer_field": "email"},
+          {"purpose": "com.example.marketing", "missing_buyer_field": "  "},
+          {"purpose": "com.example.marketing", "missing_buyer_field": 123},
+          {
+            "purpose": "com.example.marketing",
+            "segment": "sms",
+            "missing_buyer_field": "phone_number",
+          },
+          {
+            "purpose": "com.example.marketing",
+            "segment": "com.example.sms ",
+            "missing_buyer_field": "phone_number",
+          },
+        ),
       ),
     }
     for key, (valid, malformed) in cases.items():
