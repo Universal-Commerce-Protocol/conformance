@@ -367,7 +367,9 @@ class StrictStore:
 
   def _create(self, body: dict[str, Any]) -> httpx.Response:
     checkout: dict[str, Any] = {
-      "ucp": {"version": "2026-08-25"},
+      # 2026-08-25 requires the payment handler registry on every checkout
+      # response; the store declares none.
+      "ucp": {"version": "2026-08-25", "payment_handlers": {}},
       "id": self._new_id("chk"),
       "status": "incomplete",
       "currency": "USD",
@@ -518,10 +520,16 @@ class StrictStore:
       checkout.pop("fulfillment", None)
       return
     sent = fulfillment["methods"][0]
+    # A platform may leave out a destination's `type`; a business response
+    # carries it (required from 2026-08-25).
     destinations = self._with_stored_addresses(
       checkout,
       [
-        {**d, "id": d.get("id") or self._new_id("dest")}
+        {
+          "type": "shipping_address",
+          **d,
+          "id": d.get("id") or self._new_id("dest"),
+        }
         for d in sent.get("destinations", [])
       ],
     )

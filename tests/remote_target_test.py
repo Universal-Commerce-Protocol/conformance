@@ -34,6 +34,7 @@ from framework.base_test import (
 )
 from framework.discovery import resolve_discovery_url
 from framework.outcomes import ENVIRONMENT, skip_category
+from framework.sdk_models import UcpPlatformSchema
 import httpx
 import runner
 from shopping.base import (
@@ -43,7 +44,6 @@ from shopping.base import (
   shopping_rest_endpoint,
 )
 from shopping.checkout import protocol_test
-from ucp_sdk.models.schemas.ucp import PlatformSchema
 
 
 def run_main(
@@ -485,7 +485,7 @@ class PublicAddressTest(unittest.TestCase):
     ucp = server.render_profile()["ucp"]
     self.assertIsInstance(ucp["services"], dict)
     self.assertIsInstance(ucp["payment_handlers"], dict)
-    PlatformSchema(**ucp)
+    UcpPlatformSchema(**ucp)
 
   def test_agent_profile_url(self):
     """Test the UCP-Agent profile URL, by default and when set."""
@@ -517,7 +517,7 @@ class PublicAddressTest(unittest.TestCase):
     self.assertEqual(
       unsupported["ucp"]["version"], AgentProfileServer.UNSUPPORTED_VERSION
     )
-    PlatformSchema(**unsupported["ucp"])
+    UcpPlatformSchema(**unsupported["ucp"])
     self.assertEqual(server.render_profile(version="")["ucp"]["version"], "")
 
     async def _fetch_profile():
@@ -535,7 +535,7 @@ class PublicAddressTest(unittest.TestCase):
     self.assertEqual(
       served["ucp"]["version"], AgentProfileServer.UNSUPPORTED_VERSION
     )
-    PlatformSchema(**served["ucp"])
+    UcpPlatformSchema(**served["ucp"])
 
     with (
       flagsaver.flagsaver(agent_profile_url=None),

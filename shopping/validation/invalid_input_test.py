@@ -21,21 +21,8 @@ from framework.decorators import (
   requires_capability,
   scenario,
 )
+from framework.sdk_models import Order
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-from ucp_sdk.models.schemas.shopping import order
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 @requires_capability("dev.ucp.shopping.order")
@@ -65,7 +52,7 @@ class InvalidInputTest(ShoppingIntegrationTestBase):
     response = self.client.get(
       self.get_order_url(order_id), headers=self.get_headers()
     )
-    order_obj = order.Order(**response.json())
+    order_obj = Order(**response.json())
     order_dict = order_obj.model_dump(
       mode="json", by_alias=True, exclude_none=True
     )
@@ -109,7 +96,7 @@ class InvalidInputTest(ShoppingIntegrationTestBase):
     response = self.client.get(
       self.get_order_url(order_id), headers=self.get_headers()
     )
-    order_obj = order.Order(**response.json())
+    order_obj = Order(**response.json())
     order_dict = order_obj.model_dump(
       mode="json", by_alias=True, exclude_none=True
     )
