@@ -253,6 +253,8 @@ def _sync_absl_flags(args: argparse.Namespace) -> None:
       flag_args.append(f"--{name}={value}")
   if args.verbose_http:
     flag_args.append("--verbose_http")
+  if args.sign_requests:
+    flag_args.append("--sign_requests")
 
   flags.FLAGS(flag_args, known_only=True)
 
@@ -438,6 +440,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     "--verbose_http",
     action="store_true",
     help="Log every HTTP request and response, with headers and bodies.",
+  )
+  parser.add_argument(
+    "--sign_requests",
+    "--sign-requests",
+    dest="sign_requests",
+    action="store_true",
+    help="Sign outgoing conformance requests per RFC 9421 using a key "
+    "published on the mock agent profile server.",
   )
   parser.add_argument(
     "--dry-run",
