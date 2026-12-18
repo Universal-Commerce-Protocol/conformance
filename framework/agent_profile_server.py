@@ -14,6 +14,7 @@
 
 """Background mock agent server serving agent profile configurations."""
 
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 import threading
@@ -22,8 +23,21 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from framework.constants import DEFAULT_UCP_VERSION
+from framework.decorators import VERSION_RE
 import httpx
 import uvicorn
+
+# ucp#566 renamed the top-level profile signing key array from signing_keys
+# (2026-04-08) to keys (2026-08-25 and later).
+KEYS_FIELD_RELEASE = "2026-08-25"
+
+
+def profile_keys_field(ucp_version: str) -> str:
+  """Return the top-level profile field name for signing keys at a release."""
+  if VERSION_RE.match(ucp_version) and ucp_version < KEYS_FIELD_RELEASE:
+    return "signing_keys"
+  return "keys"
+
 
 # The agent profile served to the merchant under test. It is shipped with the
 # package (see `only-include` in pyproject.toml) and declares the release and
@@ -54,6 +68,7 @@ class AgentProfileServer:
     profile_template_path: str | None = None,
     profile_dict: dict[str, Any] | None = None,
     webhook_base_url: str | None = None,
+    signing_keys: Sequence[Mapping[str, Any]] | None = None,
   ):
     """Initialize AgentProfileServer with port and profile configuration.
 
@@ -69,12 +84,17 @@ class AgentProfileServer:
         server, such as a tunnel, for a server under test that cannot reach
         this machine's localhost. It replaces
         http://localhost:{webhook_port} in the profile.
+      signing_keys: Optional public JWKs to publish in the rendered profile
+        for RFC 9421 request signature verification.
 
     """
     self.port = port
     self.webhook_port = webhook_port
     self.ucp_version = ucp_version
     self.webhook_base_url = webhook_base_url
+    self.signing_keys = (
+      [dict(key) for key in signing_keys] if signing_keys else None
+    )
     self.app = FastAPI()
 
     if profile_dict is not None:
@@ -109,7 +129,15 @@ class AgentProfileServer:
     content = content.replace(
       "{ucp_version}", self.ucp_version if version is None else version
     )
-    return json.loads(content)
+    rendered = json.loads(content)
+    if self.signing_keys:
+      # Key field follows the merchant's UCP release (self.ucp_version),
+      # not version, so the unsupported-version profile (2099-01-01) still
+      # publishes under signing_keys for a 2026-04-08 server.
+      rendered[profile_keys_field(self.ucp_version)] = [
+        dict(key) for key in self.signing_keys
+      ]
+    return rendered
 
   def _setup_routes(self) -> None:
     async def _respond_profile() -> JSONResponse:

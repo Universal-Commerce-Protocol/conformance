@@ -44,6 +44,12 @@ from framework.outcomes import (
   NOT_EXERCISED,
   skip_reason,
 )
+from framework.request_signing import (
+  SigningKey,
+  generate_signing_key,
+  load_signing_key,
+  make_signing_hook,
+)
 from framework.requirements import Catalog, CatalogError, load_catalog
 from framework.versions import MODES as VERSION_GATING_MODES
 from framework.versions import advertised_version, applicability
@@ -180,6 +186,40 @@ _define_flag(
   "Whether to skip spec_assert tests whose rules are not stated by the "
   "server's advertised release: 'on' (default) or 'off'.",
 )
+# Default to None so FLAGS_sign_requests in the environment is still read
+# under pytest, where conftest.py parses absl flags at startup.
+_define_flag(
+  flags.DEFINE_boolean,
+  "sign_requests",
+  None,
+  "Sign outgoing conformance requests per RFC 9421 using a key published on "
+  "the mock agent profile server.",
+)
+
+_EPHEMERAL_SIGNING_KEY: SigningKey | None = None
+
+
+def _ephemeral_signing_key() -> SigningKey:
+  """Return a process-wide generated ES256 signing key."""
+  global _EPHEMERAL_SIGNING_KEY
+  if _EPHEMERAL_SIGNING_KEY is None:
+    _EPHEMERAL_SIGNING_KEY = generate_signing_key()
+  return _EPHEMERAL_SIGNING_KEY
+
+
+def _bool_flag_enabled(name: str) -> bool:
+  """Return whether a tri-state boolean flag or FLAGS_<name> env var is on."""
+  value = flag_value(name)
+  if value is None:
+    return False
+  if isinstance(value, bool):
+    return value
+  normalized = str(value).strip().lower()
+  if normalized in ("1", "true", "yes"):
+    return True
+  if normalized in ("0", "false", "no"):
+    return False
+  raise ValueError(f"Invalid boolean value for {name}: {value!r}")
 
 
 def _version_gating_enabled() -> bool:
@@ -476,6 +516,7 @@ class BaseIntegrationTest(absltest.TestCase):
   # particular user; a test that acts for one sets them (see
   # `get_headers`), and they ride on every request it sends from then on.
   user_headers: dict[str, str] | None = None
+  signing_key: SigningKey | None = None
 
   # Conformance input used when --conformance_input is not given. A vertical's
   # base class points this at its bundled sample fixture. It is resolved here,
@@ -529,12 +570,19 @@ class BaseIntegrationTest(absltest.TestCase):
     # must be stated by the version the server implements.
     self._verify_rules_apply()
 
-    # Every request with a body carries an RFC 9530 Content-Digest.
+    self.signing_key = self._resolve_signing_key()
+    request_hooks = [add_content_digest]
+    if self.signing_key is not None:
+      request_hooks.append(make_signing_hook(self.signing_key))
+    request_hooks.append(self._note_request)
+
+    # Every request with a body carries an RFC 9530 Content-Digest, and
+    # optionally an RFC 9421 signature when signing is enabled.
     self.client = httpx.Client(
       base_url=self.base_url,
       timeout=15.0,
       event_hooks={
-        "request": [add_content_digest, self._note_request],
+        "request": request_hooks,
         "response": [self._note_response],
       },
     )
@@ -585,6 +633,18 @@ class BaseIntegrationTest(absltest.TestCase):
     """The UCP release the merchant declares in its conformance input."""
     return self.conformance_config.get("ucp_version", DEFAULT_UCP_VERSION)
 
+  def _conformance_input_path(self) -> Path | None:
+    """Return the resolved conformance input path, if configured and present."""
+    config_path = (
+      flag_value("conformance_input") or self.default_conformance_input
+    )
+    if not config_path:
+      return None
+    path = Path(config_path)
+    if not path.exists():
+      return None
+    return path
+
   def _load_conformance_config(self) -> dict:
     """Load the merchant's conformance input JSON, if one is configured."""
     config_path = (
@@ -598,6 +658,24 @@ class BaseIntegrationTest(absltest.TestCase):
       return {}
     with path.open(encoding="utf-8") as f:
       return json.load(f)
+
+  def _resolve_signing_key(self) -> SigningKey | None:
+    """Return the RFC 9421 signing key for this test, or None when disabled."""
+    signing_cfg = self.conformance_config.get("signing_key")
+    if signing_cfg is not None:
+      input_path = self._conformance_input_path()
+      base_dir = input_path.parent if input_path is not None else None
+      key = load_signing_key(signing_cfg, base_dir=base_dir)
+      logging.info("RFC 9421 request signing enabled (kid=%s)", key.kid)
+      return key
+    if _bool_flag_enabled("sign_requests"):
+      key = _ephemeral_signing_key()
+      logging.info(
+        "RFC 9421 request signing enabled with generated key (kid=%s)",
+        key.kid,
+      )
+      return key
+    return None
 
   def _verify_required_capabilities(self) -> None:
     """Verify that the server supports capabilities required by class/method."""
@@ -686,11 +764,15 @@ class BaseIntegrationTest(absltest.TestCase):
   def _start_agent_server(self) -> None:
     agent_port = FLAGS.mock_agent_port if FLAGS.is_parsed() else 8285
     webhook_port = FLAGS.mock_webhook_port if FLAGS.is_parsed() else 8284
+    signing_keys = (
+      [self.signing_key.jwk] if self.signing_key is not None else None
+    )
     self.agent_server = AgentProfileServer(
       port=agent_port,
       webhook_port=webhook_port,
       ucp_version=self.ucp_version,
       webhook_base_url=flag_value("webhook_base_url"),
+      signing_keys=signing_keys,
     )
     self.agent_server.start()
     self.addCleanup(self.agent_server.stop)
@@ -851,7 +933,13 @@ class BaseIntegrationTest(absltest.TestCase):
     transport headers directly so any default header overridden by
     `self.user_headers` is restored rather than stripped.
     """
-    dropped = {"request-signature", "authorization", "x-api-key"}
+    dropped = {
+      "request-signature",
+      "signature",
+      "signature-input",
+      "authorization",
+      "x-api-key",
+    }
     return {
       name: value
       for name, value in self._transport_headers().items()
