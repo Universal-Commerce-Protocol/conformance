@@ -37,11 +37,38 @@ run them, declare the key.
 | `action_item_sku`                | The SKU or item ID of an item (distinct from `valid_item.sku`) whose presence in a cart surfaces an outstanding Action in `actions`; pass `--agent_profile_url` advertising the extension that declares the Action                   | `cart_test.test_outstanding_action_does_not_block_unrelated_cart_update`                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `order_update_request`           | `{"method", "url", "headers": {...}, "body"}`: a request that makes the server update a completed order, such as by shipping it, with `{order_id}` and `{simulation_secret}` filled in (see below)                                   | `webhook_test.test_webhook_event_stream`, `webhook_structure_test.test_update_event_is_full_order_entity`, `webhook_structure_test.test_update_keeps_every_line_item`; with `{simulation_secret}` in it: `simulation_url_security_test.test_simulation_endpoint_missing_header`, `simulation_url_security_test.test_simulation_endpoint_incorrect_secret`, `simulation_url_security_test.test_simulation_endpoint_correct_secret`                                                       |
 | `bundle_item`                    | The SKU of an item the business returns as a bundle: a parent line plus components that carry `parent_id`                                                                                                                            | `nested_line_items_test.test_update_accepts_a_returned_bundle`                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `custom_total_item_sku`          | The SKU or item ID of an item whose checkout carries a `totals[]` entry of a type outside the well-known set, such as a deposit; needed only when a checkout of the default item carries none                                        | `totals_test.test_unknown_total_types_include_display_text`                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `total_lines_item_sku`           | The SKU or item ID of an item whose checkout carries a `totals[]` entry itemized in `lines[]`; needed only when a checkout of the default item carries none                                                                          | `totals_test.test_sub_lines_sum_equals_parent_amount` (this key or `total_lines_destination`)                                                                                                                                                                                                                                                                                                                                                                                           |
+| `total_lines_destination`        | An address, in response-schema field names and with `address_country` at least, for which a checkout carries a `totals[]` entry itemized in `lines[]`, such as a tax that several jurisdictions add to                               | `totals_test.test_sub_lines_sum_equals_parent_amount` (this key or `total_lines_item_sku`)                                                                                                                                                                                                                                                                                                                                                                                              |
+| `disclosure_item_sku`            | The SKU or item ID of an item whose checkout carries a warning that has to be displayed with the item and not hidden or dismissed, such as an allergen declaration                                                                   | `validation_test.test_disclosure_item_emits_disclosure_warning`                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `policy_disclosure_item_sku`     | The SKU or item ID of an item with a policy the business requires shown to the buyer, such as a final-sale item: its checkout carries the `policies[]` entry and the disclosure warning that renders it                              | `validation_test.test_policy_disclosure_code_matches_policy_type`                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 A test that needs more of a declared trigger than its presence, such as a
 `known_customer` with two stored addresses, checks that itself and skips
 with the key and the shape it needs: `no trigger declared: known_customer
-with at least two stored addresses`.
+with at least two stored addresses`. So does a test whose declared trigger
+does not bring the situation it stands for: an item that is declared as
+`total_lines_item_sku` and whose checkout itemizes no total skips the test
+with `no trigger declared: a total_lines_item_sku whose checkout carries a
+totals[] entry with a lines[] breakdown ...`.
+
+One situation has two triggers, because businesses come to it in different
+ways: a total with a `lines[]` breakdown (`total_lines_item_sku`,
+`total_lines_destination`). Declare whichever is how the server works. A
+test that can use either asks with `self.require_any_trigger(...)`, uses the
+first one declared, and without any skips naming them all: `no trigger
+declared: total_lines_item_sku or total_lines_destination`. The destination
+goes on the checkout as it is declared, with no field defaulted or renamed.
+
+`disclosure_item_sku` and `policy_disclosure_item_sku` are two keys because
+a disclosure need not be about a policy, and a response does not say which
+kind it carries: an allergen declaration renders none, while the notice on a
+final-sale item renders its return policy and takes the policy's `type` for
+its `code`. Declare the same SKU for both when the item's disclosure does
+render a policy. Both disclosure tests call Create Checkout with no buyer,
+destination, or `context`, so the declared SKU must emit its disclosure
+unconditionally on bare creation (rather than gating it on a shipping
+address, such as jurisdiction-specific notices).
 
 A known customer's `headers` are the credentials that make a request
 user-authenticated for that buyer: an object of header names and values,
