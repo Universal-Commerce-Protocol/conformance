@@ -23,7 +23,12 @@ from framework.decorators import (
   outside_catalog,
   requires_capability,
 )
-from shopping.base import ShoppingIntegrationTestBase
+from shopping.base import (
+  ShoppingIntegrationTestBase,
+  describe_messages,
+  error_messages,
+  explains,
+)
 from ucp_sdk.models.schemas.shopping import checkout
 
 _CHECKOUT = "dev.ucp.shopping.checkout"
@@ -37,6 +42,12 @@ def _quantities(body: dict[str, Any], *, nested: bool) -> dict[str, int]:
       item_id = line["item"]["id"]
       result[item_id] = result.get(item_id, 0) + line["quantity"]
   return result
+
+
+def _line_item_errors(body: dict[str, Any]) -> list[dict[str, Any]]:
+  return [
+    m for m in error_messages(body) if explains(m, paths=("$.line_items",))
+  ]
 
 
 def _subtotal(body: dict[str, Any]) -> int | None:
@@ -116,12 +127,23 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
     if not _quantities(created, nested=True):
       self.skip_not_exercised("the bundle_item checkout has no parent_id line")
     # Without line_items the helper echoes every line, parent_id included.
+    components = _quantities(created, nested=True)
     body = self.update_checkout_session(checkout.Checkout(**created))
     self._assert_same_purchase(created, body, "The echo of every line")
+    self.assertEqual(
+      _quantities(body, nested=True),
+      components,
+      "The echo of every line changed the bundle's components",
+    )
     body = self.update_checkout_session(
       checkout.Checkout(**body), line_items=self._top_level_lines(body)
     )
     self._assert_same_purchase(created, body, "The update with the parent")
+    self.assertEqual(
+      _quantities(body, nested=True),
+      components,
+      "The update with the parent did not return the bundle's components",
+    )
 
   def _top_level_lines(self, body: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the top-level lines as an update sends them."""
@@ -147,6 +169,13 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
     )
     self.assertEqual(
       _subtotal(after), _subtotal(before), f"{where} changed the subtotal"
+    )
+    # A 200 that refuses the lines in messages[] leaves the purchase unchanged.
+    new = [
+      m for m in _line_item_errors(after) if m not in _line_item_errors(before)
+    ]
+    self.assertFalse(
+      new, f"{where} refused the line items:\n{describe_messages(new)}"
     )
 
   def _skip_unless_stated(self) -> None:

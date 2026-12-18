@@ -24,7 +24,7 @@ from framework.discovery import UcpProfile
 from framework.outcomes import NO_TRIGGER, NOT_APPLICABLE_PREFIX, NOT_EXERCISED
 import httpx
 from shopping.checkout import nested_line_items_test
-from tests.strict_store import StrictStore, failure, skipped, wired
+from tests.strict_store import StrictStore, _error, failure, skipped, wired
 
 IGNORES = "test_update_ignores_lines_with_parent_id"
 ACCEPTS = "test_update_accepts_a_returned_bundle"
@@ -69,6 +69,14 @@ class BundleStore(StrictStore):
       return httpx.Response(400, json={"detail": "line_items"})
     if self.fault == "refuse_in_band" and nested:
       return self._error_response("invalid", "$.line_items", "parent_id")
+    if self.fault == "refuse_in_checkout" and nested:
+      view = self._view(checkout)
+      view["messages"] = [_error("invalid", "$.line_items[1]", "parent_id")]
+      return httpx.Response(200, json=view)
+    if self.fault == "drop" and not nested:
+      checkout["line_items"] = [
+        li for li in checkout["line_items"] if not li.get("parent_id")
+      ]
     if self.fault in ("keep", "count", "promote"):
       for li in nested:
         # "count" hides the line but charges for it.
@@ -123,6 +131,10 @@ class NestedLineItemsTest(unittest.TestCase):
       (ACCEPTS, "refuse_parent", "400"),
       (ACCEPTS, "promote", "changed the top-level"),
       (ACCEPTS, "count", "changed the subtotal"),
+      (ACCEPTS, "keep", "changed the bundle's components"),
+      (ACCEPTS, "drop", "did not return the bundle's components"),
+      (IGNORES, "refuse_in_checkout", "refused the line items"),
+      (ACCEPTS, "refuse_in_checkout", "refused the line items"),
     ):
       with self.subTest(method=method, fault=fault):
         self.assertIn(message, failure(self.check(method, BundleStore(fault))))
