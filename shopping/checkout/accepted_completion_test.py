@@ -49,7 +49,9 @@ Deliberately not asserted:
 - An update that arrives after the checkout settled. A business that
   answers it as an update to a completed checkout is outside this rule,
   so the test skips as not exercised when Get Checkout shows the checkout
-  left `complete_in_progress` before the update was answered.
+  left `complete_in_progress` before the update was answered, and when
+  the update itself answers HTTP 200 with the unchanged `completed` or
+  `canceled` checkout and an unrecoverable error message.
 """
 
 import time
@@ -190,8 +192,11 @@ class AcceptedCompletionTest(ShoppingIntegrationTestBase):
         entry["parent_id"] = line["parent_id"]
       line_items.append(entry)
     update_payload: dict[str, Any] = {"line_items": line_items}
+    # Consent descriptions and links are response-only (ucp_request:
+    # "omit"). The session was created with DEFAULT_BUYER, so send that
+    # instead of echoing the response's buyer.
     if body.get("buyer"):
-      update_payload["buyer"] = body["buyer"]
+      update_payload["buyer"] = dict(self.DEFAULT_BUYER)
 
     url = self.get_shopping_url(f"/checkout-sessions/{checkout_id}")
     response = self.client.put(
@@ -201,13 +206,16 @@ class AcceptedCompletionTest(ShoppingIntegrationTestBase):
       answer = response.json()
     except ValueError:
       answer = response.text
-    if refusal_problem(answer, "Update Checkout", response.status_code):
-      # Not the current checkout. That fails, unless processing finished
-      # before the update arrived and the business refused an update to a
-      # settled checkout, which is another rule.
+    if response.status_code != 200 or refusal_problem(
+      answer, "Update Checkout", response.status_code
+    ):
+      # Not HTTP 200 with the current checkout. That fails, unless
+      # processing finished before the update arrived and the business
+      # refused an update to a settled checkout, which is another rule.
       read = self.client.get(url, headers=self.get_headers())
       self.assert_response_status(read, 200)
-      status = (read.json() or {}).get("status")
+      current = self.checkout_from(read, "Get Checkout after Update Checkout")
+      status = current.get("status")
       if status != IN_PROGRESS:
         self.skip_not_exercised(
           f"the checkout reached status {status!r} before the Update"
@@ -219,12 +227,29 @@ class AcceptedCompletionTest(ShoppingIntegrationTestBase):
       "Update Checkout during complete_in_progress (the business MUST"
       " return the current Checkout with a recoverable error Message)",
     )
+    # checkout_from accepts any body that looks like a checkout, including
+    # a 4xx. The REST binding returns that checkout on HTTP 200.
+    self.assert_response_status(response, 200)
     self.assertEqual(
       updated.get("id"),
       checkout_id,
       "Update Checkout answered with a different checkout id",
     )
     self._assert_unchanged(before, updated, "The Update Checkout response")
+    if (
+      not recoverable_errors(updated)
+      and updated.get("status") in ("completed", "canceled")
+      and error_messages(updated)
+    ):
+      # Processing finished as the update arrived. The business answered
+      # with the settled checkout and an unrecoverable error, the in-band
+      # shape allowed for a terminal session, rather than the recoverable
+      # error this rule requires of an in-progress checkout.
+      self.skip_not_exercised(
+        "Update Checkout answered with the unchanged"
+        f" {updated.get('status')!r} checkout and an unrecoverable error"
+        " message, so the checkout had settled before the update arrived"
+      )
     self.assertTrue(
       recoverable_errors(updated),
       "Update Checkout during complete_in_progress returned no error"

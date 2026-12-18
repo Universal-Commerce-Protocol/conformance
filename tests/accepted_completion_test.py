@@ -24,6 +24,7 @@ that completes asynchronously, conforming and not.
 
 import copy
 import json
+from typing import Any
 import unittest
 
 import httpx
@@ -52,10 +53,18 @@ class _AsyncStore(strict_store.StrictStore):
       "apply": applies the update, as the plain store does. "silent": leaves
       the checkout unchanged with no message. "warning": unchanged with a
       warning instead of an error. "in_band": an HTTP 200 Error Response.
-      "http": a 409 with a problem body. "settled": processing finishes
-      first, and the update is refused in-band as one to a completed
-      checkout. "apply_later": answers like "refuse" but applies the update,
-      so only a later read shows it.
+      "http": a 409 with a problem body. "http_checkout": a 409 whose body
+      is the current checkout plus a recoverable error. "get_in_band": a
+      409 with a problem body, and the follow-up Get Checkout is an
+      in-band Error Response. "settled": processing finishes first, and
+      the update is refused in-band as one to a completed checkout.
+      "settled_completed" and "settled_canceled": HTTP 200 with the
+      unchanged terminal checkout and an unrecoverable error.
+      "apply_later": answers like "refuse" but applies the update, so only
+      a later read shows it.
+    response_only_buyer: Add response-only buyer fields (a consent
+      `description` and `links`) to the in-progress Complete Checkout
+      answer.
 
   """
 
@@ -65,17 +74,43 @@ class _AsyncStore(strict_store.StrictStore):
     in_progress_reads: int = 1,
     order_on: str | None = None,
     on_update: str = "refuse",
+    response_only_buyer: bool = False,
   ) -> None:
     super().__init__(async_completion=not sync)
     self.in_progress_reads = in_progress_reads
     self.order_on = order_on
     self.on_update = on_update
+    self.response_only_buyer = response_only_buyer
     self.in_progress_puts = 0
+    self.in_progress_buyer: dict[str, Any] | None = None
 
   def _provisional(self, response: httpx.Response) -> httpx.Response:
     body = response.json()
     body["order"] = {"id": "ord_pending"}
     return httpx.Response(200, json=body)
+
+  def _with_response_only_buyer(
+    self, response: httpx.Response
+  ) -> httpx.Response:
+    """Add consent fields a response may carry and a request may not."""
+    if not self.response_only_buyer:
+      return response
+    body = response.json()
+    if body.get("status") != "complete_in_progress":
+      return response
+    buyer = dict(body.get("buyer") or {})
+    buyer["consent"] = {
+      "analytics": {
+        "granted": True,
+        "description": "Site analytics",
+        "links": [
+          {"url": "https://store.example/privacy", "type": "privacy_policy"}
+        ],
+      }
+    }
+    body["buyer"] = buyer
+    self.in_progress_buyer = buyer
+    return httpx.Response(response.status_code, json=body)
 
   def _complete(self, checkout, body) -> httpx.Response:
     response = super()._complete(checkout, body)
@@ -83,9 +118,13 @@ class _AsyncStore(strict_store.StrictStore):
       "complete"
     ):
       return self._provisional(response)
-    return response
+    return self._with_response_only_buyer(response)
 
   def _get(self, checkout) -> httpx.Response:
+    if self.on_update == "get_in_band" and self.in_progress_puts:
+      return self._error_response(
+        "invalid_parameter", "$.status", "Checkout is locked."
+      )
     if checkout["id"] in self._pending and self.in_progress_reads > 0:
       self.in_progress_reads -= 1
       response = httpx.Response(200, json=self._view(checkout))
@@ -114,6 +153,42 @@ class _AsyncStore(strict_store.StrictStore):
       )
     if mode == "http":
       return httpx.Response(409, json={"detail": "Checkout is locked"})
+    if mode == "http_checkout":
+      view = copy.deepcopy(self._view(checkout))
+      view["messages"] = [
+        *view.get("messages", []),
+        {
+          "type": "error",
+          "code": "invalid_parameter",
+          "path": "$.status",
+          "content": "Checkout is being completed and cannot be updated.",
+          "severity": "recoverable",
+        },
+      ]
+      return httpx.Response(409, json=view)
+    if mode == "get_in_band":
+      return httpx.Response(409, json={"detail": "Checkout is locked"})
+    if mode in ("settled_completed", "settled_canceled"):
+      self._pending.discard(checkout["id"])
+      checkout["status"] = (
+        "completed" if mode == "settled_completed" else "canceled"
+      )
+      view = copy.deepcopy(self._view(checkout))
+      view["messages"] = [
+        {
+          "type": "error",
+          "code": "invalid_parameter",
+          "path": "$.status",
+          "content": "Cannot update a settled checkout.",
+          "severity": "unrecoverable",
+        }
+      ]
+      if checkout["status"] == "completed":
+        view["order"] = {
+          "id": "ord_done",
+          "permalink_url": "https://store.example/orders/done",
+        }
+      return httpx.Response(200, json=view)
     view = copy.deepcopy(self._view(checkout))
     if mode == "silent":
       return httpx.Response(200, json=view)
@@ -231,6 +306,50 @@ class UpdateDuringCompletionTest(unittest.TestCase):
     """A 409 without the checkout is not the current checkout."""
     message = self.fails(_AsyncStore(on_update="http", in_progress_reads=5))
     self.assertIn("HTTP 409", message)
+
+  def test_fails_when_a_conflict_returns_the_checkout(self) -> None:
+    """A 409 whose body is the checkout fails instead of passing."""
+    message = self.fails(_AsyncStore(on_update="http_checkout"))
+    self.assertIn("Expected status [200], got 409", message)
+
+  def test_update_omits_response_only_buyer_fields(self) -> None:
+    """Response-only buyer fields are not sent back on the update."""
+    store = _AsyncStore(response_only_buyer=True)
+    self.run_update(store)
+    self.assertEqual(store.in_progress_puts, 1)
+    sent = json.loads(
+      [r for r in store.requests if r.method == "PUT"][-1].content
+    )
+    self.assertEqual(
+      sent["buyer"],
+      accepted_completion_test.AcceptedCompletionTest.DEFAULT_BUYER,
+    )
+    buyer = store.in_progress_buyer or {}
+    self.assertIn("description", buyer["consent"]["analytics"])
+    self.assertNotIn("consent", sent["buyer"])
+
+  def test_fails_when_the_follow_up_get_is_an_in_band_error(self) -> None:
+    """An in-band Error Response on the follow-up read fails the test."""
+    message = self.fails(_AsyncStore(on_update="get_in_band"))
+    self.assertIn("Get Checkout after Update Checkout", message)
+    self.assertIn("Error Response instead of the checkout", message)
+
+  def test_skips_when_a_settled_checkout_returns_an_unrecoverable_error(
+    self,
+  ) -> None:
+    """A terminal checkout with an unrecoverable error is a settled race."""
+    for mode, status in (
+      ("settled_completed", "completed"),
+      ("settled_canceled", "canceled"),
+    ):
+      with self.subTest(status=status):
+        category, detail = strict_store.skipped(
+          _wired(
+            _AsyncStore(on_update=mode), UPDATE
+          ).test_update_during_completion_changes_nothing
+        )
+        self.assertEqual(category, NOT_EXERCISED)
+        self.assertIn(repr(status), detail)
 
   def test_skips_when_the_checkout_settled_before_the_update(self) -> None:
     """An update that lands after the checkout settled is skipped."""
