@@ -57,6 +57,11 @@ UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
     "catalog_unit_price_item_sku",
     "unit_price_item_sku",
     "catalog_search_default_page_size",
+    "custom_total_item_sku",
+    "total_lines_item_sku",
+    "total_lines_destination",
+    "disclosure_item_sku",
+    "policy_disclosure_item_sku",
   }
 )
 
@@ -117,6 +122,15 @@ class TriggerTest(unittest.TestCase):
         "catalog_unit_price_item_sku": "cable_50m",
         "unit_price_item_sku": "apples_lb",
         "catalog_search_default_page_size": 10,
+        "custom_total_item_sku": "bottle_deposit_bouquet",
+        "total_lines_item_sku": "split_tax_bouquet",
+        "total_lines_destination": {
+          "address_region": "QC",
+          "postal_code": "H2Y 1C6",
+          "address_country": "CA",
+        },
+        "disclosure_item_sku": "allergen_bouquet",
+        "policy_disclosure_item_sku": "final_sale_bouquet",
       }
     )
     context = DynamicFixtureContext(merged)
@@ -172,6 +186,10 @@ class TriggerTest(unittest.TestCase):
         "action_item_sku",
         "catalog_unit_price_item_sku",
         "unit_price_item_sku",
+        "custom_total_item_sku",
+        "total_lines_item_sku",
+        "disclosure_item_sku",
+        "policy_disclosure_item_sku",
       ):
         with self.subTest(key=key, value=blank):
           ctx = DynamicFixtureContext({"test_fixtures": {key: blank}})
@@ -267,6 +285,42 @@ class TriggerTest(unittest.TestCase):
     ):
       with self.subTest(malformed=malformed):
         self.assertIsNone(read(malformed))
+
+  def test_total_lines_destination(self):
+    """Test that the destination is an address that names its country."""
+    address = {
+      "street_address": "275 Rue Notre-Dame E",
+      "address_locality": "Montreal",
+      "address_region": "QC",
+      "postal_code": "H2Y 1C6",
+      "address_country": "CA",
+    }
+    for declared in (address, {"address_country": "CA"}):
+      with self.subTest(declared=declared):
+        context = DynamicFixtureContext(
+          {"test_fixtures": {"total_lines_destination": declared}}
+        )
+        self.assertEqual(context.trigger("total_lines_destination"), declared)
+    for malformed in (
+      {},
+      "CA",
+      ["CA"],
+      {"address_region": "QC"},
+      {"country": "CA"},
+      {"address_country": ""},
+      {"address_country": "   "},
+      {"address_country": None},
+      {"address_country": "CA", "postal_code": 12345},
+      {"address_country": "CA", "address_region": None},
+      {"address_country": "CA", "address_locality": "   "},
+      {"": "x", "address_country": "CA"},
+      {"   ": "x", "address_country": "CA"},
+    ):
+      with self.subTest(malformed=malformed):
+        context = DynamicFixtureContext(
+          {"test_fixtures": {"total_lines_destination": malformed}}
+        )
+        self.assertIsNone(context.trigger("total_lines_destination"))
 
   def test_free_shipping_min_subtotal_validation(self):
     """Test valid numbers and malformed values for min subtotal."""
@@ -541,6 +595,67 @@ class RequireTriggerTest(unittest.TestCase):
     self.assertIn("is not a trigger", outcome.detail)
 
 
+class RequireAnyTriggerTest(unittest.TestCase):
+  """Tests for ShoppingIntegrationTestBase.require_any_trigger."""
+
+  ITEM = "total_lines_item_sku"
+  DESTINATION = "total_lines_destination"
+  QUEBEC = {"address_region": "QC", "address_country": "CA"}
+
+  def _ask(self, declared: dict, *keys: str, expect=None):
+    """Run a test that asks for any of `keys`; return its outcome."""
+
+    class Example(ShoppingIntegrationTestBase):
+      def test_one(self):
+        """Ask for the triggers and compare what comes back."""
+        self.assertEqual(self.require_any_trigger(*keys), expect)
+
+    return run_shopping(Example, {"test_fixtures": declared})["test_one"]
+
+  def test_returns_the_first_declared_trigger_with_its_key(self):
+    """Test that the order asked decides, not the order declared."""
+    both = {self.DESTINATION: self.QUEBEC, self.ITEM: "split_tax_bouquet"}
+    for declared, keys, expect in (
+      (both, (self.ITEM, self.DESTINATION), (self.ITEM, "split_tax_bouquet")),
+      (both, (self.DESTINATION, self.ITEM), (self.DESTINATION, self.QUEBEC)),
+      (
+        {self.DESTINATION: self.QUEBEC},
+        (self.ITEM, self.DESTINATION),
+        (self.DESTINATION, self.QUEBEC),
+      ),
+    ):
+      with self.subTest(declared=sorted(declared), keys=keys):
+        outcome = self._ask(declared, *keys, expect=expect)
+        self.assertEqual(outcome.status, PASSED, outcome.detail)
+
+  def test_a_malformed_trigger_reads_as_absent(self):
+    """Test that the next key is used, as if the first were not declared."""
+    outcome = self._ask(
+      {self.ITEM: "   ", self.DESTINATION: self.QUEBEC},
+      self.ITEM,
+      self.DESTINATION,
+      expect=(self.DESTINATION, self.QUEBEC),
+    )
+    self.assertEqual(outcome.status, PASSED, outcome.detail)
+
+  def test_skips_naming_every_key(self):
+    """Test the skip when the server declares none of the triggers."""
+    outcome = self._ask({}, self.ITEM, self.DESTINATION)
+    self.assertEqual(outcome.status, SKIPPED)
+    self.assertEqual(outcome.category, NO_TRIGGER)
+    self.assertEqual(
+      outcome.detail, "total_lines_item_sku or total_lines_destination"
+    )
+
+  def test_unknown_trigger_is_a_test_error(self):
+    """Test that a name that isn't a trigger errors, whatever is declared."""
+    outcome = self._ask(
+      {self.ITEM: "split_tax_bouquet"}, self.ITEM, "valid_item"
+    )
+    self.assertEqual(outcome.status, ERROR)
+    self.assertIn("is not a trigger", outcome.detail)
+
+
 class ReadmeTest(unittest.TestCase):
   """Tests that the fixtures README and the code agree."""
 
@@ -552,14 +667,20 @@ class ReadmeTest(unittest.TestCase):
         self.assertIn(f"| `{key}`", text)
 
   def test_tests_ask_only_for_registered_triggers(self):
-    """Test that every require_trigger call in the suites names a trigger."""
+    """Test that every require_trigger call in the suites names a trigger.
+
+    So does every name given to require_any_trigger, which takes several.
+    """
     asked = set()
+    either = set()
     for path in (ROOT / "shopping").rglob("*_test.py"):
-      asked.update(
-        re.findall(r'require_trigger\("([^"]+)"\)', path.read_text("utf-8"))
-      )
+      source = path.read_text("utf-8")
+      asked.update(re.findall(r'require_trigger\("([^"]+)"\)', source))
+      for names in re.findall(r"require_any_trigger\(([^)]*)\)", source):
+        either.update(re.findall(r'"([^"]+)"', names))
     self.assertTrue(asked)
-    self.assertLessEqual(asked, set(DynamicFixtureContext.TRIGGERS))
+    self.assertTrue(either)
+    self.assertLessEqual(asked | either, set(DynamicFixtureContext.TRIGGERS))
 
   def test_readme_names_existing_tests(self):
     """Test that the tests the trigger table names exist."""
