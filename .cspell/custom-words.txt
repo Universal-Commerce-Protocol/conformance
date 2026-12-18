@@ -17,6 +17,7 @@ Backordered
 Braintree
 Carrefour
 Centricity
+chargeback
 checkout
 Chewy
 codespell
@@ -83,6 +84,7 @@ resourceless
 runtest
 schemas
 sdjwt
+SECP
 Sephora
 shellcheck
 Shopee
@@ -98,6 +100,7 @@ testpaths
 tryfirst
 UCP
 Ulta
+unpadded
 Villagetown
 Visa
 vulnz
