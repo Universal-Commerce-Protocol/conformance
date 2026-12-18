@@ -84,12 +84,16 @@ def fixtures(*, credentials: bool) -> dict:
 
 
 def profile(version: str, checkout: str | None = None) -> UcpProfile:
-  """Return a server profile of a release, with a checkout capability."""
+  """Return a server profile of a release, with checkout and fulfillment."""
+  cap_version = checkout or version
   return UcpProfile(
     {
       "ucp": {
         "version": version,
-        "capabilities": {CHECKOUT: [{"version": checkout or version}]},
+        "capabilities": {
+          CHECKOUT: [{"version": cap_version}],
+          "dev.ucp.shopping.fulfillment": [{"version": cap_version}],
+        },
       }
     }
   )

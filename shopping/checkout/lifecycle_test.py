@@ -121,7 +121,8 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
 
     Given an existing checkout session,
     When a PUT request is sent to /checkout-sessions/{id} with updated line
-    items, buyer, and fulfillment address,
+    items, buyer, and (when the business advertises fulfillment) fulfillment
+    address,
     Then the response should be 200 OK and reflect the updates.
     """
     response_json = self.create_checkout_session()
@@ -145,44 +146,48 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
       phone_number="+15555555556",
     )
 
-    new_destination = (
-      shipping_destination_update_request.ShippingDestinationUpdateRequest(
-        id="dest_2",
-        address_country="US",
-        postal_code="90210",
-        address_locality="Beverly Hills",
-        address_region="CA",
-        street_address="456 Elm St",
+    fulfillment_update = None
+    if self.advertises_fulfillment():
+      new_destination = (
+        shipping_destination_update_request.ShippingDestinationUpdateRequest(
+          id="dest_2",
+          address_country="US",
+          postal_code="90210",
+          address_locality="Beverly Hills",
+          address_region="CA",
+          street_address="456 Elm St",
+        )
       )
-    )
 
-    existing_method = checkout_obj.fulfillment["methods"][0]
-    existing_group = existing_method["groups"][0]
+      existing_method = checkout_obj.fulfillment["methods"][0]
+      existing_group = existing_method["groups"][0]
 
-    group_update = (
-      fulfillment_group_update_request.FulfillmentGroupUpdateRequest(
-        id=existing_group["id"],
-        selected_option_id=existing_group["selected_option_id"],
-        line_item_ids=existing_group["line_item_ids"],
+      group_update = (
+        fulfillment_group_update_request.FulfillmentGroupUpdateRequest(
+          id=existing_group["id"],
+          selected_option_id=existing_group["selected_option_id"],
+          line_item_ids=existing_group["line_item_ids"],
+        )
       )
-    )
 
-    method_update = (
-      fulfillment_method_update_request.FulfillmentMethodUpdateRequest(
-        id=existing_method["id"],
-        type="shipping",
-        destinations=[new_destination],
-        selected_destination_id="dest_2",
-        line_item_ids=[li.id for li in checkout_obj.line_items],
-        groups=[group_update],
+      method_update = (
+        fulfillment_method_update_request.FulfillmentMethodUpdateRequest(
+          id=existing_method["id"],
+          type="shipping",
+          destinations=[new_destination],
+          selected_destination_id="dest_2",
+          line_item_ids=[li.id for li in checkout_obj.line_items],
+          groups=[group_update],
+        )
       )
-    )
 
-    fulfillment_update = {
-      "methods": [
-        method_update.model_dump(mode="json", exclude_none=True, by_alias=True)
-      ]
-    }
+      fulfillment_update = {
+        "methods": [
+          method_update.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+          )
+        ]
+      }
 
     update_payload = self.checkout_update_payload(
       checkout_obj,
@@ -208,22 +213,23 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
     self.assertEqual(resp_json.get("buyer", {}).get("first_name"), "Jane")
     self.assertEqual(resp_json.get("buyer", {}).get("last_name"), "Doe")
 
-    fulfillment_resp = resp_json.get("fulfillment", {})
-    self.assertTrue(fulfillment_resp, "Fulfillment missing in response")
-    method_resp = fulfillment_resp.get("methods", [{}])[0]
-    self.assertEqual(method_resp.get("selected_destination_id"), "dest_2")
+    if self.advertises_fulfillment():
+      fulfillment_resp = resp_json.get("fulfillment", {})
+      self.assertTrue(fulfillment_resp, "Fulfillment missing in response")
+      method_resp = fulfillment_resp.get("methods", [{}])[0]
+      self.assertEqual(method_resp.get("selected_destination_id"), "dest_2")
 
-    destinations = method_resp.get("destinations", [])
-    selected_dest = next(
-      (d for d in destinations if d.get("id") == "dest_2"), None
-    )
-    self.assertIsNotNone(
-      selected_dest, "Selected destination not found in response destinations"
-    )
-    self.assertEqual(selected_dest.get("postal_code"), "90210")
-    self.assertEqual(selected_dest.get("street_address"), "456 Elm St")
-    self.assertEqual(selected_dest.get("address_locality"), "Beverly Hills")
-    self.assertEqual(selected_dest.get("address_region"), "CA")
+      destinations = method_resp.get("destinations", [])
+      selected_dest = next(
+        (d for d in destinations if d.get("id") == "dest_2"), None
+      )
+      self.assertIsNotNone(
+        selected_dest, "Selected destination not found in response destinations"
+      )
+      self.assertEqual(selected_dest.get("postal_code"), "90210")
+      self.assertEqual(selected_dest.get("street_address"), "456 Elm St")
+      self.assertEqual(selected_dest.get("address_locality"), "Beverly Hills")
+      self.assertEqual(selected_dest.get("address_region"), "CA")
 
   @spec_assert(
     "REQ-SHOPPING-CHECKOUT-0120",  # non-terminal checkouts SHOULD be cancelable
