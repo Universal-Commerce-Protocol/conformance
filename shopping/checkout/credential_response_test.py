@@ -94,9 +94,7 @@ class CheckoutCredentialResponseTest(ShoppingIntegrationTestBase):
       buyer=self.DEFAULT_BUYER, select_fulfillment=False
     )
     checkout_id = created["id"]
-    if self.server_profile is None or self.server_profile.supports_capability(
-      "dev.ucp.shopping.fulfillment"
-    ):
+    if self.advertises_fulfillment():
       created = self.ensure_fulfillment_ready(checkout_id)
     self.ensure_buyer(created)
     complete = self.attempt_complete_checkout(

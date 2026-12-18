@@ -155,6 +155,7 @@ class StrictStore:
   def __init__(
     self,
     *,
+    ships: bool = True,
     needs_buyer: bool = True,
     tax: int = 0,
     async_completion: bool = False,
@@ -172,6 +173,8 @@ class StrictStore:
     """Configure the store.
 
     Args:
+      ships: Whether the store supports physical fulfillment. When False,
+        checkouts omit fulfillment and settle without shipping requirements.
       needs_buyer: Refuse to place an order until the checkout has a buyer
         email, with a recoverable error at `$.buyer.email`.
       tax: A tax amount (minor units) added to the totals when non-zero.
@@ -217,6 +220,7 @@ class StrictStore:
         "none": no delivery at all.
 
     """
+    self.ships = ships
     self.needs_buyer = needs_buyer
     self.tax = tax
     self.async_completion = async_completion
@@ -514,7 +518,7 @@ class StrictStore:
     self, checkout: dict[str, Any], fulfillment: dict[str, Any] | None
   ) -> None:
     """Build the method, its groups and options from what the platform sent."""
-    if not fulfillment or not fulfillment.get("methods"):
+    if not self.ships or not fulfillment or not fulfillment.get("methods"):
       checkout.pop("fulfillment", None)
       return
     sent = fulfillment["methods"][0]
@@ -622,27 +626,28 @@ class StrictStore:
     problems: list[dict[str, Any]] = list(
       checkout.get("_fulfillment_problems") or []
     )
-    method = (checkout.get("fulfillment") or {}).get("methods", [None])[0]
     option = None
-    if method is None or not method.get("selected_destination_id"):
-      problems.append(
-        _error(
-          "address_unverifiable",
-          "$.fulfillment",
-          "Shipping address is required to complete checkout.",
-        )
-      )
-    else:
-      selected = method["groups"][0].get("selected_option_id")
-      option = next((o for o in _OPTIONS if o["id"] == selected), None)
-      if option is None:
+    if self.ships:
+      method = (checkout.get("fulfillment") or {}).get("methods", [None])[0]
+      if method is None or not method.get("selected_destination_id"):
         problems.append(
           _error(
-            "missing",
-            "$.fulfillment.methods[0].groups[0].selected_option_id",
-            "Choose a shipping option.",
+            "address_unverifiable",
+            "$.fulfillment",
+            "Shipping address is required to complete checkout.",
           )
         )
+      else:
+        selected = method["groups"][0].get("selected_option_id")
+        option = next((o for o in _OPTIONS if o["id"] == selected), None)
+        if option is None:
+          problems.append(
+            _error(
+              "missing",
+              "$.fulfillment.methods[0].groups[0].selected_option_id",
+              "Choose a shipping option.",
+            )
+          )
     if self.needs_buyer and not (checkout.get("buyer") or {}).get("email"):
       problems.append(
         _error(

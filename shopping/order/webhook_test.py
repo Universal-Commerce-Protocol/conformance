@@ -173,6 +173,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
     "addresses (fixtures) as destinations, and the order event's "
     "expectation carries the one selected; no rule requires either"
   )
+  @requires_capability("dev.ucp.shopping.fulfillment")
   def test_webhook_order_address_known_customer(self) -> None:
     """Test that webhook contains correct address for known customer/address."""
     customer = self.require_trigger("known_customer")
@@ -293,6 +294,7 @@ class WebhookTest(ShoppingIntegrationTestBase):
     "going (destination)'; no keyword says it is the destination selected "
     "at checkout"
   )
+  @requires_capability("dev.ucp.shopping.fulfillment")
   def test_webhook_order_address_new_address(self) -> None:
     """Test that webhook contains correct address when a new one is provided."""
     customer = self.require_trigger("known_customer")
