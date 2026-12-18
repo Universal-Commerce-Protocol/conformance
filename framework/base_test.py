@@ -14,7 +14,7 @@
 
 """Base integration test class decoupled from specific business verticals."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import contextlib
 import functools
 import json
@@ -26,6 +26,7 @@ from urllib.parse import quote, quote_plus, unquote, urlsplit, urlunsplit
 import uuid
 from absl import flags
 from absl.testing import absltest
+from framework import transport
 from framework.agent_profile_server import AgentProfileServer
 from framework.constants import DEFAULT_UCP_VERSION
 from framework.content_digest import add_content_digest
@@ -847,3 +848,64 @@ class BaseIntegrationTest(absltest.TestCase):
         f" {response.request.method} {response.request.url}{body}"
       ),
     )
+
+  def assert_tls_minimum_1_3(self, urls: Iterable[str]) -> None:
+    """Assert the hosts behind `urls` serve TLS 1.3 and nothing older.
+
+    Each distinct https host is probed twice: a TLS 1.3 handshake must
+    complete, and a handshake capped at TLS 1.2 must be refused. A URL that
+    is not https fails the rule, except on a local address: a server under
+    test on this machine is reached over plaintext by arrangement, which is
+    an environment limit, so the test skips (once any non-local URLs are
+    verified) and says how to lift it.
+
+    Args:
+      urls: The endpoints the rule covers, such as the discovery profile and
+        the capability's REST endpoint.
+
+    """
+    hosts: dict[tuple[str, int], str] = {}
+    local_plaintext: list[tuple[str, str]] = []
+    for url in urls:
+      try:
+        parts = urlsplit(url)
+        port = parts.port
+      except ValueError as error:
+        self.fail(f"{url!r} is not a valid HTTPS URL: {error}")
+      scheme = parts.scheme.lower()
+      if scheme != "https":
+        if transport.is_local_url(url):
+          local_plaintext.append((url, scheme or "no scheme"))
+          continue
+        self.fail(
+          f"{url} is not served over HTTPS (REST binding, Transport "
+          "Security: all REST endpoints MUST be served over HTTPS with "
+          "minimum TLS version 1.3)"
+        )
+      host = (parts.hostname or "").rstrip(".").lower()
+      if not host:
+        self.fail(
+          f"{url!r} has no host (REST binding, Transport Security: all REST "
+          "endpoints MUST be served over HTTPS with minimum TLS version 1.3)"
+        )
+      hosts.setdefault((host, port or 443), url)
+    for (host, port), url in hosts.items():
+      probe = transport.probe_tls(host, port)
+      self.assertTrue(
+        probe.tls13,
+        f"{host}:{port} ({url}) does not complete a TLS 1.3 handshake "
+        f"({probe.tls13_detail}); all REST endpoints MUST be served over "
+        "HTTPS with minimum TLS version 1.3",
+      )
+      self.assertTrue(
+        probe.tls12_refused,
+        f"{host}:{port} ({url}) still accepts TLS 1.2 or older "
+        f"({probe.tls12_detail}); the minimum TLS version MUST be 1.3",
+      )
+    if local_plaintext:
+      url, scheme = local_plaintext[0]
+      self.skip_environment(
+        f"{url} is reached over {scheme} on a local address, so TLS can't "
+        "be checked; serve the server over HTTPS (or test a deployed "
+        "instance) to check it"
+      )
