@@ -333,6 +333,14 @@ class CatalogVariantFixture(TypedDict):
   variant_id: str
 
 
+class CatalogFulfillsToFixture(TypedDict):
+  """Inputs for testing Catalog `filters.fulfills_to` over `context`."""
+
+  item_id: str
+  fulfills_to: dict[str, Any]
+  conflicting_location: str
+
+
 class OrderUpdateRequestFixture(TypedDict, total=False):
   """A request that makes the server under test update a completed order.
 
@@ -808,6 +816,7 @@ class DynamicFixtureContext:
     "free_shipping_min_subtotal": "get_free_shipping_min_subtotal",
     "free_shipping_item_sku": "get_free_shipping_item_sku",
     "dynamic_fulfillment": "get_dynamic_fulfillment",
+    "pickup_location_id": "get_pickup_location_id",
     "action_item_sku": "get_action_item_sku",
     "order_update_request": "get_order_update_request",
     "catalog_product_with_options": "get_catalog_product_with_options",
@@ -815,6 +824,7 @@ class DynamicFixtureContext:
     "catalog_unit_price_item_sku": "get_catalog_unit_price_item_sku",
     "unit_price_item_sku": "get_unit_price_item_sku",
     "catalog_search_default_page_size": "get_catalog_search_default_page_size",
+    "catalog_fulfills_to": "get_catalog_fulfills_to",
   }
 
   def __init__(
@@ -1249,6 +1259,40 @@ class DynamicFixtureContext:
     if isinstance(val, bool) or not isinstance(val, int) or val < 1:
       return None
     return val
+
+  def get_pickup_location_id(self) -> str | None:
+    """Get a pickup location ID advertised by the business.
+
+    Returns None when undeclared or not a non-blank string.
+    """
+    return self._non_blank_string(self._get_test_fixture("pickup_location_id"))
+
+  def get_catalog_fulfills_to(self) -> CatalogFulfillsToFixture | None:
+    """Get inputs for checking Catalog `filters.fulfills_to` precedence.
+
+    Requires `item_id` (non-blank string), `fulfills_to` (non-empty object
+    with non-blank string keys), and `conflicting_location` (non-blank
+    string for `context.location`). Returns None when absent or malformed.
+    """
+    val = self._get_test_fixture("catalog_fulfills_to")
+    if not isinstance(val, dict):
+      return None
+    item_id = self._non_blank_string(val.get("item_id"))
+    fulfills_to = val.get("fulfills_to")
+    conflicting = self._non_blank_string(val.get("conflicting_location"))
+    if (
+      item_id is None
+      or conflicting is None
+      or not isinstance(fulfills_to, dict)
+      or not fulfills_to
+      or not all(isinstance(k, str) and k.strip() for k in fulfills_to)
+    ):
+      return None
+    return CatalogFulfillsToFixture(
+      item_id=item_id,
+      fulfills_to=fulfills_to,
+      conflicting_location=conflicting,
+    )
 
   def get_action_item_sku(self) -> str | None:
     """Get an item SKU that surfaces an outstanding Action."""
