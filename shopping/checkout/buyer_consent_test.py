@@ -49,7 +49,9 @@ Deliberately not asserted, because it would be stricter than the rule:
 from absl.testing import absltest
 from framework.decorators import requires_capability
 from framework.decorators import spec_assert
+from shopping.base import build_consent_confirmation
 from shopping.base import ShoppingIntegrationTestBase
+from ucp_sdk.models.schemas.shopping import checkout as checkout_model
 
 _CONSENT_CAPABILITY = "dev.ucp.shopping.buyer_consent"
 
@@ -208,6 +210,59 @@ class BuyerConsentUnadvertisedTest(ShoppingIntegrationTestBase):
       f"{where} lists consent entries the business never advertised:"
       f" {kept}. Businesses MUST ignore purposes and segments in a request"
       f" that were not advertised in a prior response. Resp: {consent}",
+    )
+
+
+@requires_capability(_CONSENT_CAPABILITY)
+class BuyerConsentDependencyTest(ShoppingIntegrationTestBase):
+  """A business refuses completion when confirmed consent lacks required data.
+
+  Validated Paths:
+  - POST /checkout-sessions
+  - PUT /checkout-sessions/{id}
+  - POST /checkout-sessions/{id}/complete
+  - GET /checkout-sessions/{id}
+  """
+
+  @spec_assert(
+    "REQ-SHOPPING-BUYER-CONSENT-0003",  # must not complete with unmet dep
+    "REQ-SHOPPING-BUYER-CONSENT-0004",  # surface missing dep via error flow
+  )
+  def test_consent_unmet_dependency_blocks_completion_with_error(self) -> None:
+    """Unmet consent data dependency blocks completion and surfaces error.
+
+    Given a checkout whose declared `consent_with_dependency` purpose/segment
+    is confirmed while omitting its required `missing_buyer_field`,
+    When the platform attempts to complete the checkout,
+    Then the checkout does not transition to `completed` (and produces no
+    order) and surfaces the missing dependency via standard Error Handling.
+    """
+    dep = self.require_trigger("consent_with_dependency")
+    buyer_base = dict(_BUYER)
+    created = self.create_checkout_session(buyer=buyer_base)
+    checkout_id = created["id"]
+    advertised = (created.get("buyer") or {}).get("consent")
+    confirm_consent = build_consent_confirmation(
+      advertised,
+      grant_purpose=dep["purpose"],
+      grant_segment=dep.get("segment"),
+    )
+    buyer_payload = {**buyer_base, "consent": confirm_consent}
+    buyer_payload.pop(dep["missing_buyer_field"], None)
+
+    checkout_obj = checkout_model.Checkout(**created)
+    self.update_checkout_session(checkout_obj, buyer=buyer_payload)
+
+    complete_resp = self.attempt_complete_checkout(checkout_id)
+    get_resp = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
+      headers=self.get_headers(),
+    )
+    after_checkout = get_resp.json() if get_resp.status_code == 200 else None
+    self.assert_consent_unmet_dependency_completion(
+      complete_resp,
+      after_checkout=after_checkout,
+      where=f"POST /checkout-sessions/{checkout_id}/complete ({dep!r})",
     )
 
 

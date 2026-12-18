@@ -21,7 +21,10 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
-from shopping.base import ShoppingIntegrationTestBase
+from shopping.base import (
+  quantity_unit_machine_identity,
+  ShoppingIntegrationTestBase,
+)
 from ucp_sdk.models.schemas.shopping import checkout as checkout
 
 try:
@@ -429,6 +432,168 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     )
     self.assertEqual(
       checkout_obj.buyer.first_name, "Test", "First name mismatch"
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0003",  # compare quantity_unit machine identities
+    "REQ-SHOPPING-CHECKOUT-0005",  # reject unreconcilable unit with error
+  )
+  def test_quantity_unit_machine_identity_comparison_and_mismatch_rejection(
+    self,
+  ) -> None:
+    """Business compares `quantity_unit` identities and rejects mismatches.
+
+    Given a checkout session with an item whose authoritative sale basis has
+    machine identity `(unit, scale)`,
+    When the platform updates the line with the same `(unit, scale)` and a
+    different `display_text`, then updates it with an incompatible `(unit,
+    scale)` (e.g., hours instead of count),
+    Then the matching update succeeds without new errors and updates the
+    quantity, while the mismatched update is rejected with a recoverable error
+    and leaves the line at its previous authoritative state.
+    """
+    sku = (
+      self.fixture_ctx.get_measured_item_sku()
+      or self.fixture_ctx.get_test_sku()
+    )
+    created = self.create_checkout_session(
+      item_id=sku, quantity=1, select_fulfillment=False
+    )
+    checkout_id = created["id"]
+    lines = created.get("line_items") or []
+    self.assertTrue(lines, f"checkout has no line_items: {created}")
+    before_line = lines[0]
+    before_item = before_line.get("item")
+    self.assertIsInstance(
+      before_item, dict, f"checkout line_items[0].item is invalid: {created}"
+    )
+    raw_qu = before_item.get("quantity_unit")
+    auth_identity = quantity_unit_machine_identity(raw_qu)
+    self.assertIsNotNone(
+      auth_identity,
+      f"checkout line_items[0].item.quantity_unit is malformed: {raw_qu!r}",
+    )
+    auth_unit, auth_scale = auth_identity
+
+    # 1. Explicit assertion with matching (unit, scale) and alternate
+    #    display_text MUST match and apply the updated quantity.
+    matching_payload = self.checkout_update_payload(
+      checkout.Checkout(**created)
+    )
+    matching_payload["line_items"][0]["quantity"] = 2
+    matching_payload["line_items"][0]["item"]["quantity_unit"] = {
+      "unit": auth_unit,
+      "scale": auth_scale,
+      "display_text": "alt-unit-label",
+    }
+    url = self.get_shopping_url(f"/checkout-sessions/{checkout_id}")
+    matching_resp = self.client.put(
+      url, json=matching_payload, headers=self.get_headers()
+    )
+    self.assert_response_status(matching_resp, 200)
+    matching_checkout = self.checkout_from(
+      matching_resp, "Update Checkout with matching quantity_unit"
+    )
+
+    # 2. Assertion with an incompatible unit identity MUST be rejected with a
+    #    recoverable error and leave the line at its previous state.
+    mismatch_unit = "HUR" if auth_unit != "HUR" else "LTR"
+    mismatch_payload = self.checkout_update_payload(
+      checkout.Checkout(**matching_checkout)
+    )
+    mismatch_payload["line_items"][0]["quantity"] = 3
+    mismatch_payload["line_items"][0]["item"]["quantity_unit"] = {
+      "unit": mismatch_unit,
+      "scale": 1,
+      "display_text": "hr" if mismatch_unit == "HUR" else "0.1 L",
+    }
+    mismatch_resp = self.client.put(
+      url, json=mismatch_payload, headers=self.get_headers()
+    )
+    self.assertTrue(
+      mismatch_resp.status_code == 200
+      or 400 <= mismatch_resp.status_code < 500,
+      "Expected HTTP 200 or 4xx for mismatched quantity_unit update, got "
+      f"HTTP {mismatch_resp.status_code}: {mismatch_resp.text[:500]}",
+    )
+    try:
+      mismatch_body = mismatch_resp.json()
+    except ValueError:
+      mismatch_body = mismatch_resp.text
+
+    after_mismatch_checkout = None
+    if not (
+      isinstance(mismatch_body, dict)
+      and isinstance(mismatch_body.get("line_items"), list)
+    ):
+      get_resp = self.client.get(url, headers=self.get_headers())
+      self.assert_response_status(get_resp, 200)
+      after_mismatch_checkout = self.checkout_from(
+        get_resp, "Get Checkout after mismatched quantity_unit"
+      )
+
+    self.assert_quantity_unit_comparison(
+      before_line,
+      matching_checkout,
+      mismatch_body,
+      baseline_messages=created.get("messages"),
+      after_mismatch_checkout=after_mismatch_checkout,
+      expected_matching_qty=2,
+      where=f"PUT /checkout-sessions/{checkout_id}",
+    )
+
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-CHECKOUT-0015",  # include quantity_unit when != ('C62', 0)
+      "checks Create Checkout lines only; cart and order lines are not checked",
+    ),
+  )
+  def test_measured_item_echoes_non_default_quantity_unit(self) -> None:
+    """Line includes `item.quantity_unit` when sale basis != ('C62', 0).
+
+    Given a declared `measured_item_sku` whose sale basis differs from the
+    default `("C62", 0)`,
+    When a checkout session is created for that item,
+    Then the returned line item carries a valid non-default
+    `item.quantity_unit` with non-empty `display_text`.
+    """
+    sku = self.require_trigger("measured_item_sku")
+    created = self.create_checkout_session(
+      item_id=sku, select_fulfillment=False
+    )
+    lines = created.get("line_items") or []
+    self.assertTrue(lines, f"checkout has no line_items: {created}")
+    self.assert_non_default_quantity_unit(
+      lines[0], where=f"checkout line_items[0] ({sku!r})"
+    )
+
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-CHECKOUT-0019",  # include unit_price when pricing != sale
+      "checks Create Checkout lines only; cart and order lines are not checked",
+    ),
+  )
+  def test_line_item_includes_unit_price_when_pricing_basis_differs(
+    self,
+  ) -> None:
+    """Line includes `item.unit_price` when pricing basis != sale basis.
+
+    Given a declared `unit_price_item_sku` whose transactional pricing basis
+    differs from its sale basis,
+    When a checkout session is created for that item,
+    Then the returned line item carries a valid `item.unit_price` whose
+    pricing basis differs from its sale basis.
+    """
+    sku = self.require_trigger("unit_price_item_sku")
+    created = self.create_checkout_session(
+      item_id=sku, select_fulfillment=False
+    )
+    lines = created.get("line_items") or []
+    self.assertTrue(lines, f"checkout has no line_items: {created}")
+    self.assert_line_pricing_basis_unit_price(
+      lines[0],
+      created.get("currency"),
+      where=f"checkout line_items[0] ({sku!r})",
     )
 
 
