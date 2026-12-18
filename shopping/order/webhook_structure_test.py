@@ -26,9 +26,10 @@ webhooks beyond "an event arrives" (which webhook_test.py already covers):
     incremental delta — order.md "Events" and its Business guidelines. The
     schema's required properties (order.json) are the floor for "fully
     populated".
-  * Deliveries MUST be signed. What is checked here is the signing ENVELOPE
-    (headers, digest, signed components), not cryptographic verification of
-    the signature value against the business's published keys: ``UCP-Agent``
+  * Deliveries MUST be signed. The signing ENVELOPE is checked (headers,
+    digest, signed components), and the signature value is verified against
+    the ``keys[]`` (``signing_keys[]`` before 2026-08-25) of the profile
+    ``UCP-Agent`` names: ``UCP-Agent``
     (business profile URL), ``Signature``, ``Signature-Input`` and
     ``Content-Digest`` headers, with
     the SHA-256 ``Content-Digest`` matching the raw body — order.md "Webhook
@@ -51,6 +52,7 @@ import time
 from typing import Any
 
 from absl.testing import absltest
+from framework import http_signatures
 from framework.base_test import FLAGS, flag_value
 from framework.decorators import (
   VERSION_RE,
@@ -405,6 +407,48 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
       base64.b64decode(digest_match.group(1)),
       expected,
       "Content-Digest does not match the SHA-256 of the raw delivery body",
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-ORDER-0016",  # payloads MUST be signed by the business
+    "REQ-SHOPPING-ORDER-0022",  # MUST sign payloads per signatures.md
+  )
+  def test_signature_verifies_with_published_key(self) -> None:
+    """The delivery's signature verifies with a key the business publishes.
+
+    Given an order-event delivery,
+    When its signature base is rebuilt from the covered components and the
+    key whose kid equals keyid is taken from the keys[] (2026-08-25 on) or
+    signing_keys[] (2026-04-08) of the profile its UCP-Agent names,
+    Then the signature verifies with that key.
+    """
+    event = self._signed_event()
+    headers = event["headers"]
+    match = re.search(r'profile="([^"]+)"', headers.get("ucp-agent", ""))
+    self.assertIsNotNone(
+      match, f"UCP-Agent has no profile URL: {headers.get('ucp-agent')!r}"
+    )
+    profile = self.client.get(match.group(1))
+    self.assert_response_status(profile, 200)
+    profile_doc = profile.json()
+    keys = profile_doc.get("keys") or profile_doc.get("signing_keys") or []
+    self.assertTrue(
+      keys,
+      f"the profile at {match.group(1)} publishes no keys[] or "
+      "signing_keys[], so no "
+      "platform can verify its webhooks (order.md Webhook Signature "
+      "Verification)",
+    )
+    try:
+      ok, why = http_signatures.verify_message(
+        "POST", headers.get("host", ""), "/" + event["path"], headers, keys
+      )
+    except http_signatures.UnsupportedSignatureError as exc:
+      self.skip_not_exercised(f"a signature this suite can't verify: {exc}")
+    self.assertTrue(
+      ok,
+      f"webhook signature does not verify: {why} "
+      f"(Signature-Input {headers.get('signature-input')!r})",
     )
 
   @outside_catalog(
