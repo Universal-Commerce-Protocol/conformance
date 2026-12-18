@@ -22,6 +22,7 @@ checkout payload builders and the checkout/order helpers the tests call.
 
 from collections.abc import Callable
 import csv
+from fractions import Fraction
 import json
 import logging
 import math
@@ -30,10 +31,12 @@ import re
 import time
 from typing import Any, TypedDict
 from urllib.parse import urlsplit
+from framework import jsonpath
 from framework.base_test import (
   FLAGS,
   BaseIntegrationTest,
   flag_value,
+  is_local_http_url,
   merged_headers,
   redact_secrets,
 )
@@ -96,6 +99,128 @@ def discount_amounts(totals: Any) -> list[tuple[str, Any]]:
     ),
     key=lambda pair: (pair[0], str(pair[1])),
   )
+
+
+# The `totals[]` types the spec gives a default label and a sign
+# (checkout/index.md, Well-Known Types). `type` is an open string, and any
+# other value is the business's own.
+WELL_KNOWN_TOTAL_TYPES = frozenset(
+  {
+    "subtotal",
+    "discount",
+    "items_discount",
+    "fulfillment",
+    "tax",
+    "fee",
+    "total",
+  }
+)
+
+
+def _is_int(value: Any) -> bool:
+  """Return whether a JSON value is an integer; `true` and `false` aren't."""
+  return isinstance(value, int) and not isinstance(value, bool)
+
+
+def unknown_total_entries(totals: Any) -> list[tuple[int, dict[str, Any]]]:
+  """Return the `totals[]` entries of a type that isn't well known.
+
+  Each comes with its index in `totals[]`. A value that is no object, or
+  has no string `type`, is of no type at all and is left out.
+  """
+  if not isinstance(totals, list):
+    return []
+  return [
+    (index, entry)
+    for index, entry in enumerate(totals)
+    if isinstance(entry, dict)
+    and isinstance(entry.get("type"), str)
+    and entry["type"] not in WELL_KNOWN_TOTAL_TYPES
+  ]
+
+
+def unknown_total_type_problems(
+  totals: Any, *, where: str = "totals"
+) -> list[str]:
+  """Return the entries of an unknown type that lack their display text.
+
+  "Well-known types have default display labels as fallback; unknown types
+  MUST include `display_text`" (checkout/index.md, Totals, and again under
+  Well-Known Types). A platform renders an entry by its `display_text` and
+  has a label of its own for the well-known types only, so a blank text
+  leaves it nothing to show.
+
+  Totals without an entry of an unknown type have nothing to report: a
+  caller that expects one looks for it with `unknown_total_entries`.
+  """
+  problems = []
+  for index, entry in unknown_total_entries(totals):
+    display_text = entry.get("display_text")
+    if not (isinstance(display_text, str) and display_text.strip()):
+      problems.append(
+        f"{where}[{index}]: an entry of the unknown type {entry['type']!r}"
+        " MUST include display_text (checkout/index.md, Well-Known Types);"
+        f" got display_text {display_text!r} in {entry!r}"
+      )
+  return problems
+
+
+def itemized_total_entries(totals: Any) -> list[tuple[int, dict[str, Any]]]:
+  """Return the `totals[]` entries that carry a non-empty `lines` breakdown.
+
+  Each comes with its index in `totals[]`. An empty `"lines": []` on a
+  zero-amount total does not count as exercising a breakdown (while
+  `total_sub_lines_problems` still validates all non-`None` `lines`).
+  """
+  if not isinstance(totals, list):
+    return []
+  return [
+    (index, entry)
+    for index, entry in enumerate(totals)
+    if isinstance(entry, dict)
+    and isinstance(entry.get("lines"), list)
+    and len(entry["lines"]) > 0
+  ]
+
+
+def total_sub_lines_problems(
+  totals: Any, *, where: str = "totals"
+) -> list[str]:
+  """Return the `lines` breakdowns of `totals[]` that don't add up.
+
+  "Invariant: `sum(lines[].amount)` MUST equal the parent entry's `amount`"
+  (checkout/index.md, Sub-Lines). The sum of no lines is 0. A breakdown
+  that can't be summed, for a `lines` that is no list or an amount that is
+  no integer, is reported as well: nothing in it equals anything.
+
+  Totals without a breakdown have nothing to report: a caller that expects
+  one looks for it with `itemized_total_entries`.
+  """
+  if not isinstance(totals, list):
+    return []
+  problems = []
+  for index, entry in enumerate(totals):
+    if not isinstance(entry, dict) or entry.get("lines") is None:
+      continue
+    lines = entry["lines"]
+    amounts = [entry.get("amount")]
+    if isinstance(lines, list):
+      amounts += [
+        line.get("amount") if isinstance(line, dict) else None for line in lines
+      ]
+    if not isinstance(lines, list) or not all(map(_is_int, amounts)):
+      problems.append(
+        f"{where}[{index}]: expected an integer amount and a lines[] list"
+        " whose entries each have an integer amount, to sum them; got"
+        f" {entry!r}"
+      )
+    elif sum(amounts[1:]) != amounts[0]:
+      problems.append(
+        f"{where}[{index}]: sum(lines[].amount) MUST equal the entry's"
+        " amount (checkout/index.md, Sub-Lines); the lines add up to"
+        f" {sum(amounts[1:])} and the amount is {amounts[0]} in {entry!r}"
+      )
+  return problems
 
 
 # Statuses a server that follows the spec returns for `PUT /orders/{id}`,
@@ -287,6 +412,27 @@ class DynamicFulfillmentFixture(TypedDict):
 
   domestic: DynamicFulfillmentCaseFixture
   international: DynamicFulfillmentCaseFixture
+
+
+class CatalogOptionSelectionFixture(TypedDict):
+  """One option selection of a catalog product, such as Color: Blue."""
+
+  name: str
+  label: str
+
+
+class CatalogProductWithOptionsFixture(TypedDict):
+  """A catalog product with configurable options, and a selection of them."""
+
+  id: str
+  selected: list[CatalogOptionSelectionFixture]
+
+
+class CatalogVariantFixture(TypedDict):
+  """A catalog product and one of its variants, each by its ID."""
+
+  product_id: str
+  variant_id: str
 
 
 class OrderUpdateRequestFixture(TypedDict, total=False):
@@ -766,6 +912,16 @@ class DynamicFixtureContext:
     "dynamic_fulfillment": "get_dynamic_fulfillment",
     "action_item_sku": "get_action_item_sku",
     "order_update_request": "get_order_update_request",
+    "catalog_product_with_options": "get_catalog_product_with_options",
+    "catalog_variant": "get_catalog_variant",
+    "catalog_unit_price_item_sku": "get_catalog_unit_price_item_sku",
+    "unit_price_item_sku": "get_unit_price_item_sku",
+    "catalog_search_default_page_size": "get_catalog_search_default_page_size",
+    "custom_total_item_sku": "get_custom_total_item_sku",
+    "total_lines_item_sku": "get_total_lines_item_sku",
+    "total_lines_destination": "get_total_lines_destination",
+    "disclosure_item_sku": "get_disclosure_item_sku",
+    "policy_disclosure_item_sku": "get_policy_disclosure_item_sku",
   }
 
   def __init__(
@@ -1121,6 +1277,86 @@ class DynamicFixtureContext:
       domestic=domestic, international=international
     )
 
+  def get_catalog_product_with_options(
+    self,
+  ) -> CatalogProductWithOptionsFixture | None:
+    """Get a product with configurable options and a selection of them.
+
+    Returns None when the server under test declares none, in which case
+    the option-selection test skips. The key takes the product's `id` and
+    `selected`, a list of `{"name", "label"}` selections that at least one
+    of its variants matches. A selection that names an option twice is
+    malformed: a Get Product request names each option at most once.
+    """
+    val = self._get_test_fixture("catalog_product_with_options")
+    if not isinstance(val, dict):
+      return None
+    product_id = self._non_blank_string(val.get("id"))
+    selected = val.get("selected")
+    if product_id is None or not isinstance(selected, list) or not selected:
+      return None
+    names = []
+    for entry in selected:
+      if not isinstance(entry, dict):
+        return None
+      name = self._non_blank_string(entry.get("name"))
+      if name is None or self._non_blank_string(entry.get("label")) is None:
+        return None
+      if "id" in entry and self._non_blank_string(entry.get("id")) is None:
+        return None
+      names.append(name)
+    if len(set(names)) != len(names):
+      return None
+    return CatalogProductWithOptionsFixture(id=product_id, selected=selected)
+
+  def get_catalog_variant(self) -> CatalogVariantFixture | None:
+    """Get a catalog product's ID and the ID of one of its variants.
+
+    Returns None when the server under test declares none, in which case
+    the lookup tests that need both IDs skip. The two IDs must differ: a
+    lookup by both has to name one product with two identifiers.
+    """
+    val = self._get_test_fixture("catalog_variant")
+    if not isinstance(val, dict):
+      return None
+    product_id = self._non_blank_string(val.get("product_id"))
+    variant_id = self._non_blank_string(val.get("variant_id"))
+    if product_id is None or variant_id is None or product_id == variant_id:
+      return None
+    return CatalogVariantFixture(product_id=product_id, variant_id=variant_id)
+
+  def get_catalog_unit_price_item_sku(self) -> str | None:
+    """Get the ID of an item whose catalog variant carries `unit_price`.
+
+    Covers catalog display comparators (CATALOG-0003..0009), which a server
+    MAY omit on checkout lines (CHECKOUT-0020). Returns None when undeclared
+    or not a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("catalog_unit_price_item_sku")
+    )
+
+  def get_unit_price_item_sku(self) -> str | None:
+    """Get the ID of an item whose transactional pricing basis differs.
+
+    Covers items priced on a different basis than their sale basis (such as
+    catch-weight produce), whose checkout lines MUST echo `item.unit_price`
+    (CATALOG-0011). Returns None when undeclared or not a non-blank string.
+    """
+    return self._non_blank_string(self._get_test_fixture("unit_price_item_sku"))
+
+  def get_catalog_search_default_page_size(self) -> int | None:
+    """Get the page size the server applies to a search without a limit.
+
+    Returns None when the server under test declares none, in which case
+    the default-page-size test skips. The key takes a whole number, one or
+    more; a boolean, a fraction and a numeric string are all malformed.
+    """
+    val = self._get_test_fixture("catalog_search_default_page_size")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+      return None
+    return val
+
   def get_action_item_sku(self) -> str | None:
     """Get an item SKU that surfaces an outstanding Action."""
     return self._non_blank_string(self._get_test_fixture("action_item_sku"))
@@ -1173,6 +1409,65 @@ class DynamicFixtureContext:
     if val.get("body") is not None:
       request["body"] = val["body"]
     return request
+
+  def get_custom_total_item_sku(self) -> str | None:
+    """Get an item whose checkout carries a total of the business's own type.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("custom_total_item_sku")
+    )
+
+  def get_total_lines_item_sku(self) -> str | None:
+    """Get an item whose checkout carries a total itemized in `lines[]`.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("total_lines_item_sku")
+    )
+
+  def get_total_lines_destination(self) -> AddressFixture | None:
+    """Get a destination whose checkout carries a total itemized in `lines[]`.
+
+    Where an order ships decides, for one, which taxes apply, so a business
+    that itemizes a total may do so by destination rather than by item. The
+    address uses response-schema field names, each with a non-blank string
+    for a value, and names its `address_country` at least. Returns None
+    when the server under test declares none, or one of another shape.
+    """
+    val = self._get_test_fixture("total_lines_destination")
+    if not isinstance(val, dict) or "address_country" not in val:
+      return None
+    if not all(
+      isinstance(field, str)
+      and field.strip()
+      and self._non_blank_string(content) is not None
+      for field, content in val.items()
+    ):
+      return None
+    return AddressFixture(val)
+
+  def get_disclosure_item_sku(self) -> str | None:
+    """Get an item whose checkout carries a warning that must stay in view.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(self._get_test_fixture("disclosure_item_sku"))
+
+  def get_policy_disclosure_item_sku(self) -> str | None:
+    """Get an item with a policy the business requires shown to the buyer.
+
+    Returns None when the server under test declares none, or one that
+    isn't a non-blank string.
+    """
+    return self._non_blank_string(
+      self._get_test_fixture("policy_disclosure_item_sku")
+    )
 
 
 ConfiguredFixtureContext = DynamicFixtureContext
@@ -1283,6 +1578,109 @@ def explains(
   return any(word.casefold() in text for word in words)
 
 
+# Names a response is commonly wrapped in. A message `path` that starts at
+# one of them, in a response that has no such member, is relative to an
+# envelope around the response and not to the response itself.
+_WRAPPER_ROOT_KEYS = frozenset(
+  {"response", "data", "body", "checkout", "result"}
+)
+
+
+def rfc9535_jsonpath_problems(
+  path: Any,
+  response_body: dict[str, Any] | None = None,
+  *,
+  where: str = "messages[].path",
+) -> list[str]:
+  """Return what stops a message's `path` being what the spec asks of it.
+
+  "`path` MUST be an RFC 9535 JSONPath expression relative to the root of
+  the UCP response object" (checkout/index.md, The `path` Field).
+
+  That it is an RFC 9535 expression is checked in full, by
+  `framework.jsonpath`. That it is relative to the response's root can only
+  be checked where it visibly isn't: a path may point at a member the
+  response leaves out, as `$.buyer.email` does on a checkout without a
+  buyer, so a path that selects nothing is no problem. One that starts at a
+  member named like an envelope (`$.checkout.buyer.email`), in a response
+  without such a member, is.
+
+  Args:
+    path: The `path` as the server returned it.
+    response_body: The response that carried the message, for the second
+      check; without it only the first is made.
+    where: What carried the path, for the messages.
+
+  """
+  if not isinstance(path, str):
+    return [f"{where}: expected an RFC 9535 JSONPath string, got {path!r}"]
+  try:
+    root_member = jsonpath.parse(path).root_member
+  except jsonpath.JsonPathError as error:
+    return [
+      f"{where}: expected an RFC 9535 JSONPath expression (checkout/index.md,"
+      f" The `path` Field); {path!r} is not one: {error}"
+    ]
+  if (
+    root_member in _WRAPPER_ROOT_KEYS
+    and isinstance(response_body, dict)
+    and root_member not in response_body
+  ):
+    return [
+      f"{where}: expected a path relative to the root of the response"
+      f" (checkout/index.md, The `path` Field); {path!r} starts at"
+      f" {root_member!r}, which is not a member of the response but a name"
+      f" for the whole of it (its members: {sorted(response_body)})"
+    ]
+  return []
+
+
+def absolute_https_url_problems(
+  url: Any, *, where: str = "continue_url", local_http_ok: bool = False
+) -> list[str]:
+  """Return what stops a value being an absolute HTTPS URL.
+
+  "The `continue_url` MUST be an absolute HTTPS URL" (checkout/index.md,
+  Continue URL, Format): a string that parses as a URL, holds no blank
+  space or control character, has the scheme `https` and names a host.
+
+  Args:
+    url: The URL as the server returned it.
+    where: What carried it, for the messages.
+    local_http_ok: Let the scheme of an `http://` URL on a local address
+      pass. For a run against a server that is itself reached over plain
+      HTTP on this machine: it builds the URL from its own address, which
+      is the run's arrangement and not the server's choice. Everything else
+      stays a problem, an `http://` URL on any other host included.
+
+  """
+  if not isinstance(url, str) or not url:
+    return [f"{where}: expected an absolute HTTPS URL, got {url!r}"]
+  if any(char.isspace() or not char.isprintable() for char in url):
+    return [
+      f"{where}: expected an absolute HTTPS URL, which holds no blank space"
+      f" or control character; got {url!r}"
+    ]
+  try:
+    parts = urlsplit(url)
+    # Reading the port checks that it is a number.
+    host, _ = parts.hostname, parts.port
+  except ValueError as error:
+    return [
+      f"{where}: expected an absolute HTTPS URL; {url!r} is no URL ({error})"
+    ]
+  problems = []
+  if parts.scheme != "https" and not (local_http_ok and is_local_http_url(url)):
+    problems.append(
+      f"{where}: expected the scheme 'https', got {parts.scheme!r} in {url!r}"
+    )
+  if not host:
+    problems.append(
+      f"{where}: expected an absolute URL, one that names a host; got {url!r}"
+    )
+  return problems
+
+
 def placed_order(body: Any) -> dict[str, Any] | None:
   """Return the order a completed checkout carries, else None.
 
@@ -1352,6 +1750,205 @@ def refusal_problem(body: Any, operation: str, status: int = 200) -> str | None:
     f" {(body.get('ucp') or {}).get('status')!r}, id {body.get('id')!r});"
     f" the business reported:\n{describe_messages(error_messages(body))}"
   )
+
+
+# The scales a measure may have (common/types/unit.json).
+MAX_UNIT_SCALE = 15
+
+
+def _json_integer(value: Any) -> int | None:
+  """Return a JSON number that is an integer, else None.
+
+  JSON Schema counts a number with a zero fraction as an integer, so `5000`
+  and `5000.0` are both one. `true` is not a number.
+  """
+  if isinstance(value, bool):
+    return None
+  if isinstance(value, int):
+    return value
+  if isinstance(value, float) and value.is_integer():
+    return int(value)
+  return None
+
+
+def _unit_price_shape_problems(
+  unit_price: Any, *, where: str = "unit_price"
+) -> tuple[
+  list[str],
+  dict[str, dict[str, Any]],
+  dict[str, int],
+  dict[str, int],
+  int | None,
+]:
+  """Validate fields common to catalog and line-level `unit_price` objects."""
+  problems: list[str] = []
+  parts: dict[str, dict[str, Any]] = {}
+  for name in ("measure", "reference"):
+    part = unit_price.get(name)
+    if isinstance(part, dict):
+      parts[name] = part
+    else:
+      problems.append(f"{where}.{name}: expected an object, got {part!r}")
+
+  values: dict[str, int] = {}
+  scales: dict[str, int] = {}
+  for name, part in parts.items():
+    value = _json_integer(part.get("value"))
+    if value is not None and value >= 1:
+      values[name] = value
+    else:
+      problems.append(
+        f"{where}.{name}.value: expected a positive integer, got "
+        f"{part.get('value')!r} (CATALOG-0003)"
+      )
+    # `scale` is optional (default 0 when omitted) and non-nullable.
+    scale = 0 if "scale" not in part else _json_integer(part["scale"])
+    if scale is not None and 0 <= scale <= MAX_UNIT_SCALE:
+      scales[name] = scale
+    else:
+      problems.append(
+        f"{where}.{name}.scale: expected an integer from 0 to "
+        f"{MAX_UNIT_SCALE}, got {part.get('scale')!r}, so the comparator of "
+        "CATALOG-0008 is undefined"
+      )
+
+  if len(parts) == 2:
+    unit = parts["measure"].get("unit")
+    other = parts["reference"].get("unit")
+    if (
+      not (isinstance(unit, str) and unit.strip())
+      or not (isinstance(other, str) and other.strip())
+      or unit != other
+    ):
+      problems.append(
+        f"{where}: expected `measure.unit` and `reference.unit` to be "
+        f"identical, got {unit!r} and {other!r} (CATALOG-0005, CATALOG-0007)"
+      )
+
+  amount = _json_integer(unit_price.get("amount"))
+  if amount is None or amount < 0:
+    problems.append(
+      f"{where}.amount: expected a non-negative integer of minor units, got "
+      f"{unit_price.get('amount')!r} (CATALOG-0009)"
+    )
+    amount = None
+
+  return problems, parts, values, scales, amount
+
+
+def unit_price_problems(
+  unit_price: Any, price: Any, where: str = "unit_price"
+) -> list[str]:
+  """Say what in a `unit_price` breaks the catalog's unit-price rules.
+
+  catalog/index.md, Distinction from unit price, binds a `unit_price` to
+  the `price` beside it:
+
+  * CATALOG-0003: `measure.value` and `reference.value` are positive
+    integers.
+  * CATALOG-0004: `unit_price.currency` equals `price.currency`.
+  * CATALOG-0005: `measure.unit` and `reference.unit` are identical.
+  * CATALOG-0007: no cross-unit or currency conversion takes part; one
+    would show as a second currency, a second unit, or an amount the
+    formula doesn't give.
+  * CATALOG-0008: the comparator is `(price.amount / (measure.value x
+    10^-measure.scale)) x (reference.value x 10^-reference.scale)`.
+  * CATALOG-0009: that result, rounded once to minor units, is
+    `unit_price.amount`. The Business rounds by its own pricing rules, so
+    both the floor and the ceiling of the exact result are accepted.
+
+  Args:
+    unit_price: The `unit_price` of a catalog variant.
+    price: The `price` it is derived from: `{"amount", "currency"}`.
+    where: What the `unit_price` belongs to, for the messages.
+
+  Returns:
+    One sentence per problem, each with what was expected and what the
+    object holds; empty when the rules hold.
+
+  """
+  if not isinstance(unit_price, dict):
+    return [f"{where}: expected an object, got {unit_price!r}"]
+  if not isinstance(price, dict):
+    return [f"{where}: the `price` beside it is not an object: {price!r}"]
+
+  problems, parts, values, scales, amount = _unit_price_shape_problems(
+    unit_price, where=where
+  )
+
+  currency = unit_price.get("currency")
+  price_currency = price.get("currency")
+  if (
+    not (isinstance(currency, str) and currency.strip())
+    or not (isinstance(price_currency, str) and price_currency.strip())
+    or currency != price_currency
+  ):
+    problems.append(
+      f"{where}.currency: expected `price.currency` "
+      f"{price_currency!r}, got {currency!r} (CATALOG-0004, "
+      "CATALOG-0007)"
+    )
+
+  price_amount = _json_integer(price.get("amount"))
+  if price_amount is None or price_amount < 0:
+    problems.append(
+      f"{where}.amount: `price.amount` is {price.get('amount')!r}, not a "
+      "non-negative integer of minor units, so the comparator of CATALOG-0008 "
+      "is undefined"
+    )
+  elif amount is not None and len(values) == 2 and len(scales) == 2:
+    exact = (
+      Fraction(price_amount)
+      / Fraction(values["measure"], 10 ** scales["measure"])
+      * Fraction(values["reference"], 10 ** scales["reference"])
+    )
+    rounded = sorted({math.floor(exact), math.ceil(exact)})
+    if amount not in rounded:
+      try:
+        exact_text = f"{float(exact):.4f}"
+      except OverflowError:
+        exact_text = f"{exact.numerator}/{exact.denominator}"
+      problems.append(
+        f"{where}.amount: expected {' or '.join(map(str, rounded))} "
+        f"({exact_text} rounded once to minor units, from "
+        f"`price.amount` {price_amount}, measure {parts['measure']!r} and "
+        f"reference {parts['reference']!r}), got {amount} (CATALOG-0007, "
+        "CATALOG-0008, CATALOG-0009)"
+      )
+  return problems
+
+
+def line_unit_price_problems(
+  unit_price: Any,
+  *,
+  currency: str | None = None,
+  where: str = "item.unit_price",
+) -> list[str]:
+  """Validate required fields of a transactional line-level `unit_price`.
+
+  Checks `unit_price.json` required members (`amount`, `currency`, `measure`,
+  `reference`) and unit consistency without applying the catalog
+  display-comparator ratio formula against `item.price` (catch-weight line
+  estimates are derived from `unit_price`, not vice versa).
+  """
+  if not isinstance(unit_price, dict):
+    return [f"{where}: expected an object, got {unit_price!r}"]
+
+  problems, _, _, _, _ = _unit_price_shape_problems(unit_price, where=where)
+  got_currency = unit_price.get("currency")
+  if not (isinstance(got_currency, str) and got_currency.strip()):
+    problems.append(
+      f"{where}.currency: expected a non-blank currency string, got "
+      f"{got_currency!r}"
+    )
+  elif (
+    isinstance(currency, str) and currency.strip() and got_currency != currency
+  ):
+    problems.append(
+      f"{where}.currency: expected checkout currency {currency!r}, got "
+      f"{got_currency!r}"
+    )
+  return problems
 
 
 # Every shopping test needs the checkout capability; declaring it here makes
@@ -1641,6 +2238,30 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       self.skip_no_trigger(name)
     return value
 
+  def require_any_trigger(self, *names: str) -> tuple[str, Any]:
+    """Return the first of several triggers the fixtures declare, or skip.
+
+    For a situation more than one trigger can produce: a total is itemized
+    because of the item bought, or because of where the order ships. A
+    server declares whichever is how it works. The skip reads "no trigger
+    declared: <first> or <second>".
+
+    Args:
+      *names: Keys of `DynamicFixtureContext.TRIGGERS`, in the order to
+        look for them; any one gives the test what it needs.
+
+    Returns:
+      The first declared key and its value, as its getter reads it.
+
+    """
+    if not names:
+      raise ValueError("require_any_trigger requires at least one trigger name")
+    declared = {name: self.fixture_ctx.trigger(name) for name in names}
+    for name, value in declared.items():
+      if value is not None:
+        return name, value
+    self.skip_no_trigger(" or ".join(names))
+
   # The first release whose identity-linking page says a business MUST NOT
   # return stored user-specific state unless the request is
   # user-authenticated and authorized (common/identity-linking/index.md,
@@ -1762,6 +2383,17 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       ),
     )
 
+  def assert_no_problems(self, problems: list[str], about: str) -> None:
+    """Fail with every problem a `*_problems` helper found, one to a line.
+
+    Args:
+      problems: What the helper returned; an empty list passes.
+      about: What was checked, to head the failure message.
+
+    """
+    if problems:
+      self.fail(f"{about}:\n  " + "\n  ".join(problems))
+
   def create_checkout_payload(
     self,
     quantity=1,
@@ -1771,6 +2403,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     buyer: dict[str, Any] | None = None,
     include_fulfillment: bool = True,
     context: dict[str, Any] | None = None,
+    destination: dict[str, Any] | None = None,
   ) -> CheckoutCreateRequest:
     """Create a valid checkout creation payload.
 
@@ -1778,6 +2411,12 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     the payment handlers, and optionally a buyer, a shipping destination and
     a context. `currency` is accepted for compatibility and not sent; the
     business sets the checkout's currency.
+
+    The destination is the fixtures' default one unless `destination` gives
+    another, in response-schema field names. That one goes out as it is
+    declared, with no field defaulted or renamed: a test passes it because
+    of what the business does for that very address, such as the taxes it
+    itemizes there.
     """
     del currency  # Not a Create Checkout input; the business decides it.
     ctx = getattr(self, "fixture_ctx", None) or DynamicFixtureContext(
@@ -1809,7 +2448,19 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
     fulfillment = None
-    if include_fulfillment:
+    if include_fulfillment and destination is not None:
+      fulfillment = {
+        "methods": [
+          {
+            "type": "shipping",
+            "destinations": [
+              {**destination, "id": "dest_1", "type": "shipping_address"}
+            ],
+            "selected_destination_id": "dest_1",
+          }
+        ]
+      }
+    elif include_fulfillment:
       # A destination with the spec's field names (fulfillment.md,
       # Destinations). The business builds the method's groups and options
       # from it; ensure_fulfillment_ready then selects the first option it
@@ -2129,7 +2780,10 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
   def ensure_fulfillment_ready(
-    self, checkout_id: str, context: Any | None = None
+    self,
+    checkout_id: str,
+    context: Any | None = None,
+    destination: dict[str, Any] | None = None,
   ) -> Any:
     """Ensure a fulfillment option is selected for the checkout.
 
@@ -2141,6 +2795,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         `context` back, and without this the updates below would rebuild
         their bodies from a response that does not carry it and would
         silently rescind it.
+      destination: Optional destination address to send if the checkout has no
+        destinations yet (preserves a fixture-declared destination instead of
+        falling back to the default test address).
 
     """
     response = self.client.get(
@@ -2172,16 +2829,23 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     )
 
     if not has_destinations:
-      destination = self.fixture_ctx.get_test_destination()
-      address = {
-        "id": "dest_default",
-        "type": "shipping_address",
-        "street_address": destination["street_address"],
-        "address_locality": destination["address_locality"],
-        "address_region": destination["address_region"],
-        "postal_code": destination["postal_code"],
-        "address_country": destination["address_country"],
-      }
+      if destination is not None:
+        address = {
+          **destination,
+          "id": "dest_default",
+          "type": "shipping_address",
+        }
+      else:
+        default_dest = self.fixture_ctx.get_test_destination()
+        address = {
+          "id": "dest_default",
+          "type": "shipping_address",
+          "street_address": default_dest["street_address"],
+          "address_locality": default_dest["address_locality"],
+          "address_region": default_dest["address_region"],
+          "postal_code": default_dest["postal_code"],
+          "address_country": default_dest["address_country"],
+        }
       methods = (checkout_data.get("fulfillment") or {}).get("methods") or [{}]
       method = methods[0]
       method_payload = {
