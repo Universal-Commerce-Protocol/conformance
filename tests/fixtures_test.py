@@ -51,12 +51,14 @@ FLOWER_SHOP = json.loads(Path(DEFAULT_FIXTURE_CONFIG).read_text("utf-8"))
 
 UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
   {
+    "pickup_location_id",
     "action_item_sku",
     "catalog_product_with_options",
     "catalog_variant",
     "catalog_unit_price_item_sku",
     "unit_price_item_sku",
     "catalog_search_default_page_size",
+    "catalog_fulfills_to",
   }
 )
 
@@ -105,6 +107,7 @@ class TriggerTest(unittest.TestCase):
     merged = json.loads(json.dumps(FLOWER_SHOP))
     merged["test_fixtures"].update(
       {
+        "pickup_location_id": "loc_downtown",
         "action_item_sku": "warranty_registration_bouquet",
         "catalog_product_with_options": {
           "id": "prod_runner",
@@ -117,6 +120,11 @@ class TriggerTest(unittest.TestCase):
         "catalog_unit_price_item_sku": "cable_50m",
         "unit_price_item_sku": "apples_lb",
         "catalog_search_default_page_size": 10,
+        "catalog_fulfills_to": {
+          "item_id": "prod_runner_blue_10",
+          "fulfills_to": {"address_country": "US", "postal_code": "94105"},
+          "conflicting_location": "loc_other_region",
+        },
       }
     )
     context = DynamicFixtureContext(merged)
@@ -149,6 +157,7 @@ class TriggerTest(unittest.TestCase):
           "catalog_product_with_options": {"id": "prod_runner"},
           "catalog_variant": {"product_id": "prod_runner"},
           "catalog_search_default_page_size": 0,
+          "catalog_fulfills_to": {"item_id": "prod_runner"},
         }
       }
     )
@@ -160,6 +169,7 @@ class TriggerTest(unittest.TestCase):
       "catalog_product_with_options",
       "catalog_variant",
       "catalog_search_default_page_size",
+      "catalog_fulfills_to",
     ):
       with self.subTest(key=key):
         self.assertIsNone(context.trigger(key))
@@ -169,6 +179,7 @@ class TriggerTest(unittest.TestCase):
         "valid_discount_code_2",
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
+        "pickup_location_id",
         "action_item_sku",
         "catalog_unit_price_item_sku",
         "unit_price_item_sku",

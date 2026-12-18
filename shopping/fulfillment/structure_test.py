@@ -48,6 +48,8 @@ bind the client, not the server under test.
 """
 
 import re
+from typing import Any
+import uuid
 
 from absl.testing import absltest
 from framework.decorators import (
@@ -55,6 +57,11 @@ from framework.decorators import (
   spec_assert,
 )
 from shopping.base import ShoppingIntegrationTestBase
+from shopping.catalog.catalog_test import (
+  CatalogTestBase,
+  LOOKUP as _CATALOG_LOOKUP_CAPABILITY,
+  resolved_variant,
+)
 from ucp_sdk.models.schemas.shopping import checkout as checkout
 from ucp_sdk.models.schemas.shopping import checkout_create_request
 
@@ -65,7 +72,6 @@ except ImportError:
 from ucp_sdk.models.schemas import payment_handler
 from ucp_sdk.models.schemas.shopping.types import item_create_request
 from ucp_sdk.models.schemas.shopping.types import line_item_create_request
-import uuid
 
 _FULFILLMENT_CAPABILITY = "dev.ucp.shopping.fulfillment"
 
@@ -193,7 +199,51 @@ def _methods(response_json: dict) -> list[dict]:
   fulfillment = response_json.get("fulfillment") or {}
   if "methods" not in fulfillment and isinstance(fulfillment.get("root"), dict):
     fulfillment = fulfillment["root"]
-  return fulfillment.get("methods") or []
+  return [m for m in (fulfillment.get("methods") or []) if isinstance(m, dict)]
+
+
+def _option_total_amount(option: dict[str, Any]) -> Any:
+  """Return the `total` amount of an option, or None when absent."""
+  for entry in option.get("totals") or []:
+    if isinstance(entry, dict) and entry.get("type") == "total":
+      return entry.get("amount")
+  return None
+
+
+def _method_options_signature(
+  method: dict[str, Any],
+) -> list[tuple[Any, Any, Any]]:
+  """Return sorted `(id, title, total)` tuples across a method's groups."""
+  entries: list[tuple[Any, Any, Any]] = []
+  for group in method.get("groups") or []:
+    if not isinstance(group, dict):
+      continue
+    for opt in group.get("options") or []:
+      if isinstance(opt, dict):
+        entries.append(
+          (opt.get("id"), opt.get("title"), _option_total_amount(opt))
+        )
+  return sorted(entries, key=lambda item: (str(item[0]), str(item[1])))
+
+
+def _variant_fulfillment_scope(
+  products: Any, item_id: str
+) -> list[tuple[Any, Any, Any]]:
+  """Return `(type, location, availability)` tuples for a resolved variant."""
+  variant = resolved_variant(products, item_id)
+  if variant is None:
+    return []
+  fulfillment = variant.get("fulfillment")
+  if not isinstance(fulfillment, dict):
+    return []
+  methods = fulfillment.get("methods")
+  if not isinstance(methods, list):
+    return []
+  return [
+    (m.get("type"), m.get("location"), m.get("availability"))
+    for m in methods
+    if isinstance(m, dict)
+  ]
 
 
 @requires_capability(_FULFILLMENT_CAPABILITY)
@@ -205,6 +255,28 @@ class FulfillmentStructureTest(ShoppingIntegrationTestBase):
   - PUT /checkout-sessions/{id}
   """
 
+  def _shipping_fulfillment_payload(
+    self, line_item_ids: list[str]
+  ) -> dict[str, Any]:
+    """Build a shipping fulfillment payload selecting `dest_1`."""
+    dest = self.fixture_ctx.get_test_destination()
+    destination = {
+      "id": "dest_1",
+      "address_country": dest.get("address_country", dest.get("country", "US")),
+      "postal_code": dest.get("postal_code", "94105"),
+    }
+    return {
+      "methods": [
+        {
+          "type": "shipping",
+          "id": "method_1",
+          "line_item_ids": line_item_ids,
+          "destinations": [destination],
+          "selected_destination_id": "dest_1",
+        }
+      ]
+    }
+
   def _checkout_with_options(self) -> dict:
     """Create a checkout and drive it to a state that carries options.
 
@@ -214,26 +286,11 @@ class FulfillmentStructureTest(ShoppingIntegrationTestBase):
     """
     response_json = self.create_checkout_session(select_fulfillment=False)
     checkout_obj = checkout.Checkout(**response_json)
-
-    dest = self.fixture_ctx.get_test_destination()
-    destination = {
-      "id": "dest_1",
-      "address_country": dest.get("address_country", dest.get("country", "US")),
-      "postal_code": dest.get("postal_code", "94105"),
-    }
-    fulfillment_payload = {
-      "methods": [
-        {
-          "type": "shipping",
-          "id": "method_1",
-          "line_item_ids": [checkout_obj.line_items[0].id],
-          "destinations": [destination],
-          "selected_destination_id": "dest_1",
-        }
-      ]
-    }
     return self.update_checkout_session(
-      checkout_obj, fulfillment=fulfillment_payload
+      checkout_obj,
+      fulfillment=self._shipping_fulfillment_payload(
+        [checkout_obj.line_items[0].id]
+      ),
     )
 
   @spec_assert(
@@ -473,6 +530,194 @@ class FulfillmentStructureTest(ShoppingIntegrationTestBase):
         "a shipping_locations.domestic_destination the server returns "
         "fulfillment groups for"
       )
+
+  @spec_assert(
+    "REQ-SHOPPING-FULFILLMENT-0002",  # selected_destination_id over context
+  )
+  def test_selected_destination_id_takes_precedence_over_context_location(
+    self,
+  ) -> None:
+    """`selected_destination_id` takes precedence over `context.location`.
+
+    extensions/fulfillment.md (Location Context): once a Platform sets
+    `selected_destination_id` on a Checkout method, a Business MUST use the
+    referenced destination rather than `context.location` for that method's
+    fulfillment scope.
+    """
+    baseline_json = self._checkout_with_options()
+    baseline_methods = _methods(baseline_json)
+    baseline_method = next(
+      (
+        m
+        for m in baseline_methods
+        if m.get("selected_destination_id") == "dest_1"
+      ),
+      None,
+    )
+    if baseline_method is None or not _method_options_signature(
+      baseline_method
+    ):
+      self.skip_no_trigger(
+        "a shipping_locations.domestic_destination the server generates "
+        "fulfillment options for"
+      )
+
+    baseline_obj = checkout.Checkout(**baseline_json)
+    with_context_json = self.update_checkout_session(
+      baseline_obj,
+      fulfillment=self._shipping_fulfillment_payload(
+        [baseline_obj.line_items[0].id]
+      ),
+      context={"location": "loc_conflicting_override"},
+    )
+    context_methods = _methods(with_context_json)
+    self.assertTrue(
+      context_methods,
+      msg=f"No fulfillment methods with context.location: {with_context_json}",
+    )
+    context_method = next(
+      (m for m in context_methods if m.get("type") == "shipping"),
+      context_methods[0],
+    )
+    self.assertEqual(
+      context_method.get("selected_destination_id"),
+      "dest_1",
+      msg=(
+        "selected_destination_id on method was overridden by context.location "
+        "(FULFILLMENT-0002)"
+      ),
+    )
+    self.assertEqual(
+      _method_options_signature(context_method),
+      _method_options_signature(baseline_method),
+      msg=(
+        "Method fulfillment options changed when context.location was added "
+        "despite selected_destination_id being set on the method "
+        "(FULFILLMENT-0002)"
+      ),
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-FULFILLMENT-0035",  # pickup location ID accepted in checkout
+  )
+  def test_pickup_location_id_accepted_as_selected_destination_id(self) -> None:
+    """An advertised pickup `location` ID is accepted in Checkout.
+
+    extensions/fulfillment.md (Catalog Discovery, Methods): a Business that
+    advertises pickup at a `location` MUST accept that same ID as
+    `selected_destination_id` for that method in Checkout.
+    """
+    location_id = self.require_trigger("pickup_location_id")
+    response_json = self.create_checkout_session(select_fulfillment=False)
+    checkout_obj = checkout.Checkout(**response_json)
+
+    pickup_fulfillment = {
+      "methods": [
+        {
+          "id": "method_pickup_1",
+          "type": "pickup",
+          "line_item_ids": [checkout_obj.line_items[0].id],
+          "selected_destination_id": location_id,
+        }
+      ]
+    }
+    updated_json = self.update_checkout_session(
+      checkout_obj, fulfillment=pickup_fulfillment
+    )
+    methods = _methods(updated_json)
+    pickup_method = next(
+      (m for m in methods if m.get("type") == "pickup"),
+      None,
+    )
+    self.assertIsNotNone(
+      pickup_method,
+      msg=f"No pickup method returned in checkout response: {updated_json}",
+    )
+    self.assertEqual(
+      pickup_method.get("selected_destination_id"),
+      location_id,
+      msg=(
+        f"Business MUST accept advertised pickup location {location_id!r} as "
+        f"selected_destination_id (FULFILLMENT-0035); got "
+        f"{pickup_method.get('selected_destination_id')!r}"
+      ),
+    )
+    destinations = [
+      d
+      for d in (pickup_method.get("destinations") or [])
+      if isinstance(d, dict)
+    ]
+    self.assertTrue(
+      any(d.get("id") == location_id for d in destinations),
+      msg=(
+        f"Pickup method did not retain selected location {location_id!r} in "
+        f"destinations[] (FULFILLMENT-0035); got {destinations!r}"
+      ),
+    )
+
+
+@requires_capability(_CATALOG_LOOKUP_CAPABILITY)
+@requires_capability(_FULFILLMENT_CAPABILITY)
+class CatalogFulfillmentPrecedenceTest(CatalogTestBase):
+  """Catalog fulfillment scope precedence (`filters.fulfills_to` vs `context`).
+
+  Inherits from `CatalogTestBase` so catalog-only businesses that advertise
+  Lookup and Fulfillment can run this check without Checkout.
+  """
+
+  @spec_assert(
+    "REQ-SHOPPING-FULFILLMENT-0001",  # filters.fulfills_to overrides context
+  )
+  def test_catalog_fulfills_to_takes_precedence_over_context_location(
+    self,
+  ) -> None:
+    """Catalog `filters.fulfills_to` takes precedence over `context`.
+
+    extensions/fulfillment.md (Location Context): when Catalog
+    `filters.fulfills_to` is present, a Business MUST resolve the
+    fulfillment destination and method `availability` from it rather than
+    from `context`.
+    """
+    cfg = self.require_trigger("catalog_fulfills_to")
+    item_id = cfg["item_id"]
+    fulfills_to = cfg["fulfills_to"]
+    conflicting_location = cfg["conflicting_location"]
+
+    baseline_resp = self.post(
+      "/catalog/lookup",
+      {"ids": [item_id], "filters": {"fulfills_to": fulfills_to}},
+    )
+    self.assert_response_status(baseline_resp, 200)
+    baseline_scope = _variant_fulfillment_scope(
+      self.products_of(self.json_body(baseline_resp)), item_id
+    )
+    if not baseline_scope:
+      self.skip_no_trigger(
+        "catalog_fulfills_to naming an item whose /catalog/lookup variant "
+        f"returns fulfillment.methods for {item_id!r}"
+      )
+
+    combined_resp = self.post(
+      "/catalog/lookup",
+      {
+        "ids": [item_id],
+        "filters": {"fulfills_to": fulfills_to},
+        "context": {"location": conflicting_location},
+      },
+    )
+    self.assert_response_status(combined_resp, 200)
+    combined_scope = _variant_fulfillment_scope(
+      self.products_of(self.json_body(combined_resp)), item_id
+    )
+    self.assertEqual(
+      combined_scope,
+      baseline_scope,
+      msg=(
+        "Catalog variant fulfillment destination or availability differed "
+        "when context.location was passed alongside filters.fulfills_to "
+        "(FULFILLMENT-0001)"
+      ),
+    )
 
 
 if __name__ == "__main__":
