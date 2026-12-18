@@ -250,16 +250,18 @@ class StrictStore:
         show, so summing the entries alone would not notice.
       free_shipping_billed_via_subtotal: Keep the fulfillment entry at zero
         for a selected free option and add this to both the subtotal and the
-        grand total. The totals still add up, so only comparing the subtotal
-        with the one from before the selection catches it.
+        grand total. The totals still add up, so it is caught only by
+        comparing the subtotal with a baseline that is not read from the
+        totals themselves.
       free_option_last: Offer free shipping as an extra option after the
         priced ones instead of zeroing the cheapest, so the free option is
         not the first in the list. For a test that must show which option a
         suite test actually selects.
       surcharge_when_free_offered: Add this to the subtotal and the grand
         total in every response that offers a zero-cost option, not only
-        when one is selected. A baseline taken from any such response is
-        already inflated, so only the declared fixture price catches it.
+        when one is selected. The subtotal of any such response is already
+        inflated, so it is caught by a baseline that does not come from the
+        totals: the declared fixture price, or the line items.
 
     """
     self.needs_buyer = needs_buyer

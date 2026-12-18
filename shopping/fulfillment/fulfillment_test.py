@@ -1026,15 +1026,17 @@ class FulfillmentTest(ShoppingIntegrationTestBase):
     # the failure above, which is why they run after it.
     threshold = self.fixture_ctx.get_free_shipping_min_subtotal()
     if threshold is not None:
-      subtotal = next(
-        (
-          total.amount
-          for total in checkout_obj.totals
-          if total.type == "subtotal"
-        ),
-        None,
+      # From the line items, not from `totals`. `create_checkout_session`
+      # selects a fulfillment option, so a server that bills a free option
+      # through the subtotal has already inflated the `subtotal` entry here.
+      # Reading it would let that charge push the cart over the threshold
+      # and withdraw the pass, turning the `Subtotal mismatch` failure below
+      # into a skip. This is the same baseline the assertion at the end of
+      # this test uses.
+      subtotal = sum(
+        item.item.price * item.quantity for item in checkout_obj.line_items
       )
-      if subtotal is not None and subtotal >= threshold:
+      if subtotal >= threshold:
         self.skip_no_trigger(
           "free_shipping_min_subtotal above the price of"
           f" free_shipping_item_sku: this cart of {eligible_sku} comes to"

@@ -122,11 +122,13 @@ class ThresholdTestAttribution(unittest.TestCase):
     self.assertIn("free_shipping_min_subtotal above the price", detail)
 
   def test_a_subtotal_inflated_from_the_moment_the_option_is_offered(self):
-    """A baseline read from any response of this server is already wrong.
+    """A subtotal read from any response of this server is already wrong.
 
     The surcharge appears in every response that offers a zero-cost option,
-    so comparing one answer with another agrees with itself. Only the
-    declared fixture price is independent of the server.
+    so comparing one of its subtotals with another agrees with itself. This
+    test checks the threshold side, where the baseline is the declared
+    fixture price; the item side has no declared price and uses the line
+    items instead, which this surcharge leaves alone.
     """
     store = StrictStore(
       free_shipping_min_subtotal=10000,
@@ -173,7 +175,8 @@ class ThresholdTestAttribution(unittest.TestCase):
     """A charge hidden in the subtotal keeps the totals adding up.
 
     Reading the expected subtotal back from the same response would compare
-    it with itself and see nothing, so it comes from before the selection.
+    it with itself and see nothing, so it comes from the declared fixture
+    price instead.
     """
     store = StrictStore(
       free_shipping_min_subtotal=10000,
@@ -458,14 +461,61 @@ class ItemTestAttribution(unittest.TestCase):
   def test_a_free_option_billed_through_the_subtotal_fails(self):
     """A charge hidden in the subtotal keeps the totals adding up.
 
-    Reading the expected subtotal back from the same response would compare
-    it with itself and see nothing, so it comes from before the selection.
+    Reading the expected subtotal back from the totals would compare them
+    with themselves and see nothing, so it comes from the line items the
+    server echoed back instead.
     """
     store = StrictStore(
       free_shipping_item_ids=(TULIPS,),
       free_shipping_billed_via_subtotal=500,
     )
     test = _test(ITEM, store, free_shipping_item_sku=TULIPS)
+    self.assertIn("Subtotal mismatch", failure(getattr(test, ITEM)))
+
+  def test_a_subtotal_inflated_across_the_threshold_still_fails(self):
+    """The attribution control may not be read from the totals it checks.
+
+    `create_checkout_session` selects a fulfillment option, so the surcharge
+    this server adds whenever it offers a free one is already in the first
+    response. Reading the cart subtotal from those totals puts it on the
+    declared threshold and the order-value control withdraws the pass, so
+    the hidden charge goes unreported. The cart is below the threshold on
+    the server's own line items: 3000 minor units against 3500.
+    """
+    store = StrictStore(
+      free_shipping_item_ids=(TULIPS,),
+      item_prices={ROSES: 2000, TULIPS: 3000},
+      surcharge_when_free_offered=500,
+    )
+    test = _test(
+      ITEM,
+      store,
+      valid_item={"sku": ROSES, "expected_price": 20.0, "quantity": 1},
+      free_shipping_item_sku=TULIPS,
+      free_shipping_min_subtotal=35.0,
+    )
+    self.assertIn("Subtotal mismatch", failure(getattr(test, ITEM)))
+
+  def test_a_subtotal_billed_across_the_threshold_still_fails(self):
+    """The twin of the case above, for the other way to hide the charge.
+
+    `surcharge_when_free_offered` inflates the subtotal whenever a free
+    option is offered; this one inflates it once a free option is selected.
+    `create_checkout_session` selects one, so both reach the control, and
+    both must leave the failure below intact.
+    """
+    store = StrictStore(
+      free_shipping_item_ids=(TULIPS,),
+      item_prices={ROSES: 2000, TULIPS: 3000},
+      free_shipping_billed_via_subtotal=500,
+    )
+    test = _test(
+      ITEM,
+      store,
+      valid_item={"sku": ROSES, "expected_price": 20.0, "quantity": 1},
+      free_shipping_item_sku=TULIPS,
+      free_shipping_min_subtotal=35.0,
+    )
     self.assertIn("Subtotal mismatch", failure(getattr(test, ITEM)))
 
 

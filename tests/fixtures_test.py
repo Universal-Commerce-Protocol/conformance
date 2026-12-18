@@ -613,32 +613,46 @@ class FreeShippingFixtureIndependence(unittest.TestCase):
           " be attributed",
         )
 
-  def test_eligible_item_price_is_below_the_threshold(self):
-    """The item rule must be separable from the order-value rule too.
+  def test_no_declared_threshold_covers_a_single_item_order(self):
+    """Both ordered items must sit below the declared threshold.
 
-    The item test orders one eligible item. If that one unit already meets
-    the declared order-value threshold, the subtotal rule covers the cart and
-    the item test holds with no item rule configured at all.
+    Each free-shipping test orders one item: the threshold test orders
+    `valid_item` and the item test orders `free_shipping_item_sku`. A
+    declared threshold that one unit of either already meets puts the
+    order-value rule over that cart, and the test that orders it skips
+    instead of checking the rule it names. Both READMEs state the
+    requirement for both items, so this guard reads both.
+
+    `test_no_order_value_promotion_covers_a_single_item_order` checks the
+    same invariant against the thresholds in `promotions.csv`, the data the
+    server loads. This one checks the threshold the fixtures declare, which
+    the server never sees and which the suite does its own arithmetic
+    against.
     """
     fixtures = FLOWER_SHOP["test_fixtures"]
     threshold = round(fixtures["free_shipping_min_subtotal"] * 100)
-    sku = fixtures["free_shipping_item_sku"]
+    sku_by_key = {
+      "valid_item.sku": fixtures["valid_item"]["sku"],
+      "free_shipping_item_sku": fixtures["free_shipping_item_sku"],
+    }
     rows = {
       row["id"]: row
       for row in csv.DictReader(
         io.StringIO(self.PRODUCTS.read_text(encoding="utf-8"))
       )
     }
-    self.assertIn(sku, rows, f"{sku!r} is not a declared product")
-    price = int(rows[sku]["price"])
-    self.assertLess(
-      price,
-      threshold,
-      f"{sku!r} costs {price} minor units and the declared free-shipping"
-      f" threshold is {threshold}, so one unit already qualifies on order"
-      " value and the item test can no longer fail when the item rule is"
-      " removed",
-    )
+    for key, sku in sku_by_key.items():
+      with self.subTest(sku=key):
+        self.assertIn(sku, rows, f"{sku!r} is not a declared product")
+        price = int(rows[sku]["price"])
+        self.assertLess(
+          price,
+          threshold,
+          f"{key} is {sku!r}, which costs {price} minor units, and the"
+          f" declared free-shipping threshold is {threshold}, so one unit"
+          " already qualifies on order value and the test that orders it"
+          " skips instead of checking the rule it names",
+        )
 
 
 if __name__ == "__main__":
