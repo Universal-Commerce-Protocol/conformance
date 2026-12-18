@@ -134,7 +134,7 @@ Example `test_fixtures.json`:
       "email": "jane.doe@example.com"
     },
     "free_shipping_min_subtotal": 100.0,
-    "free_shipping_item_sku": "item_1",
+    "free_shipping_item_sku": "item_2",
     "dynamic_fulfillment": {
       "domestic": {
         "destination": {
@@ -178,8 +178,8 @@ Example `test_fixtures.json`:
 - **Fulfillment Configuration**:
   - `known_customer`: **Optional**. A buyer your server recognizes and stores addresses for, with the stored address contents (response-schema field names). Used by the stored-address injection, selection, and reuse tests; each skips if this is not configured. Address ids are read from your server's responses, so only the contents must match. Add `headers`, such as `{"Authorization": "Bearer <token>"}`, with the credentials that authenticate this buyer: the tests send them on every request they make for the buyer. A server that implements 2026-08-25 or later must not return a buyer's saved addresses to a request that is not user-authenticated, so against it these tests skip unless `headers` is declared; without `headers` they ask with the buyer's email alone.
   - `known_customer_without_address`: **Optional**. A buyer your server recognizes but has no stored addresses for. The corresponding test skips if not configured. It takes `headers` the same way.
-  - `free_shipping_min_subtotal`: **Optional**. Order subtotal (major units) at which your server offers a zero-cost fulfillment option. The threshold test skips if not configured.
-  - `free_shipping_item_sku`: **Optional**. An item SKU eligible for free shipping regardless of order value. The item test skips if not configured.
+  - `free_shipping_min_subtotal`: **Optional**. Order subtotal (major units) at which your server offers a zero-cost fulfillment option. The threshold test skips if not configured. Declare it above the price of `valid_item`, and above the price of `free_shipping_item_sku`: if a single unit of either already meets the threshold, the order-value rule covers that cart on its own and the corresponding test cannot tell the two rules apart. It skips rather than passing when it detects this.
+  - `free_shipping_item_sku`: **Optional**. An item SKU eligible for free shipping regardless of order value. The item test skips if not configured. It must differ from `valid_item.sku`: the threshold test orders `valid_item`, so an item rule covering that SKU makes its shipping free at any order value and the threshold test cannot tell whether the subtotal rule works. It skips rather than passing when it detects this.
   - `dynamic_fulfillment`: **Optional**. Destination/option pairs for the dynamic fulfillment test: each case declares a destination address (response-schema field names) and the option id your server returns for that destination. The test verifies that updating the fulfillment address to the domestic destination makes that destination's option available, and likewise for the international destination; it skips if not configured.
 - `shipping_locations`: Addresses used for fulfillment tests.
 
