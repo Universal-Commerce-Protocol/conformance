@@ -44,6 +44,14 @@ class AgentProfileServer:
   # request references).
   UNSUPPORTED_VERSION_PROFILE_PATH = "/profiles/agent-unsupported-version.json"
   UNSUPPORTED_VERSION = "2099-01-01"
+  # The same profile listing checkout only at a version no business
+  # implements, for the capabilities_incompatible check (overview/index.md,
+  # Request-Time Validation step 3).
+  UNSUPPORTED_CHECKOUT_PROFILE_PATH = (
+    "/profiles/agent-unsupported-checkout.json"
+  )
+  UNSUPPORTED_CHECKOUT_VERSION = "2000-01-01"
+  CHECKOUT_CAPABILITY = "dev.ucp.shopping.checkout"
 
   def __init__(
     self,
@@ -111,6 +119,19 @@ class AgentProfileServer:
     )
     return json.loads(content)
 
+  def render_unsupported_checkout_profile(self) -> dict[str, Any]:
+    """Return the profile with checkout only at an unsupported version.
+
+    Well formed only under 2026-04-08 Independent Component Versioning. From
+    2026-08-25 (Component Versioning and Release Snapshots) every dev.ucp.*
+    entry MUST carry the profile's ucp.version, so the test using this
+    profile stops at 2026-08-25 (`skip_if_server_implements`).
+    """
+    profile = self.render_profile()
+    for entry in profile["ucp"]["capabilities"][self.CHECKOUT_CAPABILITY]:
+      entry["version"] = self.UNSUPPORTED_CHECKOUT_VERSION
+    return profile
+
   def _setup_routes(self) -> None:
     async def _respond_profile() -> JSONResponse:
       return JSONResponse(content=self.render_profile())
@@ -120,12 +141,18 @@ class AgentProfileServer:
         content=self.render_profile(version=self.UNSUPPORTED_VERSION)
       )
 
+    async def _respond_unsupported_checkout_profile() -> JSONResponse:
+      return JSONResponse(content=self.render_unsupported_checkout_profile())
+
     self.app.get(self.PROFILE_PATH, response_model=None)(_respond_profile)
     self.app.get(self.LEGACY_PROFILE_PATH, response_model=None)(
       _respond_profile
     )
     self.app.get(self.UNSUPPORTED_VERSION_PROFILE_PATH, response_model=None)(
       _respond_unsupported_version_profile
+    )
+    self.app.get(self.UNSUPPORTED_CHECKOUT_PROFILE_PATH, response_model=None)(
+      _respond_unsupported_checkout_profile
     )
 
     @self.app.get("/healthz")
