@@ -297,6 +297,43 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     for update in updates:
       self._assert_full_order_entity(update["payload"], checkout_id, order_id)
 
+  @spec_assert(
+    partly(
+      "REQ-SHOPPING-ORDER-0001",  # MUST include every line item that existed
+      "across the update the fixtures declare (a shipment on the sample "
+      "server); no edit or exchange that replaces a line is driven",
+    ),
+  )
+  def test_update_keeps_every_line_item(self) -> None:
+    """An order update drops none of the order's line items.
+
+    Given a completed order and its line items as Get Order returns them,
+    When the business updates the order with the request the fixtures
+    declare,
+    Then every update delivery, and Get Order afterwards, still carries each
+    of those line items by id.
+    """
+    _, order_id, _ = self._place_order()
+    before, updates = self.trigger_order_update(
+      order_id, lambda: self._events_for(order_id)
+    )
+    ids = [li.get("id") for li in before.get("line_items") or []]
+    self.assertTrue(ids, "Get Order returned the order with no line_items")
+    self.assertTrue(all(ids), "Get Order returned a line item with no id")
+    after = self.get_order(order_id)
+    views = [("Get Order after the update", after)] + [
+      (f"update delivery {i + 1}", u["payload"]) for i, u in enumerate(updates)
+    ]
+    for where, view in views:
+      kept = {li.get("id") for li in view.get("line_items") or []}
+      lost = [i for i in ids if i not in kept]
+      self.assertFalse(
+        lost,
+        f"{where} dropped line items {lost} the order had before the update "
+        "(order/index.md Key Concepts: line items MUST include all that ever "
+        "existed on the order)",
+      )
+
   # ── order.md "Webhook Signature Verification" ───────────────────────────
   def _signed_event(self) -> dict[str, Any]:
     """Place an order and return its delivery, failing if it is unsigned.
