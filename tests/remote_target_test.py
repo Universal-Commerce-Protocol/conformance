@@ -48,17 +48,28 @@ from ucp_sdk.models.schemas.ucp import PlatformSchema
 
 
 def run_main(
-  *argv: str, names: tuple[str, ...] = (), dry_run: bool = True
+  *argv: str,
+  names: tuple[str, ...] = (),
+  dry_run: bool = True,
+  default_input: str | None = None,
+  probes: tuple[type[unittest.TestCase], ...] = (),
 ) -> dict:
-  """Run the runner on one trivial test with the discovery fetch failing.
+  """Run the runner with the discovery fetch failing.
 
-  A dry run lists the test and returns before contacting the server; a real
-  run fetches the discovery profile first. Flags and environment variables
-  are restored afterwards.
+  By default it runs one trivial test. A dry run lists the test and returns
+  before contacting the server; a real run fetches the discovery profile
+  first. The test falls back to `default_input` as a vertical's tests do.
+  Flags and environment variables are restored afterwards.
+
+  With `probes`, the runner loads and filters those test classes itself, as
+  the specifier `probes` (pass `--suite=probes`), instead of being handed
+  the one trivial test. Any other specifier is loaded as usual.
 
   Returns:
     The exit code, the output, the mock that stood in for the discovery
-    fetch, and what the tests would read for each of the named flags.
+    fetch, what the tests would read for each of the named flags and the
+    mock that wraps the loading of each specifier (`load`, called only with
+    `probes`).
 
   """
 
@@ -69,23 +80,74 @@ def run_main(
     as a test of its own.
     """
 
+    default_conformance_input = default_input
+
     def test_nothing(self):
       """Pass."""
+
+  real_load_specifier = runner._load_specifier
+
+  def load_specifier(loader, spec):
+    if spec == "probes":
+      return unittest.TestSuite(
+        loader.loadTestsFromTestCase(probe) for probe in probes
+      )
+    return real_load_specifier(loader, spec)
 
   out = io.StringIO()
   fetch = mock.Mock(side_effect=OSError("offline"))
   suite = unittest.TestSuite([Probe("test_nothing")])
+  load = mock.Mock(side_effect=load_specifier)
+  loading = (
+    mock.patch.object(runner, "_load_specifier", load)
+    if probes
+    else mock.patch.object(runner, "_load_tests", return_value=(suite, []))
+  )
   with (
     flagsaver.flagsaver(),
     mock.patch.dict(os.environ),
     mock.patch.object(runner, "fetch_server_profile", fetch),
-    mock.patch.object(runner, "_load_tests", return_value=(suite, [])),
+    loading,
     contextlib.redirect_stdout(out),
     contextlib.redirect_stderr(out),
   ):
     code = runner.main([*(["--dry-run"] if dry_run else []), *argv])
     seen = {name: flag_value(name) for name in names}
-  return {"code": code, "output": out.getvalue(), "fetch": fetch, **seen}
+  return {
+    "code": code,
+    "output": out.getvalue(),
+    "fetch": fetch,
+    "load": load,
+    **seen,
+  }
+
+
+def mixed_probes() -> tuple[type[unittest.TestCase], ...]:
+  """Return a test without a bundled input and one with it.
+
+  They stand for the core tests and the shopping tests. Defined in a
+  function, not at module level, so that pytest does not collect them.
+  """
+
+  class CoreProbe(unittest.TestCase):
+    """A test with no bundled input, as the core tests are."""
+
+    default_conformance_input = None
+
+    def test_runs(self):
+      """Pass."""
+
+  class ShopProbe(unittest.TestCase):
+    """A test with a bundled input, as the shopping tests have."""
+
+    default_conformance_input = (
+      f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json"
+    )
+
+    def test_runs(self):
+      """Pass."""
+
+  return CoreProbe, ShopProbe
 
 
 class DiscoveryUrlTest(unittest.TestCase):
@@ -658,6 +720,110 @@ class FixturePathsTest(unittest.TestCase):
     self.assertEqual(run["code"], 0, run["output"])
     self.assertEqual(run["fixture_config"], fixture)
     self.assertEqual(run["test_data_dir"], DEFAULT_SHOPPING_FIXTURES)
+
+  def test_runner_gives_every_test_the_default_input(self):
+    """Test that without --conformance_input every test reads the bundled one.
+
+    The shopping tests fall back to it themselves; the core tests do not,
+    and used to read no input at all.
+    """
+    default = f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json"
+    with no_fixture_options():
+      run = run_main(names=("conformance_input",), default_input=default)
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], default)
+
+  def test_runner_gives_a_core_run_no_input(self):
+    """Test that a run without a vertical's tests reads no bundled input.
+
+    --suite=core is for servers without the shopping vertical, so it must
+    not require the flower shop's capabilities.
+    """
+    with no_fixture_options():
+      run = run_main(names=("conformance_input",))
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertIsNone(run["conformance_input"])
+
+  def test_runner_filter_keeps_the_default_of_the_whole_suite(self):
+    """Test that -k does not change the input a run reads.
+
+    The default comes from the tests --suite selects, not from the ones
+    --filter keeps. Here -k keeps only the test that has no bundled input,
+    and the run still reads the one the other test in the suite has.
+    """
+    probes = mixed_probes()
+    with no_fixture_options():
+      whole = run_main(
+        "--suite=probes", names=("conformance_input",), probes=probes
+      )
+      kept = run_main(
+        "--suite=probes",
+        "-k",
+        "CoreProbe",
+        names=("conformance_input",),
+        probes=probes,
+      )
+    self.assertEqual(whole["code"], 0, whole["output"])
+    self.assertEqual(kept["code"], 0, kept["output"])
+    # -k kept only the test without a bundled input.
+    self.assertIn("CoreProbe.test_runs", kept["output"])
+    self.assertNotIn("ShopProbe", kept["output"])
+    # The input is the one the whole suite has, with or without -k.
+    self.assertEqual(
+      whole["conformance_input"],
+      f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+    )
+    self.assertEqual(kept["conformance_input"], whole["conformance_input"])
+
+  def test_runner_loads_each_specifier_once_with_a_filter(self):
+    """Test that -k filters the loaded suite instead of loading it again.
+
+    A second load would also log every specifier that does not resolve a
+    second time.
+    """
+    with no_fixture_options(), self.assertLogs(level="ERROR") as logs:
+      run = run_main(
+        "--suite=probes,no_such_module",
+        "-k",
+        "CoreProbe",
+        probes=mixed_probes(),
+      )
+    self.assertEqual(run["code"], 1, run["output"])
+    self.assertIn(
+      "could not load test specifier(s): no_such_module", run["output"]
+    )
+    self.assertEqual(
+      sorted(call.args[1] for call in run["load"].call_args_list),
+      ["no_such_module", "probes"],
+    )
+    self.assertEqual(
+      [record.getMessage() for record in logs.records],
+      ["Unknown test specifier: no_such_module"],
+    )
+
+  def test_runner_keeps_a_given_input(self):
+    """Test that a --conformance_input given on the command line wins."""
+    given = f"{DEFAULT_SHOPPING_FIXTURES}/test_fixtures.json"
+    with no_fixture_options():
+      run = run_main(
+        f"--conformance_input={given}",
+        names=("conformance_input",),
+        default_input=f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+      )
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], given)
+
+  def test_runner_keeps_an_input_from_the_environment(self):
+    """Test that FLAGS_conformance_input wins over the bundled input."""
+    given = f"{DEFAULT_SHOPPING_FIXTURES}/test_fixtures.json"
+    with no_fixture_options():
+      os.environ["FLAGS_conformance_input"] = given  # noqa: SIM112
+      run = run_main(
+        names=("conformance_input",),
+        default_input=f"{DEFAULT_SHOPPING_FIXTURES}/conformance_input.json",
+      )
+    self.assertEqual(run["code"], 0, run["output"])
+    self.assertEqual(run["conformance_input"], given)
 
   def test_runner_stops_on_missing_paths(self):
     """Test that paths that name nothing stop the run before it starts."""

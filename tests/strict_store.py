@@ -201,8 +201,9 @@ class StrictStore:
       order_update: What `POST /admin/orders/{id}/update` does to an order.
         None: the store has no such route (404). "ship": a `shipped`
         fulfillment event is added. "refund": an adjustment is added, and
-        nothing ships. "nothing": the request is accepted and the order
-        stays as it was.
+        nothing ships. "exchange": each line item is replaced by one with a
+        new id, and the old one is dropped. "nothing": the request is
+        accepted and the order stays as it was.
       update_secret: The `X-Admin-Secret` the route takes. None for a
         store that takes any caller.
       update_refusal: The status it answers without that secret: 403, 401,
@@ -346,6 +347,10 @@ class StrictStore:
           "totals": [{"type": "total", "amount": -100}],
         }
       ]
+    elif self.order_update == "exchange":
+      changed = "line_items"
+      for li in order["line_items"]:
+        li["id"] = self._new_id("li")
     if self.update_delivery in ("delta", "delta_then_full") and changed:
       self._deliver({"id": order_id, changed: order[changed]})
     if self.update_delivery in ("full", "delta_then_full"):
