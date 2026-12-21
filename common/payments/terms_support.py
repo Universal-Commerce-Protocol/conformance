@@ -25,6 +25,10 @@ from fastapi.responses import JSONResponse
 from framework.agent_profile_server import AgentProfileServer
 
 PT_CAPABILITY = "dev.ucp.common.payment.terms"
+DEFAULT_SHOPPING_TERMS_EXTENDS: tuple[str, ...] = (
+  "dev.ucp.shopping.checkout",
+  "dev.ucp.shopping.order",
+)
 
 
 def terms_release(ucp_version: str) -> dict[str, str] | None:
@@ -53,9 +57,16 @@ class TermsAgentProfileServer(AgentProfileServer):
   A Business that supports the extension applies the selected term to every
   later total, so advertising it in the default profile would change what
   every other suite negotiates.
+
+  By default the route extends shopping checkout and order. Non-shopping
+  suites (such as lodging) can subclass and override ``TERMS_PROFILE_PATH``
+  and ``TERMS_EXTENDS``, paired with a domain ``profile_template_path``
+  (or ``profile_dict``) that declares their parent capability, to negotiate
+  Payment Terms without injecting shopping capabilities into the profile.
   """
 
-  TERMS_PROFILE_PATH = "/profiles/shopping-agent-terms.json"
+  TERMS_PROFILE_PATH: str = "/profiles/shopping-agent-terms.json"
+  TERMS_EXTENDS: tuple[str, ...] = DEFAULT_SHOPPING_TERMS_EXTENDS
 
   def _setup_routes(self) -> None:
     super()._setup_routes()
@@ -76,25 +87,23 @@ class TermsAgentProfileServer(AgentProfileServer):
       if terms is None:
         return JSONResponse(content=content_dict)
       capabilities = content_dict["ucp"].setdefault("capabilities", {})
-      # Terms extends checkout and order (terms.md "Discovery"), and the
-      # intersection algorithm prunes an extension whose parent is absent
-      # (core-concepts.md "Extensions"), so checkout is declared with the path
-      # this release uses.
-      capabilities["dev.ucp.shopping.checkout"] = [
-        {
-          "name": "dev.ucp.shopping.checkout",
-          "version": self.ucp_version,
-          "spec": terms["checkout_spec"],
-          "schema": terms["checkout_schema"],
-        }
-      ]
+      if "dev.ucp.shopping.checkout" in self.TERMS_EXTENDS:
+        # Terms extends checkout and order (terms.md "Discovery"), and the
+        # intersection algorithm prunes an extension whose parent is absent
+        # (core-concepts.md "Extensions"), so checkout is declared with the
+        # path this release uses.
+        capabilities["dev.ucp.shopping.checkout"] = [
+          {
+            "name": "dev.ucp.shopping.checkout",
+            "version": self.ucp_version,
+            "spec": terms["checkout_spec"],
+            "schema": terms["checkout_schema"],
+          }
+        ]
       capabilities[PT_CAPABILITY] = [
         {
           "version": self.ucp_version,
-          "extends": [
-            "dev.ucp.shopping.checkout",
-            "dev.ucp.shopping.order",
-          ],
+          "extends": list(self.TERMS_EXTENDS),
           "spec": terms["spec"],
           "schema": terms["schema"],
         }
