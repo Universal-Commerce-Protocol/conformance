@@ -22,21 +22,8 @@ from framework.decorators import (
   no_rule,
   requires_capability,
 )
+from framework.sdk_models import Checkout, discounts_model
 from shopping.base import ShoppingIntegrationTestBase, discount_amounts
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-from ucp_sdk.models.schemas.shopping import discount as discount
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 # Neither discount.md nor total.json defines how a percentage discount becomes
@@ -122,7 +109,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
     )
 
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     # Apply Discount. The shared payload helper carries the checkout over and
@@ -139,17 +126,13 @@ class DiscountTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(response, 200)
 
-    discounted_checkout = checkout.Checkout(**response.json())
+    discounted_checkout = Checkout(**response.json())
 
     self.assert_totals_consistent(
       discounted_checkout, expected_price, expected_discount=expected_discount
     )
 
-    # Parse discounts from extra fields
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      discount.DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
 
     self.assertTrue(
       discounts_obj and discounts_obj.applied,
@@ -188,14 +171,14 @@ class DiscountTest(ShoppingIntegrationTestBase):
     )
 
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
 
     # Apply both discounts using helper
     response_json = self.update_checkout_session(
       checkout_obj, discounts={"codes": [valid_code_1, valid_code_2]}
     )
 
-    discounted_checkout = checkout.Checkout(**response_json)
+    discounted_checkout = Checkout(**response_json)
 
     self.assert_totals_consistent(
       discounted_checkout, expected_price, expected_discount=expected_discount
@@ -204,10 +187,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
     # Verify both submitted codes are present in the applied list. The applied
     # list also carries any automatic discounts (discount.md: applied contains
     # code-based + automatic), so assert membership rather than an exact count.
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      discount.DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
     self.assertTrue(discounts_obj and discounts_obj.applied)
     applied_codes = [d.code for d in discounts_obj.applied]
     self.assertIn(valid_code_1, applied_codes)
@@ -233,14 +213,14 @@ class DiscountTest(ShoppingIntegrationTestBase):
     )
 
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
 
     # Apply one valid and one invalid discount using helper
     response_json = self.update_checkout_session(
       checkout_obj, discounts={"codes": [valid_code, "INVALID_CODE"]}
     )
 
-    discounted_checkout = checkout.Checkout(**response_json)
+    discounted_checkout = Checkout(**response_json)
 
     self.assert_totals_consistent(
       discounted_checkout, expected_price, expected_discount=expected_discount
@@ -249,10 +229,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
     # Verify the valid code is present in the applied list. The applied list
     # also carries any automatic discounts, so assert membership rather than an
     # exact count or a fixed position (automatic discounts have no code).
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      discount.DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
     self.assertTrue(discounts_obj and discounts_obj.applied)
     applied_codes = [d.code for d in discounts_obj.applied]
     self.assertIn(valid_code, applied_codes)
@@ -276,24 +253,20 @@ class DiscountTest(ShoppingIntegrationTestBase):
     expected_discount = self.fixture_ctx.get_expected_fixed_discount_reduction()
 
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
 
     # Apply Fixed-amount Discount
     response_json = self.update_checkout_session(
       checkout_obj, discounts={"codes": [fixed_code]}
     )
 
-    discounted_checkout = checkout.Checkout(**response_json)
+    discounted_checkout = Checkout(**response_json)
 
     self.assert_totals_consistent(
       discounted_checkout, expected_price, expected_discount=expected_discount
     )
 
-    # Parse discounts from extra fields
-    discounts_data = getattr(discounted_checkout, "discounts", {})
-    discounts_obj = (
-      discount.DiscountsObject(**discounts_data) if discounts_data else None
-    )
+    discounts_obj = discounts_model(discounted_checkout)
 
     self.assertTrue(
       discounts_obj and discounts_obj.applied,
@@ -314,7 +287,7 @@ class DiscountTest(ShoppingIntegrationTestBase):
   def test_unknown_discount_code(self):
     """Test that unknown discount codes are ignored."""
     response_json = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
 
     resp_json = self.update_checkout_session(
       checkout_obj, discounts={"codes": ["INVALID_CODE_123"]}

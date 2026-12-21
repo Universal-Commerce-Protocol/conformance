@@ -115,3 +115,39 @@ jobs:
             --conformance_input=shopping/fixtures/flower_shop/conformance_input.json \
             --suite=all \
             -v
+
+  unit-tests-sdk-20260825:
+    # The framework unit tests on ucp-sdk 20260825.0.0 (spec 2026-08-25, one
+    # flat model namespace). framework/sdk_models.py reads both layouts; the
+    # `test` job covers the pinned 0.4.6. The unit tests need no server, so
+    # this job runs no live suite.
+    name: Run framework unit tests (ucp-sdk 20260825.0.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out conformance repo
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          prune-cache: false
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      # --with installs the SDK in a layer that takes precedence over the
+      # pinned one; --no-sources skips the ../python-sdk checkout. With no
+      # lockfile, the other dependencies resolve to their newest allowed
+      # versions, so a failure here can also come from a dependency release.
+      # The tests would also pass on the pinned SDK, so check that
+      # 20260825.0.0 is the one that loads.
+      - name: Check the loaded ucp-sdk version
+        run: >-
+          uv run --no-sources --with "ucp-sdk==20260825.0.0"
+          python -c "import importlib.metadata as m;
+          v = m.version('ucp-sdk'); print('ucp-sdk', v);
+          assert v == '20260825.0.0', v"
+
+      - name: Run framework unit tests
+        run: uv run --no-sources --with "ucp-sdk==20260825.0.0" pytest tests

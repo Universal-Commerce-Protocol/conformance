@@ -132,9 +132,7 @@ class IdempotencyFixtureTest(unittest.TestCase):
       httpx.Client(transport=httpx.MockTransport(handler)) as client,
       patch.object(case, "client", client, create=True),
       patch.object(case, "create_checkout_session", return_value={}),
-      patch.object(
-        idempotency_test.checkout, "Checkout", return_value=checkout_obj
-      ),
+      patch.object(idempotency_test, "Checkout", return_value=checkout_obj),
       patch.object(
         case,
         "checkout_update_payload",

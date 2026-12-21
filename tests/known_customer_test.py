@@ -358,7 +358,10 @@ class StoredStateWithoutCredentialsTest(unittest.TestCase):
             {
               "id": "method_1",
               "type": "shipping",
-              "destinations": [ADDRESSES[0]],
+              "line_item_ids": [li["id"] for li in body["line_items"]],
+              "destinations": [
+                {"id": "addr_1", "type": "shipping_address", **ADDRESSES[0]}
+              ],
             }
           ]
         }

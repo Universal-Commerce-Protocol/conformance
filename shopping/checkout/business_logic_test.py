@@ -21,22 +21,12 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
+from framework.sdk_models import (
+  Checkout,
+  ItemUpdateRequest,
+  LineItemUpdateRequest,
+)
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-from ucp_sdk.models.schemas.shopping.types import item_update_request
-from ucp_sdk.models.schemas.shopping.types import line_item_update_request
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 # The release (ucp#451) that made buyer consent a map of reverse-DNS purposes,
 # each confirmed with `granted` and `source`. Earlier releases send booleans.
@@ -75,7 +65,7 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     # Create checkout (client cannot send title/price per schema). The server
     # should use the authoritative price from its DB (which matches our config).
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
 
     # Verify Line Item Calculations
     line_item = checkout_obj.line_items[0]
@@ -112,16 +102,16 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     2 * price.
     """
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     expected_price = self.fixture_ctx.get_test_price()
 
     # Update quantity to 2.
-    item_update = item_update_request.ItemUpdateRequest(
+    item_update = ItemUpdateRequest(
       id=checkout_obj.line_items[0].item.id,
     )
-    line_item_update = line_item_update_request.LineItemUpdateRequest(
+    line_item_update = LineItemUpdateRequest(
       id=checkout_obj.line_items[0].id,
       item=item_update,
       quantity=2,
@@ -137,7 +127,7 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(response, 200)
 
-    updated_checkout = checkout.Checkout(**response.json())
+    updated_checkout = Checkout(**response.json())
     expected_total = expected_price * 2
     self.assert_totals_consistent(updated_checkout, expected_total)
 
@@ -197,7 +187,7 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
     self.assert_response_status(response, [200, 201])
-    checkout_id = checkout.Checkout(**response.json()).id
+    checkout_id = Checkout(**response.json()).id
 
     response = self.client.get(
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
@@ -205,7 +195,7 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(response, 200)
 
-    checkout_obj = checkout.Checkout(**response.json())
+    checkout_obj = Checkout(**response.json())
     self.assertTrue(checkout_obj.buyer, "Buyer info missing")
 
     # buyer is types.buyer.Buyer, consent is in extra fields
@@ -395,7 +385,7 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
     details.
     """
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     checkout_id = checkout_obj.id
 
     # Update with buyer info. The shared payload helper carries the rest of
@@ -422,7 +412,7 @@ class BusinessLogicTest(ShoppingIntegrationTestBase):
       self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
       headers=self.get_headers(),
     )
-    checkout_obj = checkout.Checkout(**response.json())
+    checkout_obj = Checkout(**response.json())
     self.assertTrue(checkout_obj.buyer, "Buyer info missing")
     self.assertEqual(
       checkout_obj.buyer.email, "test@example.com", "Email mismatch"
