@@ -187,6 +187,7 @@ class CartTest(ShoppingIntegrationTestBase):
   """
 
   # ── cart.md, Cart-to-Checkout Conversion ────────────────────────────────
+  @requires_capability(_CHECKOUT)
   @spec_assert(
     partly(
       "REQ-SHOPPING-CART-0003",  # the business MUST use the cart contents
@@ -231,6 +232,7 @@ class CartTest(ShoppingIntegrationTestBase):
       f"fields in the checkout payload); the payload asked for {conflicting}",
     )
 
+  @requires_capability(_CHECKOUT)
   @spec_assert(
     partly(
       "REQ-SHOPPING-CART-0003",  # the business MUST use the cart contents
@@ -287,6 +289,7 @@ class CartTest(ShoppingIntegrationTestBase):
         f"payload fields are ignored); got {checkout_buyer!r}",
       )
 
+  @requires_capability(_CHECKOUT)
   @spec_assert(
     "REQ-SHOPPING-CART-0005",  # MUST return the existing incomplete checkout
   )

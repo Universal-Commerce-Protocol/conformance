@@ -15,17 +15,33 @@
 """Unit tests for the cart capability helpers and suite tests."""
 
 import copy
+import io
 import json
 from typing import Any
 import unittest
+from unittest import mock
 
 from absl.testing import flagsaver
+from framework.base_test import BaseIntegrationTest
 from framework.discovery import UcpProfile
-from framework.outcomes import CAPABILITY, NO_TRIGGER, NOT_EXERCISED
+from framework.outcomes import (
+  CAPABILITY,
+  NO_TRIGGER,
+  NOT_EXERCISED,
+  SKIPPED,
+  RecordingResult,
+)
 import httpx
 from shopping import base
 from shopping.cart import cart_test
 from tests.strict_store import ENDPOINT, ORIGIN, failure, skipped
+
+
+_CONVERSION_TESTS = (
+  "test_conversion_uses_cart_contents_over_payload",
+  "test_conversion_uses_cart_buyer_over_payload",
+  "test_second_conversion_returns_the_existing_checkout",
+)
 
 
 def _profile(
@@ -33,15 +49,17 @@ def _profile(
   version: str = "2026-08-25",
   discount_extends: list[str] | None = None,
   embedded: bool = False,
+  checkout: bool = True,
 ) -> UcpProfile:
   """Build a discovery profile for cart suite unit tests."""
   services = [{"version": version, "transport": "rest"}]
   if embedded:
     services.append({"version": version, "transport": "embedded"})
   capabilities: dict[str, list[dict[str, Any]]] = {
-    "dev.ucp.shopping.checkout": [{"version": version}],
     "dev.ucp.shopping.cart": [{"version": version}],
   }
+  if checkout:
+    capabilities["dev.ucp.shopping.checkout"] = [{"version": version}]
   if discount_extends is not None:
     capabilities["dev.ucp.shopping.discount"] = [
       {"version": version, "extends": discount_extends}
@@ -953,6 +971,43 @@ class CartSuiteTestsTest(unittest.TestCase):
       missing_delegate.test_embedded_cart_response_includes_config_delegate
     )
     self.assertIn("CART-0030", message)
+
+
+class CartOnlyBusinessSkipTest(unittest.TestCase):
+  """Cart-to-checkout conversion needs checkout as well as cart."""
+
+  def test_conversion_tests_require_checkout_capability(self) -> None:
+    """Each conversion method declares checkout as well as cart."""
+    class_caps = cart_test.CartTest._required_capabilities
+    self.assertIn(("dev.ucp.shopping.cart", None), class_caps)
+    self.assertIn(("dev.ucp.shopping.checkout", None), class_caps)
+    for name in _CONVERSION_TESTS:
+      with self.subTest(method=name):
+        method = getattr(cart_test.CartTest, name)
+        required = getattr(method, "_required_capabilities", set())
+        self.assertIn(("dev.ucp.shopping.checkout", None), required)
+
+  def test_cart_only_business_skips_conversion_tests(self) -> None:
+    """A Business that advertises Cart and not Checkout skips conversion."""
+    profile = _profile(checkout=False)
+    for name in _CONVERSION_TESTS:
+      with self.subTest(method=name):
+        suite = unittest.TestSuite([cart_test.CartTest(name)])
+        with (
+          flagsaver.flagsaver(server_url="http://127.0.0.1:9"),
+          mock.patch.dict("os.environ", {"SERVER_URL": ""}),
+          mock.patch.object(BaseIntegrationTest, "server_profile", profile),
+          mock.patch.object(BaseIntegrationTest, "_start_agent_server"),
+        ):
+          result = unittest.TextTestRunner(
+            stream=io.StringIO(), resultclass=RecordingResult
+          ).run(suite)
+        outcomes = list(result.outcomes.values())
+        self.assertEqual(len(outcomes), 1)
+        outcome = outcomes[0]
+        self.assertEqual(outcome.status, SKIPPED)
+        self.assertEqual(outcome.category, CAPABILITY)
+        self.assertIn("dev.ucp.shopping.checkout", outcome.detail)
 
 
 if __name__ == "__main__":

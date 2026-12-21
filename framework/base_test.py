@@ -22,6 +22,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from typing import NoReturn
 from urllib.parse import quote, quote_plus, unquote, urlsplit, urlunsplit
 import uuid
@@ -262,6 +263,75 @@ def unsupported_version_profile_url() -> str | None:
       )
       return urlunsplit(parsed._replace(path=new_path))
   return None
+
+
+# RFC 8941 dictionary member that names the agent profile in UCP-Agent.
+_UCP_AGENT_PROFILE_RE = re.compile(r'(?:^|[,;\s])profile="([^"]*)"')
+_INVALID_PROFILE_URL = "invalid_profile_url"
+
+
+def request_agent_profile_url(request: httpx.Request) -> str | None:
+  """Return the profile URL from a request's UCP-Agent header, if any."""
+  header = request.headers.get("ucp-agent")
+  if not header:
+    return None
+  match = _UCP_AGENT_PROFILE_RE.search(header)
+  if match is None:
+    return None
+  return match.group(1) or None
+
+
+def response_error_codes(response: httpx.Response) -> frozenset[str]:
+  """Return error codes from a REST protocol error or a UCP Error Response."""
+  try:
+    data = response.json()
+  except ValueError:
+    return frozenset()
+  if not isinstance(data, dict):
+    return frozenset()
+  codes: set[str] = set()
+  code = data.get("code")
+  if isinstance(code, str) and code:
+    codes.add(code)
+  messages = data.get("messages")
+  if isinstance(messages, list):
+    for message in messages:
+      if not isinstance(message, dict):
+        continue
+      message_code = message.get("code")
+      if isinstance(message_code, str) and message_code:
+        codes.add(message_code)
+  return frozenset(codes)
+
+
+def http_agent_profile_url_hint(response: httpx.Response) -> str | None:
+  """Explain a 400 `invalid_profile_url` caused by an `http://` profile URL.
+
+  Overview Profile Fetching rule 1 requires Implementations to reject URLs
+  that are not served over HTTPS. The suite's default `--agent_profile_url`
+  is `http://localhost:...`, so a strict Business answers every request
+  that carries that header with HTTP 400 `invalid_profile_url`. When the
+  configured URL is `http://` and the request sent that same URL, return a
+  configuration message; otherwise return None so intentional negative
+  tests, and runs that already pass an `https://` URL, keep their own
+  assertions.
+  """
+  configured = agent_profile_url()
+  if urlsplit(configured).scheme != "http":
+    return None
+  if response.status_code != 400:
+    return None
+  if _INVALID_PROFILE_URL not in response_error_codes(response):
+    return None
+  sent = request_agent_profile_url(response.request)
+  if sent != configured:
+    return None
+  return (
+    f"--agent_profile_url is {configured!r}, which uses http://, but "
+    "Overview Profile Fetching rule 1 requires https://. Pass an https:// "
+    "--agent_profile_url. The Business returned HTTP 400 "
+    f"{_INVALID_PROFILE_URL}."
+  )
 
 
 # How much of a body a log line or a failure report shows.
@@ -866,6 +936,13 @@ class BaseIntegrationTest(absltest.TestCase):
       [expected_code] if isinstance(expected_code, int) else expected_code
     )
     body = f". Response: {response.text}" if self.include_http_bodies else ""
+    if response.status_code not in expected:
+      hint = http_agent_profile_url_hint(response)
+      if hint is not None:
+        self.fail(
+          f"{hint} Expected status {expected}, got {response.status_code} "
+          f"for {response.request.method} {response.request.url}{body}"
+        )
     self.assertIn(
       response.status_code,
       expected,
