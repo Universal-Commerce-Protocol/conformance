@@ -267,13 +267,16 @@ DEFAULT_FIXTURE_CONFIG = str(
   Path(DEFAULT_SHOPPING_FIXTURES) / "test_fixtures.json"
 )
 
+# Optional extension for physical-goods fulfillment.
+FULFILLMENT_CAPABILITY = "dev.ucp.shopping.fulfillment"
+
 # Capabilities a shopping merchant is expected to declare when its
 # conformance input does not override `required_capabilities`.
 DEFAULT_REQUIRED_CAPABILITIES = [
   "dev.ucp.shopping.checkout",
   "dev.ucp.shopping.order",
   "dev.ucp.shopping.discount",
-  "dev.ucp.shopping.fulfillment",
+  FULFILLMENT_CAPABILITY,
   "dev.ucp.shopping.buyer_consent",
 ]
 
@@ -2425,6 +2428,18 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     if problems:
       self.fail(f"{about}:\n  " + "\n  ".join(problems))
 
+  def advertises_fulfillment(self) -> bool:
+    """Return whether the server under test advertises fulfillment.
+
+    Returns True when no discovery profile was fetched (preserving the
+    historic default) or when the profile advertises
+    dev.ucp.shopping.fulfillment.
+    """
+    return (
+      self.server_profile is None
+      or self.server_profile.supports_capability(FULFILLMENT_CAPABILITY)
+    )
+
   def create_checkout_payload(
     self,
     quantity=1,
@@ -2432,7 +2447,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     currency: str | None = None,
     handlers=None,
     buyer: dict[str, Any] | None = None,
-    include_fulfillment: bool = True,
+    include_fulfillment: bool | None = None,
     context: dict[str, Any] | None = None,
     destination: dict[str, Any] | None = None,
   ) -> checkout_create_request.CheckoutCreateRequest:
@@ -2479,6 +2494,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       instruments=[],
       handlers=[h.model_dump(mode="json", exclude_none=True) for h in handlers],
     )
+
+    if include_fulfillment is None:
+      include_fulfillment = self.advertises_fulfillment()
 
     fulfillment = None
     if include_fulfillment and destination is not None:
@@ -2552,13 +2570,14 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     context: dict[str, Any] | None = None,
   ) -> Any:
     """Create a checkout session and return the response JSON."""
+    want_fulfillment = select_fulfillment and self.advertises_fulfillment()
     create_payload = self.create_checkout_payload(
       quantity=quantity,
       item_id=item_id,
       currency=currency,
       handlers=handlers,
       buyer=buyer,
-      include_fulfillment=select_fulfillment,
+      include_fulfillment=want_fulfillment,
       context=context,
     )
 
@@ -2576,7 +2595,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     self.assert_response_status(response, [200, 201])
     checkout_data = self.checkout_from(response, "Create Checkout")
 
-    if select_fulfillment:
+    if want_fulfillment:
       checkout_data = self.ensure_fulfillment_ready(
         checkout_data["id"], context=context
       )
@@ -2841,6 +2860,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     self.assert_response_status(response, 200)
     checkout_data = self.checkout_from(response, "Get Checkout")
 
+    if not self.advertises_fulfillment():
+      return checkout_data
+
     def is_ready(data):
       if not data.get("fulfillment") or not data["fulfillment"].get("methods"):
         return False
@@ -2898,7 +2920,13 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       )
       checkout_obj = f_models.Checkout(**checkout_data)
 
-    method = checkout_data["fulfillment"]["methods"][0]
+    methods = (checkout_data.get("fulfillment") or {}).get("methods")
+    if not methods:
+      self.fail(
+        f"Server advertises {FULFILLMENT_CAPABILITY} but returned no"
+        " fulfillment methods in the checkout response."
+      )
+    method = methods[0]
     if not method.get("selected_destination_id") and method.get("destinations"):
       dest_id = method["destinations"][0]["id"]
       method_payload = method.copy()
@@ -2911,7 +2939,13 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       )
       checkout_obj = f_models.Checkout(**checkout_data)
 
-    method = checkout_data["fulfillment"]["methods"][0]
+    methods = (checkout_data.get("fulfillment") or {}).get("methods")
+    if not methods:
+      self.fail(
+        f"Server advertises {FULFILLMENT_CAPABILITY} but returned no"
+        " fulfillment methods after destination selection."
+      )
+    method = methods[0]
     has_selection = False
     if method.get("groups"):
       for g in method["groups"]:
