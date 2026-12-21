@@ -49,7 +49,12 @@ from typing import Any
 
 from absl.testing import absltest
 from framework.base_test import flag_value
-from framework.decorators import partly, requires_capability, spec_assert
+from framework.decorators import (
+  outside_catalog,
+  partly,
+  requires_capability,
+  spec_assert,
+)
 from framework.outcomes import CAPABILITY, skip_reason
 from shopping.base import (
   ShoppingIntegrationTestBase,
@@ -412,6 +417,55 @@ class CartTest(ShoppingIntegrationTestBase):
       "Cart); differences from the cart read just before:\n  "
       + "\n  ".join(differences),
     )
+
+  # Cart inherits Checkout's accounting identity even for estimated totals.
+  def _assert_cart_total_identity(
+    self, cart: dict[str, Any], where: str
+  ) -> None:
+    """Check the signed sum of the top-level amounts, not item pricing."""
+    totals = cart.get("totals")
+    self.assertIsInstance(totals, list, f"{where} must include totals[]")
+    for i, entry in enumerate(totals):
+      path = f"{where} totals[{i}]"
+      self.assertIsInstance(entry, dict, f"{path} must be an object")
+      self.assertIsInstance(entry.get("type"), str, f"{path} needs a type")
+      # JSON booleans are not monetary integers.
+      self.assertIs(
+        type(entry.get("amount")), int, f"{path} needs an integer amount"
+      )
+    grand_totals = [t["amount"] for t in totals if t["type"] == "total"]
+    self.assertLen(grand_totals, 1, f"{where} needs one total entry")
+    # Repeated and custom types count once per entry. Sub-lines are already
+    # included through their parent's amount.
+    expected = sum(t["amount"] for t in totals if t["type"] != "total")
+    self.assertEqual(
+      grand_totals[0],
+      expected,
+      f"{where} total {grand_totals[0]} differs from the signed sum "
+      f"{expected} of the other entries: {totals!r}",
+    )
+
+  @outside_catalog(
+    "Cart Total inherits the Checkout accounting identity by reference."
+  )
+  def test_created_cart_totals_add_up(self) -> None:
+    """Create Cart's estimated total equals the other signed amounts."""
+    self._assert_cart_total_identity(self.create_cart(), "Create Cart")
+
+  @outside_catalog(
+    "Cart Total inherits the Checkout accounting identity by reference."
+  )
+  def test_updated_cart_totals_add_up(self) -> None:
+    """Update Cart's estimated total adds up after a quantity change."""
+    cart = self.create_cart()
+    response = self.update_cart(
+      cart["id"],
+      line_items=[
+        {"item": {"id": self.fixture_ctx.get_test_sku()}, "quantity": 2}
+      ],
+    )
+    self.assert_response_status(response, 200)
+    self._assert_cart_total_identity(response.json(), "Update Cart")
 
   # ── discount.md, Operations: Cart-to-checkout continuity ────────────────
   @requires_capability(_DISCOUNT)
