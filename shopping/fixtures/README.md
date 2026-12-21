@@ -34,12 +34,41 @@ run them, declare the key.
 | `free_shipping_min_subtotal`     | The subtotal, in major units, above which shipping is free                                                                                                                                                                           | `fulfillment_test.test_free_shipping_on_expensive_order`                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `free_shipping_item_sku`         | The SKU of an item that ships free on its own                                                                                                                                                                                        | `fulfillment_test.test_free_shipping_for_specific_item`                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `dynamic_fulfillment`            | `{"domestic": {"destination", "expected_option_id"}, "international": {...}}`: a destination each, and the fulfillment option the server offers for it                                                                               | `fulfillment_test.test_dynamic_fulfillment`                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `action_item_sku`                | The SKU or item ID of an item (distinct from `valid_item.sku`) whose presence in a cart surfaces an outstanding Action in `actions`; pass `--agent_profile_url` advertising the extension that declares the Action                   | `cart_test.test_outstanding_action_does_not_block_unrelated_cart_update`                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `order_update_request`           | `{"method", "url", "headers": {...}, "body"}`: a request that makes the server update a completed order, such as by shipping it, with `{order_id}` and `{simulation_secret}` filled in (see below)                                   | `webhook_test.test_webhook_event_stream`, `webhook_structure_test.test_update_event_is_full_order_entity`, `webhook_structure_test.test_update_keeps_every_line_item`; with `{simulation_secret}` in it: `simulation_url_security_test.test_simulation_endpoint_missing_header`, `simulation_url_security_test.test_simulation_endpoint_incorrect_secret`, `simulation_url_security_test.test_simulation_endpoint_correct_secret`                                                       |
+| `bundle_item`                    | The SKU of an item the business returns as a bundle: a parent line plus components that carry `parent_id`                                                                                                                            | `nested_line_items_test.test_update_accepts_a_returned_bundle`                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `custom_total_item_sku`          | The SKU or item ID of an item whose checkout carries a `totals[]` entry of a type outside the well-known set, such as a deposit; needed only when a checkout of the default item carries none                                        | `totals_test.test_unknown_total_types_include_display_text`                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `total_lines_item_sku`           | The SKU or item ID of an item whose checkout carries a `totals[]` entry itemized in `lines[]`; needed only when a checkout of the default item carries none                                                                          | `totals_test.test_sub_lines_sum_equals_parent_amount` (this key or `total_lines_destination`)                                                                                                                                                                                                                                                                                                                                                                                           |
+| `total_lines_destination`        | An address, in response-schema field names and with `address_country` at least, for which a checkout carries a `totals[]` entry itemized in `lines[]`, such as a tax that several jurisdictions add to                               | `totals_test.test_sub_lines_sum_equals_parent_amount` (this key or `total_lines_item_sku`)                                                                                                                                                                                                                                                                                                                                                                                              |
+| `disclosure_item_sku`            | The SKU or item ID of an item whose checkout carries a warning that has to be displayed with the item and not hidden or dismissed, such as an allergen declaration                                                                   | `validation_test.test_disclosure_item_emits_disclosure_warning`                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `policy_disclosure_item_sku`     | The SKU or item ID of an item with a policy the business requires shown to the buyer, such as a final-sale item: its checkout carries the `policies[]` entry and the disclosure warning that renders it                              | `validation_test.test_policy_disclosure_code_matches_policy_type`                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 A test that needs more of a declared trigger than its presence, such as a
 `known_customer` with two stored addresses, checks that itself and skips
 with the key and the shape it needs: `no trigger declared: known_customer
-with at least two stored addresses`.
+with at least two stored addresses`. So does a test whose declared trigger
+does not bring the situation it stands for: an item that is declared as
+`total_lines_item_sku` and whose checkout itemizes no total skips the test
+with `no trigger declared: a total_lines_item_sku whose checkout carries a
+totals[] entry with a lines[] breakdown ...`.
+
+One situation has two triggers, because businesses come to it in different
+ways: a total with a `lines[]` breakdown (`total_lines_item_sku`,
+`total_lines_destination`). Declare whichever is how the server works. A
+test that can use either asks with `self.require_any_trigger(...)`, uses the
+first one declared, and without any skips naming them all: `no trigger
+declared: total_lines_item_sku or total_lines_destination`. The destination
+goes on the checkout as it is declared, with no field defaulted or renamed.
+
+`disclosure_item_sku` and `policy_disclosure_item_sku` are two keys because
+a disclosure need not be about a policy, and a response does not say which
+kind it carries: an allergen declaration renders none, while the notice on a
+final-sale item renders its return policy and takes the policy's `type` for
+its `code`. Declare the same SKU for both when the item's disclosure does
+render a policy. Both disclosure tests call Create Checkout with no buyer,
+destination, or `context`, so the declared SKU must emit its disclosure
+unconditionally on bare creation (rather than gating it on a shipping
+address, such as jurisdiction-specific notices).
 
 A known customer's `headers` are the credentials that make a request
 user-authenticated for that buyer: an object of header names and values,
@@ -59,6 +88,33 @@ back, and run either way.
 checks the rule itself against a server of 2026-08-25 or later: it names a
 `known_customer` with stored addresses by email, leaves the `headers` out,
 and fails if any of those addresses comes back.
+
+The catalog tests have triggers of their own. They run on the search and
+lookup capabilities alone, so a business that offers a catalog and no
+checkout declares these and nothing else; only `unit_price_item_sku` also
+creates a checkout. The catalog tests' other two inputs, a search query and
+the lookup batch limit, are in the conformance input (`catalog`, below).
+
+| Key                                | Shape                                                                                                                                                                                                                                                     | Tests that need it                                                                                                                                                                                    |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `catalog_product_with_options`     | `{"id", "selected": [{"name", "label"}]}`: the ID of a product with configurable options, and a valid non-default selection of them that at least one of its variants matches, each option named at most once (optional `id` per entry must be non-blank) | `catalog_test.test_get_product_includes_effective_selected_options`                                                                                                                                   |
+| `catalog_variant`                  | `{"product_id", "variant_id"}`: the ID of a product and the ID of one of its variants, which differs from it                                                                                                                                              | `catalog_test.test_lookup_and_product_endpoints_are_available`, `catalog_test.test_lookup_supports_product_and_variant_ids`, `catalog_test.test_lookup_returns_product_once_for_multiple_identifiers` |
+| `catalog_unit_price_item_sku`      | The ID of an item whose catalog variant carries a display-comparator `unit_price` (e.g., a 50 m cable spool quoted per meter); checkout lines need not echo it (`CHECKOUT-0020`)                                                                          | `catalog_test.test_variant_unit_price_invariants`                                                                                                                                                     |
+| `unit_price_item_sku`              | The ID of an item priced on a different transactional basis than its sale basis (such as catch-weight produce priced per pound and sold each): a checkout takes it as `item.id` and MUST echo `item.unit_price`                                           | `catalog_test.test_line_item_echoes_unit_price_when_pricing_basis_differs`                                                                                                                            |
+| `catalog_search_default_page_size` | The page size, a whole number of 1 or more, that `/catalog/search` applies to a request without `pagination.limit`                                                                                                                                        | `catalog_test.test_search_without_limit_applies_default_page_size`                                                                                                                                    |
+
+Three of their tests need more than the key, and skip saying what.
+`catalog_test.test_variant_unit_price_invariants` skips with `no trigger
+declared: catalog_unit_price_item_sku naming an item whose catalog variant
+carries unit_price` when the lookup returns no such variant: a variant may
+carry none. `catalog_test.test_line_item_echoes_unit_price_when_pricing_basis_differs`
+skips with `no trigger declared: unit_price_item_sku naming an item a
+checkout can be created with ...` when Create Checkout returns no line for
+the item. `catalog_test.test_search_without_limit_applies_default_page_size`
+needs a `catalog.search_query` that matches more products than the default
+page holds, since only a page that was cut shows the default at work, and
+otherwise skips with `no trigger declared: a catalog.search_query that
+matches more products than catalog_search_default_page_size ...`.
 
 `DynamicFixtureContext.TRIGGERS` lists the keys with the getter that reads
 each (`get_known_customer` and so on); a getter returns `None` for a key
@@ -133,6 +189,7 @@ top-level:
 | `items`                  | A fallback for `valid_item` when `test_fixtures.json` lacks it                 |
 | `out_of_stock_item`      | `validation_test`: an item the server has none of, by `id`                     |
 | `non_existent_item`      | `validation_test`: an `id` the server doesn't sell                             |
+| `catalog`                | `catalog_test`: `search_query` and `max_lookup_ids`, the lookup batch limit    |
 
 ## Checking a target folder
 
