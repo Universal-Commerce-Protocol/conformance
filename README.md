@@ -280,15 +280,14 @@ signing is not yet covered.
 
 For a quick demonstration or local development, you can run the suite against the reference Python sample server from the separate [`samples`](https://github.com/Universal-Commerce-Protocol/samples) repository.
 
-NOTE: These instructions assume the `samples`, `python-sdk`, and `conformance` repositories are sibling directories and commands are executed from the directory containing this README.
+NOTE: These instructions assume the `samples` and `conformance` repositories are sibling directories and commands are executed from the directory containing this README.
 
 ### Prerequisites
 
-Clone the sample server and SDK next to this repository, then sync both environments:
+Clone the sample server next to this repository, then sync both environments:
 
 ```bash
 git clone https://github.com/Universal-Commerce-Protocol/samples.git ../samples
-git clone https://github.com/Universal-Commerce-Protocol/python-sdk.git ../python-sdk
 uv sync
 uv sync --directory ../samples/rest/python/server/
 ```
