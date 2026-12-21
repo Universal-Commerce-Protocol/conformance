@@ -18,6 +18,7 @@ import contextlib
 from unittest import mock
 
 from absl.testing import absltest
+from framework.base_test import flag_value
 from framework.decorators import (
   no_rule,
   requires_capability,
@@ -277,7 +278,8 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
 
     self.assert_response_status(response, 200)
 
-    completed_checkout = checkout.Checkout(**response.json())
+    settled = self.settle_completion(checkout_id, response.json())
+    completed_checkout = checkout.Checkout(**settled)
     self.assertEqual(
       completed_checkout.status,
       "completed",
@@ -305,7 +307,9 @@ class CheckoutLifecycleTest(ShoppingIntegrationTestBase):
   )
   def test_get_checkout_after_lost_complete_response(self) -> None:
     """Verify the Business exposes the placed order through Get Checkout."""
-    if self.ucp_version < "2026-08-25":
+    gating = flag_value("version_gating")
+    version_gating_on = gating is None or str(gating).strip().lower() != "off"
+    if version_gating_on and self.ucp_version < "2026-08-25":
       self.skip_not_applicable(
         "lost-response fixture requires UCP 2026-08-25 or later"
       )
