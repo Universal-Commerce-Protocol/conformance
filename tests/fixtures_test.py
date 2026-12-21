@@ -20,6 +20,7 @@ every key. The example tests are built inside the test methods and run
 offline: no client or agent server is started.
 """
 
+import csv
 import io
 import json
 from pathlib import Path
@@ -696,6 +697,186 @@ class ReadmeTest(unittest.TestCase):
         matches = list((ROOT / "shopping").rglob(f"{module}.py"))
         self.assertEqual(len(matches), 1, module)
         self.assertIn(f"def {method}(", matches[0].read_text("utf-8"))
+
+
+class FreeShippingFixtureIndependence(unittest.TestCase):
+  """The two free-shipping rules must be separable in the shipped fixtures.
+
+  The reference server ORs the subtotal rule with the item rule, so an item
+  promotion covering `valid_item.sku` makes shipping free for the cart the
+  threshold test builds, at any order value. The threshold test then holds
+  whatever the subtotal rule does.
+  """
+
+  PROMOTIONS = ROOT / "shopping" / "fixtures" / "flower_shop" / "promotions.csv"
+  PRODUCTS = ROOT / "shopping" / "fixtures" / "flower_shop" / "products.csv"
+  RATES = ROOT / "shopping" / "fixtures" / "flower_shop" / "shipping_rates.csv"
+
+  def test_free_shipping_item_differs_from_the_default_item(self):
+    """The item promotion must not cover the item the threshold test orders."""
+    fixtures = FLOWER_SHOP["test_fixtures"]
+    self.assertNotEqual(
+      fixtures["free_shipping_item_sku"],
+      fixtures["valid_item"]["sku"],
+      "the free-shipping item is the item every test orders by default, so"
+      " the item rule makes shipping free for the threshold test's cart and"
+      " that test can no longer fail when the subtotal rule is removed",
+    )
+
+  def test_no_item_promotion_covers_the_default_item(self):
+    """Same invariant, read from the promotion data the server loads."""
+    sku = FLOWER_SHOP["test_fixtures"]["valid_item"]["sku"]
+    rows = list(
+      csv.DictReader(io.StringIO(self.PROMOTIONS.read_text(encoding="utf-8")))
+    )
+    self.assertTrue(rows, "no promotions declared")
+    for row in rows:
+      if row.get("type") != "free_shipping":
+        continue
+      eligible = (row.get("eligible_item_ids") or "").strip()
+      if not eligible:
+        continue
+      with self.subTest(promotion=row.get("id")):
+        self.assertNotIn(
+          sku,
+          json.loads(eligible),
+          f"promotion {row.get('id')!r} gives free shipping on {sku!r}, the"
+          " default ordered item, which masks the subtotal threshold rule",
+        )
+
+  def test_no_order_value_promotion_covers_a_single_item_order(self):
+    """Every declared order-value threshold must exceed a one-item order.
+
+    Read from `promotions.csv`, the data the server loads, rather than from
+    the declared fixture value: a promotion the fixtures never mention still
+    makes shipping free, and then neither free-shipping test can attribute a
+    zero-cost option to the rule it names.
+    """
+    fixtures = FLOWER_SHOP["test_fixtures"]
+    sku_by_key = {
+      "valid_item.sku": fixtures["valid_item"]["sku"],
+      "free_shipping_item_sku": fixtures["free_shipping_item_sku"],
+    }
+    products = {
+      row["id"]: int(row["price"])
+      for row in csv.DictReader(
+        io.StringIO(self.PRODUCTS.read_text(encoding="utf-8"))
+      )
+    }
+    rows = list(
+      csv.DictReader(io.StringIO(self.PROMOTIONS.read_text(encoding="utf-8")))
+    )
+    self.assertTrue(rows, "no promotions declared")
+    for row in rows:
+      if row.get("type") != "free_shipping":
+        continue
+      declared = (row.get("min_subtotal") or "").strip()
+      if not declared:
+        continue
+      for key, sku in sku_by_key.items():
+        with self.subTest(promotion=row.get("id"), sku=key):
+          self.assertIn(sku, products, f"{sku!r} is not a declared product")
+          self.assertLess(
+            products[sku],
+            int(declared),
+            f"promotion {row.get('id')!r} gives free shipping at"
+            f" {declared} minor units and one {sku!r} already costs"
+            f" {products[sku]}, so a single-item order qualifies on order"
+            " value and the free-shipping tests cannot tell the two rules"
+            " apart",
+          )
+
+  def test_no_promotion_undercuts_the_declared_threshold(self):
+    """No order-value promotion may fire below the declared threshold.
+
+    The threshold test probes the largest order strictly below the declared
+    threshold, not a single item, so a second promotion anywhere under it
+    makes that probe see free shipping and the test skip.
+    """
+    declared = round(
+      FLOWER_SHOP["test_fixtures"]["free_shipping_min_subtotal"] * 100
+    )
+    rows = list(
+      csv.DictReader(io.StringIO(self.PROMOTIONS.read_text(encoding="utf-8")))
+    )
+    for row in rows:
+      if row.get("type") != "free_shipping":
+        continue
+      amount = (row.get("min_subtotal") or "").strip()
+      if not amount:
+        continue
+      with self.subTest(promotion=row.get("id")):
+        self.assertGreaterEqual(
+          int(amount),
+          declared,
+          f"promotion {row.get('id')!r} gives free shipping from"
+          f" {amount} minor units, below the declared threshold of"
+          f" {declared}, so the below-threshold probe sees a free option"
+          " and the threshold test skips instead of checking the rule",
+        )
+
+  def test_no_shipping_rate_is_free(self):
+    """No declared rate may cost nothing.
+
+    A single free rate is enough to break attribution: the suite reads the
+    cheapest option, so a zero-cost one appears whatever the promotions say,
+    and both free-shipping tests skip. Requiring that some rate be priced is
+    not enough, because the free one is the one they would find.
+    """
+    rows = list(
+      csv.DictReader(io.StringIO(self.RATES.read_text(encoding="utf-8")))
+    )
+    self.assertTrue(rows, "no shipping rates declared")
+    for row in rows:
+      with self.subTest(rate=row.get("id")):
+        self.assertGreater(
+          int(row.get("price") or 0),
+          0,
+          f"rate {row.get('id')!r} is free, so a zero-cost option is offered"
+          " whatever the promotions say and neither free-shipping rule can"
+          " be attributed",
+        )
+
+  def test_no_declared_threshold_covers_a_single_item_order(self):
+    """Both ordered items must sit below the declared threshold.
+
+    Each free-shipping test orders one item: the threshold test orders
+    `valid_item` and the item test orders `free_shipping_item_sku`. A
+    declared threshold that one unit of either already meets puts the
+    order-value rule over that cart, and the test that orders it skips
+    instead of checking the rule it names. Both READMEs state the
+    requirement for both items, so this guard reads both.
+
+    `test_no_order_value_promotion_covers_a_single_item_order` checks the
+    same invariant against the thresholds in `promotions.csv`, the data the
+    server loads. This one checks the threshold the fixtures declare, which
+    the server never sees and which the suite does its own arithmetic
+    against.
+    """
+    fixtures = FLOWER_SHOP["test_fixtures"]
+    threshold = round(fixtures["free_shipping_min_subtotal"] * 100)
+    sku_by_key = {
+      "valid_item.sku": fixtures["valid_item"]["sku"],
+      "free_shipping_item_sku": fixtures["free_shipping_item_sku"],
+    }
+    rows = {
+      row["id"]: row
+      for row in csv.DictReader(
+        io.StringIO(self.PRODUCTS.read_text(encoding="utf-8"))
+      )
+    }
+    for key, sku in sku_by_key.items():
+      with self.subTest(sku=key):
+        self.assertIn(sku, rows, f"{sku!r} is not a declared product")
+        price = int(rows[sku]["price"])
+        self.assertLess(
+          price,
+          threshold,
+          f"{key} is {sku!r}, which costs {price} minor units, and the"
+          f" declared free-shipping threshold is {threshold}, so one unit"
+          " already qualifies on order value and the test that orders it"
+          " skips instead of checking the rule it names",
+        )
 
 
 if __name__ == "__main__":
