@@ -52,6 +52,7 @@ FLOWER_SHOP = json.loads(Path(DEFAULT_FIXTURE_CONFIG).read_text("utf-8"))
 UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
   {
     "action_item_sku",
+    "bundle_item",
     "catalog_product_with_options",
     "catalog_variant",
     "catalog_unit_price_item_sku",
@@ -111,6 +112,7 @@ class TriggerTest(unittest.TestCase):
     merged["test_fixtures"].update(
       {
         "action_item_sku": "warranty_registration_bouquet",
+        "bundle_item": "gift_basket",
         "catalog_product_with_options": {
           "id": "prod_runner",
           "selected": [{"name": "Color", "label": "Blue"}],
@@ -183,6 +185,7 @@ class TriggerTest(unittest.TestCase):
         "valid_discount_code_2",
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
+        "bundle_item",
         "action_item_sku",
         "catalog_unit_price_item_sku",
         "unit_price_item_sku",
