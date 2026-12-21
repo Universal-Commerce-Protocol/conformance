@@ -47,6 +47,7 @@ from framework.decorators import (
   spec_assert,
 )
 from shopping.base import (
+  ADDITIVE_TOTAL_TYPES,
   DISCOUNT_TOTAL_TYPES,
   itemized_total_entries,
   ShoppingIntegrationTestBase,
@@ -67,7 +68,7 @@ checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 # Entry types whose amount is an additive charge and MUST be non-negative
 # (total.json: minimum 0 for these types).
-_ADDITIVE_TYPES = frozenset({"subtotal", "fulfillment", "tax", "fee"})
+_ADDITIVE_TYPES = ADDITIVE_TOTAL_TYPES
 
 # Entry types whose amount MUST be negative (total.json: exclusiveMaximum 0).
 _NEGATIVE_TYPES = DISCOUNT_TOTAL_TYPES
