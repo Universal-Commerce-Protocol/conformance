@@ -89,6 +89,21 @@ class OrderTest(ShoppingIntegrationTestBase):
       order_data.checkout_id, checkout_id, "Checkout ID mismatch"
     )
 
+  @spec_assert(
+    "REQ-SHOPPING-ORDER-0035",  # HTTPS with minimum TLS version 1.3
+    "REQ-SHOPPING-ORDER-0039",  # the same rule, in the Conformance section
+  )
+  def test_endpoints_are_served_over_tls_1_3(self) -> None:
+    """The profile and the order endpoint speak TLS 1.3 and nothing older.
+
+    A TLS 1.3 handshake must complete and a handshake capped at TLS 1.2
+    must be refused. A plaintext endpoint on a local address skips as an
+    environment limit; anywhere else it fails.
+    """
+    self.assert_tls_minimum_1_3(
+      [self.discovery_url, self.get_shopping_url("/orders")]
+    )
+
   @scenario(
     "the order's first expectation reuses the selected option's title as "
     "its description, a sample server choice that no rule requires"
