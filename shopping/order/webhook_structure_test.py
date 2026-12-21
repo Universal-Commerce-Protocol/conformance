@@ -94,7 +94,7 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     """Start the webhook receiver."""
     super().setUp()
     self.skip_unless_webhooks_reachable()
-    port = FLAGS.mock_webhook_port
+    port = FLAGS.mock_webhook_port if FLAGS.is_parsed() else 8284
     self.webhook_server = MockWebhookServer(port=port)
     self.webhook_server.start()
 

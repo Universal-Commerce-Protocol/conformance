@@ -72,8 +72,23 @@ class ProtocolTest(BaseIntegrationTest):
           urls.add((f"{base_path}.schema", str(service.get("schema"))))
 
     # 2. Capabilities
-    for _cap_key, caps in profile.get("capabilities", {}).items():
-      for i, cap in enumerate(caps if isinstance(caps, list) else [caps]):
+    capabilities = profile.get("capabilities", {})
+    if isinstance(capabilities, dict):
+      for cap_key, caps in capabilities.items():
+        caps_list = caps if isinstance(caps, list) else [caps]
+        for i, cap in enumerate(caps_list):
+          cap_name = cap.get("name") or cap_key or f"index_{i}"
+          base_path = (
+            f"ucp.capabilities['{cap_name}'][{i}]"
+            if len(caps_list) > 1
+            else f"ucp.capabilities['{cap_name}']"
+          )
+          if cap.get("spec"):
+            urls.add((f"{base_path}.spec", str(cap.get("spec"))))
+          if cap.get("schema"):
+            urls.add((f"{base_path}.schema", str(cap.get("schema"))))
+    elif isinstance(capabilities, list):
+      for i, cap in enumerate(capabilities):
         cap_name = cap.get("name") or f"index_{i}"
         base_path = f"ucp.capabilities['{cap_name}']"
         if cap.get("spec"):

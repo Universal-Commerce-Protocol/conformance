@@ -15,6 +15,7 @@
 """Tests for AP2 Mandate in UCP SDK Server."""
 
 import unittest
+from urllib.parse import urlsplit, urlunsplit
 
 from absl.testing import absltest
 from common.payments.ap2_support import (
@@ -22,7 +23,8 @@ from common.payments.ap2_support import (
   Ap2AgentProfileServer,
   capability_intersection,
 )
-from framework.base_test import FLAGS
+from framework.agent_profile_server import AgentProfileServer
+from framework.base_test import agent_profile_url, FLAGS, flag_value
 from framework.decorators import requires_capability
 import httpx
 from shopping.base import get_valid_payment_payload
@@ -70,7 +72,7 @@ class Ap2MandateTest(ShoppingIntegrationTestBase):
     ap2 = ap2_release(version)
     if ap2 is None:
       self.skipTest(f"No AP2 Mandates definition for UCP release {version}")
-    discovery = self.client.get("/.well-known/ucp")
+    discovery = self.client.get(self.discovery_url)
     self.assert_response_status(discovery, 200)
     platform = httpx.get(self._ap2_profile_url())
     self.assert_response_status(platform, 200)
@@ -88,15 +90,25 @@ class Ap2MandateTest(ShoppingIntegrationTestBase):
       port=flags.mock_agent_port if flags.is_parsed() else 8285,
       webhook_port=flags.mock_webhook_port if flags.is_parsed() else 8284,
       ucp_version=self.ucp_version,
+      webhook_base_url=flag_value("webhook_base_url"),
     )
     self.agent_server.start()
     self.addCleanup(self.agent_server.stop)
 
   def _ap2_profile_url(self) -> str:
-    flags = FLAGS
-    port = flags.mock_agent_port if flags.is_parsed() else 8285
-    path = Ap2AgentProfileServer.AP2_PROFILE_PATH
-    return f"http://localhost:{port}{path}"
+    configured = agent_profile_url()
+    parsed = urlsplit(configured)
+    if not parsed.query and not parsed.fragment:
+      for path in (
+        AgentProfileServer.PROFILE_PATH,
+        AgentProfileServer.LEGACY_PROFILE_PATH,
+      ):
+        if parsed.path.endswith(path):
+          new_path = (
+            parsed.path[: -len(path)] + Ap2AgentProfileServer.AP2_PROFILE_PATH
+          )
+          return urlunsplit(parsed._replace(path=new_path))
+    return configured
 
   def get_headers(
     self,
