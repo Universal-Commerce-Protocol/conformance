@@ -54,7 +54,8 @@ class _AsyncStore(strict_store.StrictStore):
       the checkout unchanged with no message. "warning": unchanged with a
       warning instead of an error. "in_band": an HTTP 200 Error Response.
       "http": a 409 with a problem body. "http_checkout": a 409 whose body
-      is the current checkout plus a recoverable error. "get_in_band": a
+      is the current checkout plus a recoverable error. "http_500": HTTP
+      500. "non_json_200": HTTP 200 with a non-JSON body. "get_in_band": a
       409 with a problem body, and the follow-up Get Checkout is an
       in-band Error Response. "settled": processing finishes first, and
       the update is refused in-band as one to a completed checkout.
@@ -166,6 +167,14 @@ class _AsyncStore(strict_store.StrictStore):
         },
       ]
       return httpx.Response(409, json=view)
+    if mode == "http_500":
+      return httpx.Response(500, json={"detail": "Internal Server Error"})
+    if mode == "non_json_200":
+      return httpx.Response(
+        200,
+        text="Bad Gateway",
+        headers={"content-type": "text/plain"},
+      )
     if mode == "get_in_band":
       return httpx.Response(409, json={"detail": "Checkout is locked"})
     if mode in ("settled_completed", "settled_canceled"):
@@ -310,6 +319,29 @@ class UpdateDuringCompletionTest(unittest.TestCase):
   def test_fails_when_a_conflict_returns_the_checkout(self) -> None:
     """A 409 whose body is the checkout fails instead of passing."""
     message = self.fails(_AsyncStore(on_update="http_checkout"))
+    self.assertIn("Expected status [200], got 409", message)
+
+  def test_fails_on_http_500_even_if_the_checkout_settles(self) -> None:
+    """HTTP 500 on Update Checkout fails instead of skipping as settled."""
+    message = self.fails(_AsyncStore(on_update="http_500", in_progress_reads=0))
+    self.assertIn("Expected status [200], got 500", message)
+
+  def test_fails_on_a_non_json_http_200_even_if_the_checkout_settles(
+    self,
+  ) -> None:
+    """A non-JSON HTTP 200 fails with AssertionError instead of skipping."""
+    message = self.fails(
+      _AsyncStore(on_update="non_json_200", in_progress_reads=0)
+    )
+    self.assertIn("no JSON object", message)
+
+  def test_fails_when_a_conflict_returns_the_in_progress_checkout_after_settle(
+    self,
+  ) -> None:
+    """A 409 carrying complete_in_progress fails even if Get already settled."""
+    message = self.fails(
+      _AsyncStore(on_update="http_checkout", in_progress_reads=0)
+    )
     self.assertIn("Expected status [200], got 409", message)
 
   def test_update_omits_response_only_buyer_fields(self) -> None:

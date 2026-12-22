@@ -48,10 +48,14 @@ Deliberately not asserted:
 - A particular error `code` or `path`. The rule names neither.
 - An update that arrives after the checkout settled. A business that
   answers it as an update to a completed checkout is outside this rule,
-  so the test skips as not exercised when Get Checkout shows the checkout
-  left `complete_in_progress` before the update was answered, and when
-  the update itself answers HTTP 200 with the unchanged `completed` or
-  `canceled` checkout and an unrecoverable error message.
+  so the test skips as not exercised when a 4xx refusal whose body is
+  not the `complete_in_progress` checkout, or an HTTP 200 Error
+  Response, is followed by a Get Checkout that shows the checkout left
+  `complete_in_progress`, and when the update itself answers HTTP 200
+  with the unchanged `completed` or `canceled` checkout and an
+  unrecoverable error message. HTTP 5xx, a non-JSON HTTP 200, and a 4xx
+  whose body is the `complete_in_progress` checkout fail instead of
+  skipping.
 """
 
 import time
@@ -62,7 +66,6 @@ from framework.decorators import spec_assert
 from shopping.base import ShoppingIntegrationTestBase
 from shopping.base import describe_messages
 from shopping.base import error_messages
-from shopping.base import refusal_problem
 
 IN_PROGRESS = "complete_in_progress"
 
@@ -202,16 +205,36 @@ class AcceptedCompletionTest(ShoppingIntegrationTestBase):
     response = self.client.put(
       url, json=update_payload, headers=self.get_headers()
     )
+    # A 5xx is a server error, not a settled-checkout refusal. Fail now
+    # even if a later Get Checkout would show the checkout already settled.
+    if response.status_code >= 500:
+      self.assert_response_status(response, 200)
     try:
       answer = response.json()
     except ValueError:
       answer = response.text
-    if response.status_code != 200 or refusal_problem(
-      answer, "Update Checkout", response.status_code
-    ):
-      # Not HTTP 200 with the current checkout. That fails, unless
-      # processing finished before the update arrived and the business
-      # refused an update to a settled checkout, which is another rule.
+    # Only a 4xx whose body is not the in-progress checkout, or an HTTP
+    # 200 Error Response, can be a refusal of a checkout that settled
+    # before the update arrived. A 4xx that already carries
+    # `complete_in_progress` shows the update reached that state. A
+    # non-JSON HTTP 200 is not a settled-checkout refusal either.
+    in_progress_checkout = (
+      isinstance(answer, dict)
+      and bool(answer.get("id"))
+      and answer.get("status") == IN_PROGRESS
+      and (answer.get("ucp") or {}).get("status") != "error"
+    )
+    settled_refusal = (
+      400 <= response.status_code < 500 and not in_progress_checkout
+    ) or (
+      response.status_code == 200
+      and isinstance(answer, dict)
+      and (answer.get("ucp") or {}).get("status") == "error"
+    )
+    if settled_refusal:
+      # Processing may have finished before the update arrived, and the
+      # business refused an update to a settled checkout, which is
+      # another rule.
       read = self.client.get(url, headers=self.get_headers())
       self.assert_response_status(read, 200)
       current = self.checkout_from(read, "Get Checkout after Update Checkout")
