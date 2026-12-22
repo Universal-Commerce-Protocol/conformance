@@ -28,35 +28,91 @@ from tests.strict_store import StrictStore, _error, failure, skipped, wired
 
 IGNORES = "test_update_ignores_lines_with_parent_id"
 ACCEPTS = "test_update_accepts_a_returned_bundle"
+GRAPH = "test_returned_bundle_has_valid_single_level_parent_references"
+TOTALS = "test_returned_bundle_excludes_components_from_checkout_totals"
 
 
 class BundleStore(StrictStore):
   """A store that sells `kit` as a bundle, with one optional fault."""
 
-  def __init__(self, fault: str | None = None) -> None:
-    """Take the fault an update shows."""
+  def __init__(self, fault: str | None = None, *, priced: bool = False) -> None:
+    """Take the fault an update or bundle response shows."""
     super().__init__()
     self.fault = fault
+    self.priced = priced
     self.updates: list[list[dict[str, Any]]] = []
 
-  def _component(self, parent_id: str, sku: str, amount: int) -> dict[str, Any]:
+  def _component(
+    self,
+    parent_id: str,
+    sku: str,
+    amount: int,
+    *,
+    items_discount: int = 0,
+  ) -> dict[str, Any]:
+    totals = [{"type": "subtotal", "amount": amount}]
+    if items_discount:
+      totals.append({"type": "items_discount", "amount": items_discount})
+    totals.append({"type": "total", "amount": amount + items_discount})
     return {
       "id": self._new_id("li"),
       "parent_id": parent_id,
       "item": {"id": sku, "title": "Part", "price": amount},
       "quantity": 1,
-      "totals": [
-        {"type": "subtotal", "amount": amount},
-        {"type": "total", "amount": amount},
-      ],
+      "totals": totals,
     }
+
+  def _bundle_components(self, parent_id: str) -> list[dict[str, Any]]:
+    if not self.priced:
+      comp = self._component(parent_id, "mug", 0)
+      if self.fault == "self_parent":
+        comp["parent_id"] = comp["id"]
+      elif self.fault == "missing_parent":
+        comp["parent_id"] = "li_missing"
+      elif self.fault == "deep_parent":
+        child = self._component(comp["id"], "lid", 0)
+        return [comp, child]
+      return [comp]
+    mug = self._component(parent_id, "mug", 2000, items_discount=-200)
+    lid = self._component(parent_id, "lid", 103200)
+    return [mug, lid]
+
+  def _apply_total_fault(self, checkout: dict[str, Any]) -> None:
+    if not self.priced:
+      return
+    components = [li for li in checkout["line_items"] if li.get("parent_id")]
+    if not components:
+      return
+    if self.fault == "include_component_subtotal":
+      extra = sum(
+        t["amount"]
+        for li in components
+        for t in li["totals"]
+        if t["type"] == "subtotal"
+      )
+      for t in checkout["totals"]:
+        if t["type"] in ("subtotal", "total"):
+          t["amount"] += extra
+    elif self.fault == "include_component_items_discount":
+      extra = sum(
+        t["amount"]
+        for li in components
+        for t in li["totals"]
+        if t["type"] == "items_discount"
+      )
+      checkout["totals"].insert(1, {"type": "items_discount", "amount": extra})
+      for t in checkout["totals"]:
+        if t["type"] == "total":
+          t["amount"] += extra
 
   def _create(self, body: dict[str, Any]) -> httpx.Response:
     created = super()._create(body).json()
-    lines = self.checkouts[created["id"]]["line_items"]
+    checkout = self.checkouts[created["id"]]
+    lines = checkout["line_items"]
     if lines[0]["item"]["id"] == "kit":
-      lines.append(self._component(lines[0]["id"], "mug", 0))
-    return httpx.Response(201, json=self._view(self.checkouts[created["id"]]))
+      lines.extend(self._bundle_components(lines[0]["id"]))
+      self._apply_total_fault(checkout)
+    return httpx.Response(201, json=self._view(checkout))
 
   def _update(
     self, checkout: dict[str, Any], body: dict[str, Any]
@@ -89,7 +145,25 @@ class BundleStore(StrictStore):
           del line["parent_id"]
         checkout["line_items"].append(line)
     top_level = [li for li in sent if not li.get("parent_id")]
-    return super()._update(checkout, {**body, "line_items": top_level})
+    response = super()._update(checkout, {**body, "line_items": top_level})
+    if self.priced and response.status_code == 200:
+      # StrictStore._settle sums every line including components; restore the
+      # top-level-only totals required by checkout/index.md before injecting
+      # any fault under test.
+      top_subtotal = sum(
+        t["amount"]
+        for li in checkout["line_items"]
+        if not li.get("parent_id")
+        for t in li["totals"]
+        if t["type"] == "subtotal"
+      )
+      checkout["totals"] = [
+        {"type": "subtotal", "amount": top_subtotal},
+        {"type": "total", "amount": top_subtotal},
+      ]
+      self._apply_total_fault(checkout)
+      return httpx.Response(200, json=self._view(checkout))
+    return response
 
 
 class NestedLineItemsTest(unittest.TestCase):
@@ -119,6 +193,9 @@ class NestedLineItemsTest(unittest.TestCase):
     self.assertEqual([bool(li.get("parent_id")) for li in echo], [False, True])
     self.assertEqual([li["id"] for li in parent], [echo[0]["id"]])
 
+    self.check(GRAPH, BundleStore())()
+    self.check(TOTALS, BundleStore(priced=True))()
+
   def test_faults_fail(self):
     """Test that each way to break a rule fails its check."""
     for method, fault, message in (
@@ -135,21 +212,39 @@ class NestedLineItemsTest(unittest.TestCase):
       (ACCEPTS, "drop", "did not return the bundle's components"),
       (IGNORES, "refuse_in_checkout", "refused the line items"),
       (ACCEPTS, "refuse_in_checkout", "refused the line items"),
+      (GRAPH, "self_parent", "references itself as parent_id"),
+      (GRAPH, "missing_parent", "references unknown parent_id"),
+      (GRAPH, "deep_parent", "nests deeper than one level"),
     ):
       with self.subTest(method=method, fault=fault):
         self.assertIn(message, failure(self.check(method, BundleStore(fault))))
 
+    for fault, message in (
+      ("include_component_subtotal", "subtotal includes component"),
+      (
+        "include_component_items_discount",
+        "items_discount includes component",
+      ),
+    ):
+      with self.subTest(method=TOTALS, fault=fault):
+        store = BundleStore(fault, priced=True)
+        self.assertIn(message, failure(self.check(TOTALS, store)))
+
   def test_skips(self):
     """Test the skips for an older server and for one without a bundle."""
-    for method in (IGNORES, ACCEPTS):
+    for method in (IGNORES, ACCEPTS, GRAPH, TOTALS):
       with self.assertRaisesRegex(unittest.SkipTest, NOT_APPLICABLE_PREFIX):
         self.check(method, BundleStore(), version="2026-08-25")()
+    for method in (ACCEPTS, GRAPH, TOTALS):
+      self.assertEqual(
+        skipped(self.check(method, StrictStore()))[0], NOT_EXERCISED
+      )
+      check = self.check(method, BundleStore())
+      check.__self__.fixture_ctx._config = {}
+      self.assertEqual(skipped(check)[0], NO_TRIGGER)
     self.assertEqual(
-      skipped(self.check(ACCEPTS, StrictStore()))[0], NOT_EXERCISED
+      skipped(self.check(TOTALS, BundleStore(priced=False)))[0], NOT_EXERCISED
     )
-    check = self.check(ACCEPTS, BundleStore())
-    check.__self__.fixture_ctx._config = {}
-    self.assertEqual(skipped(check)[0], NO_TRIGGER)
 
 
 if __name__ == "__main__":
