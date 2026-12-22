@@ -88,10 +88,17 @@ class McpIntegrationTestBase(BaseIntegrationTest):
     # one out, the session.
     self._protocol_version = self.initialize_result.get("protocolVersion")
     self._session_id = response.headers.get("mcp-session-id")
-    self.client.post(
+    initialized = self.client.post(
       self.mcp_url,
       json={"jsonrpc": "2.0", "method": "notifications/initialized"},
       headers=self._mcp_headers(),
+    )
+    self.assertTrue(
+      initialized.is_success,
+      msg=(
+        "notifications/initialized was answered with HTTP "
+        f"{initialized.status_code}: {initialized.text}"
+      ),
     )
 
   def product_sku(self) -> str:
@@ -162,7 +169,9 @@ class McpIntegrationTestBase(BaseIntegrationTest):
   def _event_stream_messages(self, text: str) -> list[Any]:
     """Return the JSON payloads of the events in a server-sent event stream."""
     messages = []
-    for event in text.replace("\r\n", "\n").split("\n\n"):
+    # A line of an event stream ends with CRLF, LF or a lone CR.
+    lines = text.replace("\r\n", "\n").replace("\r", "\n")
+    for event in lines.split("\n\n"):
       data = "\n".join(
         line[len("data:") :].strip()
         for line in event.split("\n")
