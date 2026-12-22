@@ -44,7 +44,6 @@ from absl.testing import absltest
 from framework.decorators import requires_capability
 from framework.decorators import spec_assert
 from shopping.base import ShoppingIntegrationTestBase
-from shopping.base import refusal_problem
 from ucp_sdk.models.schemas.shopping import checkout as checkout
 
 _FULFILLMENT_CAPABILITY = "dev.ucp.shopping.fulfillment"
@@ -55,10 +54,14 @@ def _methods(response_json: Any) -> list[dict]:
   """Return the fulfillment ``methods[]`` from a raw checkout response."""
   if not isinstance(response_json, dict):
     return []
-  fulfillment = response_json.get("fulfillment") or {}
+  fulfillment = response_json.get("fulfillment")
+  if not isinstance(fulfillment, dict):
+    return []
   if "methods" not in fulfillment and isinstance(fulfillment.get("root"), dict):
     fulfillment = fulfillment["root"]
-  methods = fulfillment.get("methods") or []
+  methods = fulfillment.get("methods")
+  if not isinstance(methods, list):
+    return []
   return [m for m in methods if isinstance(m, dict)]
 
 
@@ -71,7 +74,10 @@ def business_locations(response_json: Any) -> list[tuple[str, dict]]:
   found = []
   for m, method in enumerate(_methods(response_json)):
     pickup = method.get("type") == "pickup"
-    for d, destination in enumerate(method.get("destinations") or []):
+    destinations = method.get("destinations")
+    if not isinstance(destinations, list):
+      continue
+    for d, destination in enumerate(destinations):
       if not isinstance(destination, dict):
         continue
       if pickup or destination.get("type") == _BUSINESS_LOCATION:
@@ -142,10 +148,22 @@ class BusinessLocationTest(ShoppingIntegrationTestBase):
       # A business without pickup may refuse the method with a 4xx or an
       # in-band Error Response; the rule does not cover that, so a refusal
       # leaves nothing to check. A 5xx is a server error, not a refusal.
+      # A 200 that is neither a checkout nor that Error Response is a
+      # broken answer: checkout_from fails it, including a body that is
+      # not JSON.
       if response.status_code == 200:
-        body = response.json()
-        if refusal_problem(body, "Update Checkout") is None:
-          seen["the update that asks for pickup"] = business_locations(body)
+        try:
+          body = response.json()
+        except ValueError:
+          body = None
+        if not (
+          isinstance(body, dict)
+          and isinstance(body.get("ucp"), dict)
+          and body["ucp"].get("status") == "error"
+          and not body.get("id")
+        ):
+          updated = self.checkout_from(response, "Update Checkout")
+          seen["the update that asks for pickup"] = business_locations(updated)
           response = self.client.get(url, headers=self.get_headers())
           self.assert_response_status(response, 200)
           read = self.checkout_from(response, "Get Checkout")
