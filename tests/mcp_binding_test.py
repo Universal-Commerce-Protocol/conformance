@@ -408,15 +408,30 @@ class CheckoutArgumentTest(unittest.TestCase):
         self.assertIn("payment", argument)
 
   def test_has_no_fields_the_request_schema_omits(self):
-    """Test that nothing marked `ucp_request: "omit"` is sent."""
-    self.serve([CHECKOUT])
-    argument = self.test.create_argument()
-    self.assertNotIn("currency", argument)
-    self.assertNotIn("handlers", argument["payment"])
-    self.assertEqual(
-      argument["line_items"],
-      [{"item": {"id": self.test.product_sku()}, "quantity": 1}],
-    )
+    """Test that nothing marked `ucp_request: "omit"` on create is sent.
+
+    With fulfillment advertised, the method's `id` and `line_item_ids`
+    (fulfillment_method.json) and the group's `id`, `line_item_ids` and
+    `options` (fulfillment_group.json) are create-omitted too.
+    """
+    for capabilities in ([CHECKOUT], [CHECKOUT, FULFILLMENT]):
+      with self.subTest(capabilities=capabilities):
+        self.serve(capabilities)
+        argument = self.test.create_argument()
+        self.assertNotIn("currency", argument)
+        self.assertNotIn("handlers", argument["payment"])
+        self.assertEqual(
+          argument["line_items"],
+          [{"item": {"id": self.test.product_sku()}, "quantity": 1}],
+        )
+        methods = argument.get("fulfillment", {}).get("methods", [])
+        self.assertEqual(bool(methods), FULFILLMENT in capabilities)
+        for method in methods:
+          self.assertFalse({"id", "line_item_ids"} & method.keys(), method)
+          for group in method.get("groups", []):
+            self.assertFalse(
+              {"id", "line_item_ids", "options"} & group.keys(), group
+            )
 
   def test_buyer_uses_the_fields_of_the_buyer_schema(self):
     """Test that the default buyer has no field the schema lacks."""

@@ -416,8 +416,11 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
         "complete_checkout", meta=meta, id=checkout_id, checkout=payment
       )
     )
-    # Two identical error payloads must not pass for a replayed order.
-    self.assertEqual(first.get("status"), "completed", msg=str(first))
+    # Two identical error payloads must not pass for a replayed order. A
+    # business that completes asynchronously answers complete_in_progress.
+    self.assertIn(
+      first.get("status"), ("completed", "complete_in_progress"), msg=str(first)
+    )
     self.assertEqual(replay, first)
 
     other_payment = get_valid_payment_payload()
