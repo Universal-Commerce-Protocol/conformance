@@ -37,6 +37,7 @@ ignored without error, so that business conforms and the case below says so.
 import unittest
 from typing import Any
 
+from framework.outcomes import NO_TRIGGER, NOT_EXERCISED
 from shopping import base
 from shopping.checkout import eligibility_test
 from tests import strict_store
@@ -451,6 +452,221 @@ class CompletionHalfIsLiveTest(unittest.TestCase):
     """The ordinary conforming posture is not failed."""
     probe = _probe(strict_store.StrictStore())
     probe.test_unrecognized_eligibility_claim_does_not_block_the_checkout()
+
+
+_ACTION_KEY = "com.example.identity.age_verification"
+_ACTION_METHOD = (
+  "test_action_blocking_completion_returns_incomplete_with_action_path"
+)
+
+
+class _ActionBlockingStore(strict_store.StrictStore):
+  """Surfaces an Action on `action_sku` and blocks completion per spec."""
+
+  def __init__(
+    self,
+    *,
+    has_actions: bool = True,
+    outcome: str = "block",
+    error_path: str | None = f"$.actions['{_ACTION_KEY}'][0]",
+    error_severity: str = "recoverable",
+    keep_actions_on_block: bool = True,
+    return_order_on_block: bool = False,
+  ) -> None:
+    super().__init__()
+    self.has_actions = has_actions
+    self.outcome = outcome
+    self.error_path = error_path
+    self.error_severity = error_severity
+    self.keep_actions_on_block = keep_actions_on_block
+    self.return_order_on_block = return_order_on_block
+
+  def _action_map(self) -> dict[str, Any]:
+    return {
+      _ACTION_KEY: [
+        {
+          "id": "act_1",
+          "config": {"verification_url": "https://store.example/verify/1"},
+        }
+      ]
+    }
+
+  def _create(self, body: dict[str, Any]) -> strict_store.httpx.Response:
+    response = super()._create(body)
+    if self.has_actions and response.status_code == 201:
+      checkout = self.checkouts[response.json()["id"]]
+      if checkout["line_items"][0]["item"]["id"] == "action_sku":
+        checkout["actions"] = self._action_map()
+        return strict_store.httpx.Response(201, json=self._view(checkout))
+    return response
+
+  def _update(
+    self, checkout: dict[str, Any], body: dict[str, Any]
+  ) -> strict_store.httpx.Response:
+    response = super()._update(checkout, body)
+    if (
+      self.has_actions
+      and checkout["line_items"][0]["item"]["id"] == "action_sku"
+    ):
+      checkout["actions"] = self._action_map()
+      return strict_store.httpx.Response(200, json=self._view(checkout))
+    return response
+
+  def _complete(
+    self, checkout: dict[str, Any], body: dict[str, Any]
+  ) -> strict_store.httpx.Response:
+    if self.outcome in ("completed", "complete_in_progress"):
+      resp = super()._complete(checkout, body)
+      if self.outcome == "complete_in_progress":
+        data = resp.json()
+        data["status"] = "complete_in_progress"
+        data.pop("order", None)
+        return strict_store.httpx.Response(200, json=data)
+      return resp
+    if self.outcome == "http_error":
+      return strict_store.httpx.Response(409, json={"detail": "action pending"})
+    if self.outcome == "in_band_error":
+      return self._error_response(
+        "eligibility_invalid",
+        f"$.actions['{_ACTION_KEY}'][0]",
+        "Complete verification first.",
+      )
+    view = self._view(checkout)
+    view["status"] = "incomplete" if self.outcome == "block" else self.outcome
+    if not self.keep_actions_on_block:
+      view.pop("actions", None)
+    if self.return_order_on_block:
+      view["order"] = {"id": "ord_bad", "permalink_url": "https://s.example/o"}
+    message: dict[str, Any] = {
+      "type": "error",
+      "code": "eligibility_invalid",
+      "severity": self.error_severity,
+      "content": "Complete age verification first.",
+    }
+    if self.error_path is not None:
+      message["path"] = self.error_path
+    view["messages"] = [message]
+    return strict_store.httpx.Response(200, json=view)
+
+
+def _action_check(
+  store: strict_store.StrictStore,
+  fixtures: dict[str, Any] | None = None,
+):
+  declared = (
+    {"valid_item": {"sku": "roses"}, "action_item_sku": "action_sku"}
+    if fixtures is None
+    else fixtures
+  )
+  case = strict_store.wired(
+    eligibility_test.CheckoutEligibilityTest,
+    _ACTION_METHOD,
+    store,
+    declared,
+  )
+  return getattr(case, _ACTION_METHOD)
+
+
+class ActionBlockingCompletionTest(unittest.TestCase):
+  """Tests for REQ-SHOPPING-CHECKOUT-0023 and REQ-SHOPPING-CHECKOUT-0054."""
+
+  def test_conforming_stores_pass(self) -> None:
+    """Index and unique-ID filter paths selecting the occurrence pass."""
+    for path in (
+      f"$.actions['{_ACTION_KEY}'][0]",
+      f'$.actions["{_ACTION_KEY}"][0]',
+      f"$.actions['{_ACTION_KEY}'][?@.id == 'act_1']",
+      f"$.actions['{_ACTION_KEY}'][?(@.id == 'act_1')]",
+    ):
+      with self.subTest(path=path):
+        _action_check(_ActionBlockingStore(error_path=path))()
+
+  def test_skips(self) -> None:
+    """Missing trigger, absent actions, or non-blocking Actions skip."""
+    self.assertEqual(
+      strict_store.skipped(_action_check(_ActionBlockingStore(), {}))[0],
+      NO_TRIGGER,
+    )
+    self.assertEqual(
+      strict_store.skipped(
+        _action_check(_ActionBlockingStore(has_actions=False))
+      )[0],
+      NOT_EXERCISED,
+    )
+    for outcome in ("completed", "complete_in_progress"):
+      with self.subTest(outcome=outcome):
+        self.assertEqual(
+          strict_store.skipped(
+            _action_check(_ActionBlockingStore(outcome=outcome))
+          )[0],
+          NOT_EXERCISED,
+        )
+
+  def test_faults_fail(self) -> None:
+    """Every way to break 0023 or 0054 fails with a clear assertion."""
+    cases = [
+      ("http_error", {"outcome": "http_error"}, "200"),
+      ("in_band_error", {"outcome": "in_band_error"}, "Error Response"),
+      (
+        "wrong_status_ready",
+        {"outcome": "ready_for_complete"},
+        "status 'incomplete'",
+      ),
+      (
+        "wrong_status_escalation",
+        {"outcome": "requires_escalation"},
+        "status 'incomplete'",
+      ),
+      ("returns_order", {"return_order_on_block": True}, "order"),
+      ("drops_actions", {"keep_actions_on_block": False}, ".actions"),
+      (
+        "wrong_severity",
+        {"error_severity": "unrecoverable"},
+        "recoverable error",
+      ),
+      (
+        "buyer_input_severity",
+        {"error_severity": "requires_buyer_input"},
+        "recoverable error",
+      ),
+      ("missing_path", {"error_path": None}, "exact Action occurrence"),
+      (
+        "invalid_jsonpath",
+        {"error_path": "$.actions["},
+        "exact Action occurrence",
+      ),
+      (
+        "points_to_actions_map",
+        {"error_path": "$.actions"},
+        "exact Action occurrence",
+      ),
+      (
+        "points_to_action_array",
+        {"error_path": f"$.actions['{_ACTION_KEY}']"},
+        "exact Action occurrence",
+      ),
+      (
+        "out_of_range_index",
+        {"error_path": f"$.actions['{_ACTION_KEY}'][1]"},
+        "exact Action occurrence",
+      ),
+      (
+        "targets_nested_field",
+        {"error_path": f"$.actions['{_ACTION_KEY}'][0].config"},
+        "exact Action occurrence",
+      ),
+      (
+        "unknown_action_id",
+        {"error_path": f"$.actions['{_ACTION_KEY}'][?@.id == 'missing']"},
+        "exact Action occurrence",
+      ),
+    ]
+    for name, kwargs, expected in cases:
+      with self.subTest(case=name):
+        msg = strict_store.failure(
+          _action_check(_ActionBlockingStore(**kwargs))
+        )
+        self.assertIn(expected, msg)
 
 
 if __name__ == "__main__":
