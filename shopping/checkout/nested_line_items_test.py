@@ -55,6 +55,18 @@ def _subtotal(body: dict[str, Any]) -> int | None:
   return next((t["amount"] for t in totals if t["type"] == "subtotal"), None)
 
 
+def _total_sum(totals: list[dict[str, Any]] | None, total_type: str) -> int:
+  return sum(t["amount"] for t in (totals or []) if t.get("type") == total_type)
+
+
+def _has_non_zero_total(lines: list[dict[str, Any]], total_type: str) -> bool:
+  return any(
+    t.get("type") == total_type and t.get("amount")
+    for line in lines
+    for t in (line.get("totals") or [])
+  )
+
+
 @requires_capability(_CHECKOUT)
 class NestedLineItemsTest(ShoppingIntegrationTestBase):
   """Tests for lines that carry `parent_id` on Update Checkout.
@@ -144,6 +156,142 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
       components,
       "The update with the parent did not return the bundle's components",
     )
+
+  @outside_catalog(
+    "checkout/index.md, Nested Line Items (added by ucp#976, after the "
+    "catalog's commit): in a Business response, parent_id MUST reference the "
+    "id of a different top-level line item in the same line_items[] array, "
+    "and MUST NOT nest deeper than one level"
+  )
+  def test_returned_bundle_has_valid_single_level_parent_references(
+    self,
+  ) -> None:
+    """Test that returned `parent_id` links form a valid single-level graph.
+
+    Given a checkout whose business returned a parent and its components,
+    When the checkout is created, updated with its top-level lines, and read
+    back with Get Checkout,
+    Then every `parent_id` in each response resolves to a different top-level
+    line item in the same `line_items[]` array.
+    """
+    self._skip_unless_stated()
+    created = self.create_checkout_session(
+      item_id=self.require_trigger("bundle_item"), select_fulfillment=False
+    )
+    if not _quantities(created, nested=True):
+      self.skip_not_exercised("the bundle_item checkout has no parent_id line")
+    self._assert_valid_nesting_graph(created, "Create Checkout")
+    updated = self.update_checkout_session(
+      checkout.Checkout(**created), line_items=self._top_level_lines(created)
+    )
+    self._assert_valid_nesting_graph(updated, "Update Checkout")
+    response = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{created['id']}"),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response, 200)
+    read = self.checkout_from(response, "Get Checkout")
+    self._assert_valid_nesting_graph(read, "Get Checkout")
+
+  @outside_catalog(
+    "checkout/index.md, Nested Line Items (added by ucp#976, after the "
+    "catalog's commit): aggregation over line_items[] counts top-level lines "
+    "only; businesses MUST exclude line items carrying parent_id from checkout "
+    "subtotal and items_discount"
+  )
+  def test_returned_bundle_excludes_components_from_checkout_totals(
+    self,
+  ) -> None:
+    """Test that priced bundle components are excluded from checkout totals.
+
+    Given a checkout whose business returned a bundle with non-zero component
+    `subtotal` or `items_discount` entries,
+    When the checkout is created and updated with its top-level lines,
+    Then checkout `subtotal` and `items_discount` match top-level lines only.
+    """
+    self._skip_unless_stated()
+    created = self.create_checkout_session(
+      item_id=self.require_trigger("bundle_item"), select_fulfillment=False
+    )
+    components = [li for li in created["line_items"] if li.get("parent_id")]
+    if not components:
+      self.skip_not_exercised("the bundle_item checkout has no parent_id line")
+    if not (
+      _has_non_zero_total(components, "subtotal")
+      or _has_non_zero_total(components, "items_discount")
+    ):
+      self.skip_not_exercised(
+        "the bundle_item components carry no non-zero subtotal or "
+        "items_discount"
+      )
+    self._assert_components_excluded_from_totals(created, "Create Checkout")
+    updated = self.update_checkout_session(
+      checkout.Checkout(**created), line_items=self._top_level_lines(created)
+    )
+    self._assert_components_excluded_from_totals(updated, "Update Checkout")
+
+  def _assert_valid_nesting_graph(
+    self, body: dict[str, Any], where: str
+  ) -> None:
+    line_items = body.get("line_items") or []
+    by_id: dict[str, dict[str, Any]] = {}
+    for line in line_items:
+      line_id = line["id"]
+      self.assertNotIn(
+        line_id, by_id, f"{where} contains duplicate line item id {line_id!r}"
+      )
+      by_id[line_id] = line
+    nested = [line for line in line_items if line.get("parent_id")]
+    self.assertTrue(nested, f"{where} returned no component line items")
+    for line in nested:
+      line_id = line["id"]
+      parent_id = line["parent_id"]
+      self.assertNotEqual(
+        parent_id,
+        line_id,
+        f"{where} line {line_id!r} references itself as parent_id",
+      )
+      self.assertIn(
+        parent_id,
+        by_id,
+        f"{where} line {line_id!r} references unknown parent_id {parent_id!r}",
+      )
+      self.assertFalse(
+        by_id[parent_id].get("parent_id"),
+        f"{where} line {line_id!r} nests deeper than one level under "
+        f"{parent_id!r}",
+      )
+
+  def _assert_components_excluded_from_totals(
+    self, body: dict[str, Any], where: str
+  ) -> None:
+    line_items = body.get("line_items") or []
+    top_level = [line for line in line_items if not line.get("parent_id")]
+    components = [line for line in line_items if line.get("parent_id")]
+    checkout_totals = body.get("totals") or []
+    if _has_non_zero_total(components, "subtotal") and any(
+      t.get("type") == "subtotal"
+      for line in top_level
+      for t in (line.get("totals") or [])
+    ):
+      expected_subtotal = sum(
+        _total_sum(line.get("totals"), "subtotal") for line in top_level
+      )
+      self.assertEqual(
+        _subtotal(body),
+        expected_subtotal,
+        f"{where} subtotal includes component line items",
+      )
+    if _has_non_zero_total(components, "items_discount"):
+      expected_discount = sum(
+        _total_sum(line.get("totals"), "items_discount") for line in top_level
+      )
+      actual_discount = _total_sum(checkout_totals, "items_discount")
+      self.assertEqual(
+        actual_discount,
+        expected_discount,
+        f"{where} items_discount includes component line items",
+      )
 
   def _top_level_lines(self, body: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the top-level lines as an update sends them."""
