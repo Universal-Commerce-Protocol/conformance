@@ -51,10 +51,6 @@ only-include = [
 # putting a top-level `requirements/` directory into `site-packages`.
 "requirements/catalog" = "framework/_catalog"
 
-[tool.uv.sources]
-# The relative path is stored here
-ucp-sdk = { path = "../python-sdk/", editable = true }
-
 [tool.pytest.ini_options]
 # A bare `pytest` runs the conformance suites against SERVER_URL. The unit
 # tests of the framework itself need no server: run them with `pytest tests`.

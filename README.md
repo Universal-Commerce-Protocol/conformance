@@ -33,8 +33,9 @@ The test suite follows a 4-tier modular architecture per UCP RFC #520:
   shopping checkout as their vehicle and are gated on the capabilities they
   need.
 - **`shopping/`**: Retail shopping domain tests organized by functional domain:
-  `checkout/` (including idempotency), `discount/`, `fulfillment/`, `order/`
-  (including order-event webhooks), and `validation/`.
+  `checkout/` (including idempotency and the MCP binding), `cart/` (including
+  the MCP binding), `catalog/` (MCP binding), `discount/`, `fulfillment/`,
+  `order/` (including order-event webhooks), and `validation/`.
 - **`platforms/`**: Platform certification profiles (e.g. `google.yaml`) that
   mandate required capabilities and payment handlers.
 
@@ -90,9 +91,9 @@ Example `conformance_input.json`:
 - `items`: List of items available on your server. The first item in this list will be used for standard checkout tests.
 - `out_of_stock_item`: An item ID that should trigger an out-of-stock error (status `409`) when trying to complete checkout.
 - `non_existent_item`: An item ID that does not exist in your catalog, used to test invalid input handling.
-- `catalog`: **Optional**. Used by `shopping/catalog/catalog_test.py`, whose tests run when your profile advertises `dev.ucp.shopping.catalog.search` or `dev.ucp.shopping.catalog.lookup`. The lookup tests that need a known product find it by search, so they also need the search capability. These tests send no user token, so a capability you gate with a scope in identity linking `config.scopes` is skipped.
+- `catalog`: **Optional**. Used by `shopping/catalog/catalog_test.py`, whose tests run when your profile advertises `dev.ucp.shopping.catalog.search` or `dev.ucp.shopping.catalog.lookup`. The lookup tests that need a known product find it by search, so they also need the search capability. These tests send no user token, so a capability you gate with a scope in identity linking `config.scopes` is skipped. Tests that need a particular product, such as one with configurable options, take it from the catalog triggers of `test_fixtures.json`, which [shopping/fixtures/README.md](shopping/fixtures/README.md) lists. The MCP catalog tests in `shopping/catalog/mcp_test.py` use the same keys.
   - `search_query`: A query that returns at least one product. Tests that need a product skip without it.
-  - `max_lookup_ids`: Your lookup batch limit. When set, a lookup with one more identifier must answer `400` with `request_too_large`.
+  - `max_lookup_ids`: Your lookup batch limit. When set, a lookup with one more identifier must answer `400` with `request_too_large`. Over MCP, it must answer with the JSON-RPC invalid params error instead.
 - `identity_linking`: **Optional**. Used by `common/identity_linking/identity_linking_test.py`, whose tests run when your profile advertises `dev.ucp.common.identity_linking`. They read your protected-resource and authorization server metadata, and send one request with a made-up token to an operation you gate.
   - `request`: An operation gated by a scope in your `config.scopes`, as `{"path": "/catalog/search", "body": {...}}` on your shopping REST endpoint. It must answer the made-up token with `401` and the full `identity_required` challenge. Without it, the test uses a catalog search for `catalog.search_query` when you gate catalog search, and skips otherwise.
 
@@ -280,15 +281,14 @@ signing is not yet covered.
 
 For a quick demonstration or local development, you can run the suite against the reference Python sample server from the separate [`samples`](https://github.com/Universal-Commerce-Protocol/samples) repository.
 
-NOTE: These instructions assume the `samples`, `python-sdk`, and `conformance` repositories are sibling directories and commands are executed from the directory containing this README.
+NOTE: These instructions assume the `samples` and `conformance` repositories are sibling directories and commands are executed from the directory containing this README.
 
 ### Prerequisites
 
-Clone the sample server and SDK next to this repository, then sync both environments:
+Clone the sample server next to this repository, then sync both environments:
 
 ```bash
 git clone https://github.com/Universal-Commerce-Protocol/samples.git ../samples
-git clone https://github.com/Universal-Commerce-Protocol/python-sdk.git ../python-sdk
 uv sync
 uv sync --directory ../samples/rest/python/server/
 ```

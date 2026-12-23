@@ -25,12 +25,40 @@ DISCOVERY_PATH = "/.well-known/ucp"
 
 @dataclass(frozen=True)
 class Capability:
-  """Represents a discovered capability."""
+  """Represents a discovered capability.
+
+  `extends` lists the capabilities an extension applies to, as the profile
+  advertises them: the discount extension may extend cart, checkout or both
+  (discount.md, Discovery).
+  """
 
   name: str
   version: str
   spec: str | None = None
   schema_url: str | None = None
+  extends: tuple[str, ...] = ()
+
+
+def _extends(cap: dict[str, Any]) -> tuple[str, ...]:
+  """Return a capability entry's `extends` as a tuple of non-blank names."""
+  value = cap.get("extends")
+  if isinstance(value, str):
+    stripped = value.strip()
+    return (stripped,) if stripped else ()
+  if isinstance(value, list):
+    return tuple(
+      name.strip() for name in value if isinstance(name, str) and name.strip()
+    )
+  return ()
+
+
+def _merge_extends(
+  existing: tuple[str, ...], added: tuple[str, ...]
+) -> tuple[str, ...]:
+  """Combine `extends` tuples while preserving order and removing duplicates."""
+  if not existing:
+    return tuple(dict.fromkeys(added))
+  return tuple(dict.fromkeys((*existing, *added)))
 
 
 # Capabilities the specification renamed, keyed by their current name. A
@@ -115,18 +143,28 @@ class UcpProfile:
         )
 
   def _record_capability(self, name: str, cap: dict[str, Any]) -> None:
-    """Keep the latest advertised version and its metadata for each name."""
+    """Keep the latest advertised version and same-version merged `extends`."""
     version = cap.get("version")
     if isinstance(version, dict):
       version = version.get("root")
     version_str = "" if version is None else str(version)
     current = self.capabilities.get(name)
-    if current is None or version_str >= current.version:
+    cap_extends = _extends(cap)
+    if current is None or version_str > current.version:
       self.capabilities[name] = Capability(
         name=name,
         version=version_str,
         spec=cap.get("spec"),
         schema_url=cap.get("schema"),
+        extends=tuple(dict.fromkeys(cap_extends)),
+      )
+    elif version_str == current.version:
+      self.capabilities[name] = Capability(
+        name=name,
+        version=version_str,
+        spec=cap.get("spec") or current.spec,
+        schema_url=cap.get("schema") or current.schema_url,
+        extends=_merge_extends(current.extends, cap_extends),
       )
 
   def supports_capability(
@@ -143,6 +181,29 @@ class UcpProfile:
       if capability is None:
         continue
       return not (min_version and capability.version < min_version)
+    return False
+
+  def extension_extends(self, extension: str, capability: str) -> bool:
+    """Whether the profile advertises `extension` as extending `capability`.
+
+    Args:
+      extension: The extension's name, such as "dev.ucp.shopping.discount".
+      capability: The capability it would extend, such as
+        "dev.ucp.shopping.cart".
+
+    Returns:
+      True when the extension is advertised with `capability` among its
+      `extends`; False when it isn't advertised or doesn't extend it.
+
+    """
+    ext_names = (extension, *FORMER_NAMES.get(extension, ()))
+    cap_names = {capability, *FORMER_NAMES.get(capability, ())}
+    for name in ext_names:
+      entry = self.capabilities.get(name)
+      if entry is not None and any(
+        target in cap_names for target in entry.extends
+      ):
+        return True
     return False
 
   def supports_payment_handler(self, handler_id: str) -> bool:
