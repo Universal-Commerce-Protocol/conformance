@@ -16,17 +16,26 @@
 
 import unittest
 
+from absl.testing import flagsaver
 from core import protocol_test
+from framework.discovery import UcpProfile
+from framework.outcomes import is_not_applicable
 import httpx
 
 _METHOD = "test_profile_is_served_without_redirect_and_cacheable"
 
 
-def _run(status: int, headers: dict[str, str]) -> None:
+def _run(status: int, headers, version: str | None = None) -> list:
+  """Run the check against one response; return the requests it sent."""
+  requests = []
+
   def handler(request: httpx.Request) -> httpx.Response:
+    requests.append(request)
     return httpx.Response(status, headers=headers, json={"ucp": {}})
 
   case = protocol_test.ProtocolTest(_METHOD)
+  case.discovery_url = "http://merchant.test/.well-known/ucp"
+  case.server_profile = version and UcpProfile({"ucp": {"version": version}})
   case.client = httpx.Client(
     base_url="http://merchant.test", transport=httpx.MockTransport(handler)
   )
@@ -34,6 +43,7 @@ def _run(status: int, headers: dict[str, str]) -> None:
     getattr(case, _METHOD)()
   finally:
     case.client.close()
+  return requests
 
 
 class ProfileHostingTest(unittest.TestCase):
@@ -56,10 +66,46 @@ class ProfileHostingTest(unittest.TestCase):
       "no-cache": (200, {"Cache-Control": "public, max-age=60, no-cache"}),
       "no-store": (200, {"Cache-Control": "public, max-age=60, no-store"}),
       "private": (200, {"Cache-Control": "public, private, max-age=60"}),
+      "conflicting max-age": (
+        200,
+        {"Cache-Control": "public, max-age=0, max-age=3600"},
+      ),
+      "conflicting max-age headers": (
+        200,
+        [
+          ("Cache-Control", "public, max-age=0"),
+          ("Cache-Control", "max-age=3600"),
+        ],
+      ),
+      "non-ASCII digit": (
+        200,
+        [(b"Cache-Control", b"public, max-age=\xb2")],
+      ),
     }
     for name, (status, headers) in cases.items():
       with self.subTest(name), self.assertRaises(AssertionError):
         _run(status, headers)
+
+  def test_an_older_release_is_not_applicable(self):
+    """A 2026-01-23 server is skipped as not applicable, with no request."""
+    requests = []
+    with self.assertRaises(unittest.SkipTest) as skipped:
+      requests = _run(301, {}, version="2026-01-23")
+    reason = str(skipped.exception)
+    self.assertTrue(is_not_applicable(reason), reason)
+    self.assertIn("introduced in 2026-04-08", reason)
+    self.assertEqual(requests, [])
+
+  def test_the_gate_runs_the_check_from_2026_04_08(self):
+    """A 2026-04-08 server, or any with gating off, gets the check."""
+    _run(200, {"Cache-Control": "public, max-age=60"}, version="2026-04-08")
+    with self.assertRaises(AssertionError):
+      _run(301, {}, version="2026-04-08")
+    with (
+      flagsaver.flagsaver(version_gating="off"),
+      self.assertRaises(AssertionError),
+    ):
+      _run(301, {}, version="2026-01-23")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ discovery assertions (for example that a shopping service is advertised)
 live with their vertical's suite.
 """
 
+import re
+
 from absl.testing import absltest
 from framework.base_test import BaseIntegrationTest, DEFAULT_UCP_VERSION
 import httpx
@@ -289,10 +291,10 @@ class ProtocolTest(BaseIntegrationTest):
       "2026-04-08",
       what="that the profile must not redirect and must be cacheable",
     )
-    response = self.client.get("/.well-known/ucp", follow_redirects=False)
+    response = self.client.get(self.discovery_url, follow_redirects=False)
     self.assertFalse(
       response.is_redirect,
-      f"/.well-known/ucp answered {response.status_code} to "
+      f"{self.discovery_url} answered {response.status_code} to "
       f"{response.headers.get('location')!r}; profile endpoints MUST NOT "
       "redirect (overview.md Hosting)",
     )
@@ -300,16 +302,19 @@ class ProtocolTest(BaseIntegrationTest):
 
     cache_control = response.headers.get("cache-control", "")
     directives = {}
+    max_ages = []  # every occurrence: duplicates may conflict (RFC 9111)
     for part in cache_control.split(","):
       name, _, value = part.strip().partition("=")
       if name:
         directives[name.lower()] = value.strip('"')
+        if name.lower() == "max-age":
+          max_ages.append(value.strip('"'))
     where = f"Cache-Control {cache_control!r} (overview.md Hosting)"
     self.assertIn("public", directives, f"no `public` directive in {where}")
-    max_age = directives.get("max-age", "")
     self.assertTrue(
-      max_age.isdigit() and int(max_age) >= 60,
-      f"`max-age` is missing or under 60 seconds in {where}",
+      max_ages
+      and all(re.fullmatch(r"[0-9]+", v) and int(v) >= 60 for v in max_ages),
+      f"`max-age` is missing, invalid or under 60 seconds in {where}",
     )
     forbidden = [
       d for d in ("private", "no-store", "no-cache") if d in directives
