@@ -431,7 +431,11 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     profile = self.client.get(match.group(1))
     self.assert_response_status(profile, 200)
     profile_doc = profile.json()
+    self.assertIsInstance(profile_doc, dict, "the profile is not a JSON object")
     keys = profile_doc.get("keys") or profile_doc.get("signing_keys") or []
+    self.assertIsInstance(
+      keys, list, f"keys[] / signing_keys[] is not a list: {keys!r}"
+    )
     self.assertTrue(
       keys,
       f"the profile at {match.group(1)} publishes no keys[] or "
@@ -441,7 +445,13 @@ class WebhookStructureTest(ShoppingIntegrationTestBase):
     )
     try:
       ok, why = http_signatures.verify_message(
-        "POST", headers.get("host", ""), "/" + event["path"], headers, keys
+        "POST",
+        http_signatures.request_authority(
+          headers.get("host", ""), flag_value("webhook_base_url")
+        ),
+        "/" + event["path"],
+        headers,
+        keys,
       )
     except http_signatures.UnsupportedSignatureError as exc:
       self.skip_not_exercised(f"a signature this suite can't verify: {exc}")

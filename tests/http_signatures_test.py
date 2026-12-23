@@ -205,6 +205,51 @@ class HttpSignaturesTest(absltest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(why)
 
+  def test_unquoted_components_fail(self):
+    """Components that are not RFC 8941 strings fail, not drop silently."""
+    headers, jwk = _es256(_headers())
+    for inner in ("(@method)", '("@method" content-digest)', '("")'):
+      with self.subTest(inner=inner):
+        case = dict(headers, **{"Signature-Input": f'sig1={inner};keyid="k1"'})
+        ok, why = _verify(case, [jwk])
+        self.assertFalse(ok)
+        self.assertIn("not quoted strings", why)
+
+  def test_duplicate_or_signature_params_component_fails(self):
+    """RFC 9421 2.5 forbids duplicates; 2.3 forbids covering the params."""
+    headers, jwk = _es256(_headers())
+    for inner in ('("@method" "@method")', '("@method" "@signature-params")'):
+      with self.subTest(inner=inner):
+        case = dict(headers, **{"Signature-Input": f'sig1={inner};keyid="k1"'})
+        ok, why = _verify(case, [jwk])
+        self.assertFalse(ok)
+        self.assertIn("may not be covered", why)
+
+  def test_non_list_keys_fail_instead_of_raising(self):
+    """A keys value that is not a list is a failed check, not a crash."""
+    headers, jwk = _es256(_headers())
+    for keys in (jwk, 5, "k1"):
+      with self.subTest(keys=keys):
+        ok, why = _verify(headers, keys)
+        self.assertFalse(ok)
+        self.assertIn("not a list", why)
+
+  def test_request_authority(self):
+    """The public base URL wins over Host, and default ports are dropped."""
+    cases = {
+      ("localhost:8284", None): "localhost:8284",
+      ("hooks.example:80", None): "hooks.example",
+      ("localhost:8284", "https://Hooks.Example:443/w"): "hooks.example",
+      ("localhost:8284", "http://hooks.example:80"): "hooks.example",
+      ("localhost:8284", "https://hooks.example:8443"): "hooks.example:8443",
+      ("localhost:8284", "http://hooks.example:443"): "hooks.example:443",
+    }
+    for (host, base_url), want in cases.items():
+      with self.subTest(host=host, base_url=base_url):
+        self.assertEqual(
+          http_signatures.request_authority(host, base_url), want
+        )
+
 
 if __name__ == "__main__":
   absltest.main()

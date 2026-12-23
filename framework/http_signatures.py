@@ -24,6 +24,7 @@ fixed-width `r||s` (RFC 9421 section 3.3.4), not DER.
 import base64
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -69,6 +70,8 @@ def _components_and_keyid(raw: str, inner: str) -> tuple[list[str], str]:
   """Return the covered components and keyid of one signature."""
   if ";" in inner:
     raise UnsupportedSignatureError(f"component parameters in {inner!r}")
+  if not re.fullmatch(r'\s*(?:"[^"\\]+"(?:\s+"[^"\\]+")*)?\s*', inner):
+    raise ValueError(f"covered components are not quoted strings: {inner!r}")
   keyid = re.search(r';keyid="([^"]*)"', raw)
   if not keyid:
     raise ValueError(f"signature parameters have no keyid: {raw!r}")
@@ -91,7 +94,11 @@ def signature_base(
   }
   lower = {k.lower(): v for k, v in headers.items()}
   lines = []
+  seen: set[str] = set()
   for name in components:
+    if name in seen or name == "@signature-params":
+      raise ValueError(f"{name!r} may not be covered here (RFC 9421 2.3, 2.5)")
+    seen.add(name)
     if name in derived:
       value = derived[name]
     elif name.startswith("@"):
@@ -103,6 +110,23 @@ def signature_base(
     lines.append(f'"{name}": {value}')
   lines.append(f'"@signature-params": {raw_params}')
   return "\n".join(lines).encode("utf-8")
+
+
+def request_authority(host: str, base_url: str | None = None) -> str:
+  """Return @authority: the public base URL's host if set, else Host.
+
+  Default ports are dropped (RFC 9421 section 2.2.3); without a base URL
+  the delivery came to the local plain-HTTP server.
+  """
+  scheme, authority = "http", host
+  if base_url:
+    parts = urlsplit(base_url)
+    scheme, authority = parts.scheme.lower(), parts.netloc
+  authority = authority.lower()
+  default = {"http": ":80", "https": ":443"}.get(scheme)
+  if default and authority.endswith(default):
+    authority = authority.removesuffix(default)
+  return authority
 
 
 def verify(jwk: dict[str, Any], base: bytes, signature: bytes) -> bool:
@@ -154,6 +178,8 @@ def verify_message(
   raised only when nothing verified and some signature used a shape this
   verifier does not implement.
   """
+  if not isinstance(keys, list):
+    return False, f"published keys are not a list: {type(keys).__name__}"
   lower = {k.lower(): v for k, v in headers.items()}
   usable = [k for k in keys if _verifies(k)]
   try:
