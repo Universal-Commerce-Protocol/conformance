@@ -517,6 +517,8 @@ class BaseIntegrationTest(absltest.TestCase):
   # `get_headers`), and they ride on every request it sends from then on.
   user_headers: dict[str, str] | None = None
   signing_key: SigningKey | None = None
+  # Suites that serve extra agent profiles override this with a subclass.
+  AGENT_SERVER_CLASS: type[AgentProfileServer] = AgentProfileServer
 
   # Conformance input used when --conformance_input is not given. A vertical's
   # base class points this at its bundled sample fixture. It is resolved here,
@@ -767,7 +769,7 @@ class BaseIntegrationTest(absltest.TestCase):
     signing_keys = (
       [self.signing_key.jwk] if self.signing_key is not None else None
     )
-    self.agent_server = AgentProfileServer(
+    self.agent_server = self.AGENT_SERVER_CLASS(
       port=agent_port,
       webhook_port=webhook_port,
       ucp_version=self.ucp_version,

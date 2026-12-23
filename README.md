@@ -271,8 +271,15 @@ uv run ucp-conformance \
 ```
 
 The placeholder `request-signature` header has been removed. Requests with a
-body include a `Content-Digest` header (RFC 9530, SHA-256). RFC 9421 request
-signing is not yet covered.
+body include a `Content-Digest` header (RFC 9530, SHA-256). Pass
+`--sign_requests` to sign outgoing requests per RFC 9421 with a key published
+on the mock agent profile server, or configure a `signing_key` object in
+`conformance_input.json` (which enables signing automatically). For repeated
+runs against the same server, prefer a fixed `signing_key` (an object with
+`private_key_pem` or `private_key_path`, and an optional `kid`). Each run with
+a generated key uses a new `kid`, and a server may force-refresh a cached
+profile only once per cache window (at least 60 seconds), so runs in quick
+succession can fail with `key_not_found`.
 
 ---
 

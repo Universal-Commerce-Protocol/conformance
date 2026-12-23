@@ -23,6 +23,13 @@ import tempfile
 from unittest import mock
 
 from absl.testing import absltest, flagsaver
+from common.payments import ap2_test as ap2_test_mod
+from common.payments import terms_test as terms_test_mod
+from common.payments.ap2_support import Ap2AgentProfileServer, ap2_release
+from common.payments.terms_support import (
+  PT_CAPABILITY,
+  TermsAgentProfileServer,
+)
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
@@ -504,6 +511,164 @@ class AgentProfileSigningKeysTest(absltest.TestCase):
 
         self.assertLen(captured, 1)
         _verify_signed_request(captured[0], published_jwk)
+
+  def test_ap2_profile_server_publishes_signing_keys_and_capabilities(self):
+    """Ap2AgentProfileServer publishes request-signing keys with AP2 fields."""
+    for version, expected_field in (
+      ("2026-04-08", "signing_keys"),
+      ("2026-08-25", "keys"),
+    ):
+      with self.subTest(ucp_version=version):
+        key = generate_signing_key()
+        port = _free_port()
+        server = Ap2AgentProfileServer(
+          port=port,
+          webhook_port=8284,
+          ucp_version=version,
+          webhook_base_url="https://hooks.example",
+          signing_keys=[key.jwk],
+        )
+        server.start()
+        try:
+          resp = httpx.get(
+            f"http://localhost:{port}{Ap2AgentProfileServer.AP2_PROFILE_PATH}"
+          )
+          self.assertEqual(resp.status_code, 200)
+          profile = resp.json()
+        finally:
+          server.stop()
+
+        ap2 = ap2_release(version)
+        self.assertIsNotNone(ap2)
+        keys = profile[expected_field]
+        self.assertIn(key.jwk, keys)
+        self.assertIn(Ap2AgentProfileServer.AP2_PLATFORM_KEY, keys)
+        caps = profile["ucp"]["capabilities"]
+        self.assertIn("dev.ucp.shopping.checkout", caps)
+        self.assertIn(ap2["capability"], caps)
+        self.assertEqual(
+          caps[ap2["capability"]][0]["extends"], "dev.ucp.shopping.checkout"
+        )
+        self.assertIn("https://hooks.example", str(profile))
+
+    # Unsupported release still publishes signing keys via render_profile().
+    key = generate_signing_key()
+    unsupported = Ap2AgentProfileServer(
+      port=0,
+      webhook_port=8284,
+      ucp_version="2099-01-01",
+      signing_keys=[key.jwk],
+    ).render_ap2_profile()
+    self.assertEqual(unsupported["keys"], [key.jwk])
+    self.assertNotIn(
+      "dev.ucp.common.payment.ap2_mandate", unsupported["ucp"]["capabilities"]
+    )
+
+    # Without request signing, AP2 platform key and capabilities remain intact.
+    plain = Ap2AgentProfileServer(
+      port=0,
+      webhook_port=8284,
+      ucp_version="2026-08-25",
+    ).render_ap2_profile()
+    self.assertEqual(plain["keys"], [Ap2AgentProfileServer.AP2_PLATFORM_KEY])
+    self.assertIn(
+      "dev.ucp.common.payment.ap2_mandate", plain["ucp"]["capabilities"]
+    )
+
+  def test_terms_profile_server_publishes_signing_keys_and_capabilities(self):
+    """TermsAgentProfileServer publishes request-signing keys with terms."""
+    key = generate_signing_key()
+    port = _free_port()
+    server = TermsAgentProfileServer(
+      port=port,
+      webhook_port=8284,
+      ucp_version="2026-08-25",
+      webhook_base_url="https://hooks.example",
+      signing_keys=[key.jwk],
+    )
+    server.start()
+    try:
+      resp = httpx.get(
+        f"http://localhost:{port}{TermsAgentProfileServer.TERMS_PROFILE_PATH}"
+      )
+      self.assertEqual(resp.status_code, 200)
+      profile = resp.json()
+    finally:
+      server.stop()
+
+    self.assertEqual(profile["keys"], [key.jwk])
+    caps = profile["ucp"]["capabilities"]
+    self.assertIn("dev.ucp.shopping.checkout", caps)
+    self.assertIn(PT_CAPABILITY, caps)
+    self.assertEqual(
+      caps[PT_CAPABILITY][0]["extends"],
+      ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"],
+    )
+    self.assertIn("https://hooks.example", str(profile))
+
+    # Earlier release without Payment Terms still publishes signing_keys.
+    earlier = TermsAgentProfileServer(
+      port=0,
+      webhook_port=8284,
+      ucp_version="2026-04-08",
+      signing_keys=[key.jwk],
+    ).render_terms_profile()
+    self.assertEqual(earlier["signing_keys"], [key.jwk])
+    self.assertNotIn(PT_CAPABILITY, earlier["ucp"]["capabilities"])
+
+    # Without request signing, no key array is added and terms remain intact.
+    plain = TermsAgentProfileServer(
+      port=0,
+      webhook_port=8284,
+      ucp_version="2026-08-25",
+    ).render_terms_profile()
+    self.assertNotIn("keys", plain)
+    self.assertIn(PT_CAPABILITY, plain["ucp"]["capabilities"])
+
+  def test_ap2_and_terms_suites_forward_signing_key_to_agent_server(self):
+    """Ap2MandateTest and PaymentTermsTest start servers with signing_keys."""
+
+    class _Ap2Probe(ap2_test_mod.Ap2MandateTest):
+      def test_noop(self):
+        pass
+
+    class _TermsProbe(terms_test_mod.PaymentTermsTest):
+      def test_noop(self):
+        pass
+
+    cases = (
+      (
+        _Ap2Probe,
+        Ap2AgentProfileServer,
+        Ap2AgentProfileServer.AP2_PROFILE_PATH,
+      ),
+      (
+        _TermsProbe,
+        TermsAgentProfileServer,
+        TermsAgentProfileServer.TERMS_PROFILE_PATH,
+      ),
+    )
+    for probe_cls, server_cls, path in cases:
+      with self.subTest(suite=probe_cls.__name__):
+        key = generate_signing_key()
+        port = _free_port()
+        probe = probe_cls("test_noop")
+        probe.conformance_config = {"ucp_version": "2026-08-25"}
+        probe.signing_key = key
+        with flagsaver.flagsaver(
+          mock_agent_port=port,
+          webhook_base_url="https://hooks.example",
+        ):
+          probe._start_agent_server()
+          try:
+            self.assertIsInstance(probe.agent_server, server_cls)
+            resp = httpx.get(f"http://localhost:{port}{path}")
+            self.assertEqual(resp.status_code, 200)
+            profile = resp.json()
+            self.assertIn(key.jwk, profile["keys"])
+            self.assertIn("https://hooks.example", str(profile))
+          finally:
+            probe.doCleanups()
 
 
 class SigningConfigurationTest(absltest.TestCase):
