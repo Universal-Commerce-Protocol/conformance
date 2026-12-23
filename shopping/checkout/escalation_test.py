@@ -35,11 +35,14 @@ that never escalates on this path skips the test rather than failing it.
 """
 
 from typing import Any
-from urllib.parse import urlsplit
 
 from absl.testing import absltest
 from framework.decorators import partly, requires_capability, spec_assert
-from shopping.base import ShoppingIntegrationTestBase, get_valid_payment_payload
+from shopping.base import (
+  ShoppingIntegrationTestBase,
+  absolute_https_url_problems,
+  get_valid_payment_payload,
+)
 
 _CHECKOUT_CAPABILITY = "dev.ucp.shopping.checkout"
 
@@ -121,44 +124,56 @@ class CheckoutEscalationTest(ShoppingIntegrationTestBase):
         f"(statuses seen: {[(s, b.get('status')) for s, b in observed]})"
       )
 
+    local_http = self.reached_over_local_http()
+    unchecked_local_urls: list[str] = []
+    subtest_failed = False
     for step, body in escalated:
       with self.subTest(step=step):
-        continue_url = body.get("continue_url")
-        self.assertTrue(
-          continue_url,
-          f"{step} returned requires_escalation without continue_url",
-        )
-        self.assertIsInstance(
-          continue_url,
-          str,
-          f"{step} returned continue_url {continue_url!r}, which is not a "
-          "string",
-        )
-        parts = urlsplit(continue_url)
-        self.assertTrue(
-          parts.scheme == "https" and parts.hostname,
-          f"{step} returned continue_url {continue_url!r}, which is not an "
-          "absolute HTTPS URL",
-        )
-        messages = body.get("messages")
-        if messages is None:
-          messages = []
-        self.assertIsInstance(
-          messages,
-          list,
-          f"{step} returned messages {messages!r}, which is not a list",
-        )
-        severities = {
-          m.get("severity")
-          for m in messages
-          if isinstance(m, dict) and m.get("type") == "error"
-        }
-        self.assertTrue(
-          severities & _ESCALATION_SEVERITIES,
-          f"{step} returned requires_escalation with no message of severity "
-          f"requires_buyer_input or requires_buyer_review: "
-          f"{body.get('messages')}",
-        )
+        try:
+          continue_url = body.get("continue_url")
+          self.assertTrue(
+            continue_url,
+            f"{step} returned requires_escalation without continue_url",
+          )
+          where = f"{step} continue_url"
+          self.assert_no_problems(
+            absolute_https_url_problems(
+              continue_url, where=where, local_http_ok=local_http
+            ),
+            f"{step} returned continue_url {continue_url!r}, which is not an "
+            "absolute HTTPS URL",
+          )
+          if absolute_https_url_problems(continue_url, where=where):
+            unchecked_local_urls.append(continue_url)
+          messages = body.get("messages")
+          if messages is None:
+            messages = []
+          self.assertIsInstance(
+            messages,
+            list,
+            f"{step} returned messages {messages!r}, which is not a list",
+          )
+          severities = {
+            m.get("severity")
+            for m in messages
+            if isinstance(m, dict) and m.get("type") == "error"
+          }
+          self.assertTrue(
+            severities & _ESCALATION_SEVERITIES,
+            f"{step} returned requires_escalation with no message of severity "
+            f"requires_buyer_input or requires_buyer_review: "
+            f"{body.get('messages')}",
+          )
+        except Exception:
+          subtest_failed = True
+          raise
+    if unchecked_local_urls and not subtest_failed:
+      self.skip_environment(
+        f"the server is reached over plain HTTP on this machine "
+        f"({self.base_url}) and builds its continue_url from that address "
+        f"({unchecked_local_urls[0]}), so the HTTPS the URL MUST use can't "
+        "be checked: serve the server over HTTPS, or test a deployed one"
+      )
 
 
 if __name__ == "__main__":
