@@ -63,6 +63,7 @@ UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
     "total_lines_destination",
     "disclosure_item_sku",
     "policy_disclosure_item_sku",
+    "recognized_eligibility_claim",
   }
 )
 
@@ -133,6 +134,7 @@ class TriggerTest(unittest.TestCase):
         },
         "disclosure_item_sku": "allergen_bouquet",
         "policy_disclosure_item_sku": "final_sale_bouquet",
+        "recognized_eligibility_claim": "com.example.store_card",
       }
     )
     context = DynamicFixtureContext(merged)
@@ -193,6 +195,7 @@ class TriggerTest(unittest.TestCase):
         "total_lines_item_sku",
         "disclosure_item_sku",
         "policy_disclosure_item_sku",
+        "recognized_eligibility_claim",
       ):
         with self.subTest(key=key, value=blank):
           ctx = DynamicFixtureContext({"test_fixtures": {key: blank}})
@@ -204,6 +207,28 @@ class TriggerTest(unittest.TestCase):
         with self.subTest(legacy_key=legacy_key, value=blank):
           ctx = DynamicFixtureContext({legacy_key: blank})
           self.assertIsNone(ctx.trigger(trigger_key))
+    for malformed in (
+      "store_card",
+      "Com.Example.Store_Card",
+      "com.example.",
+      ".com.example",
+      "com..example",
+    ):
+      with self.subTest(key="recognized_eligibility_claim", value=malformed):
+        ctx = DynamicFixtureContext(
+          {"test_fixtures": {"recognized_eligibility_claim": malformed}}
+        )
+        self.assertIsNone(ctx.trigger("recognized_eligibility_claim"))
+    self.assertEqual(
+      DynamicFixtureContext(
+        {
+          "test_fixtures": {
+            "recognized_eligibility_claim": "com.example.store_card"
+          }
+        }
+      ).trigger("recognized_eligibility_claim"),
+      "com.example.store_card",
+    )
 
     for bad_email in ("", "   ", 123, ["a@example.com"]):
       with self.subTest(email=bad_email):
