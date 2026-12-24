@@ -23,6 +23,8 @@ fixed-amount) by covering discount MUSTs the existing suite does not assert:
   DSC-021  a discount's totals[] entry is negative (total.json exclusiveMax 0)
   DSC-022  an applied discount's allocations[] sum to its amount
   DSC-027  client-supplied applied[] (response-only) must not change pricing
+  REQ-SHOPPING-DISCOUNT-0006 / 0008 / 0009  eligibility claims surface as
+           provisional discounts and are resolved at completion
 
 Server-agnostic: assertions are relative (a discount reduced the total; the
 applied code is echoed; the discount total is negative; an empty code set
@@ -284,6 +286,171 @@ class DiscountSemanticsTest(ShoppingIntegrationTestBase):
       self._code.upper(),
       applied,
       f"the first code must be replaced, not accumulated (got {applied})",
+    )
+
+
+def _total_amount(raw):
+  """Return the checkout `total` amount, or None when it is missing."""
+  entry = next(
+    (t for t in (raw.get("totals") or []) if t.get("type") == "total"), None
+  )
+  return entry.get("amount") if entry else None
+
+
+def _applied(raw):
+  """Return `discounts.applied` entries that are objects."""
+  applied = (raw.get("discounts") or {}).get("applied") or []
+  return [entry for entry in applied if isinstance(entry, dict)]
+
+
+def _pricing_changed(baseline, claimed) -> bool:
+  """Return whether the eligibility claim changed the priced checkout.
+
+  A lower order total, or a different set of discount totals, is the
+  observable effect on pricing. A business that leaves both unchanged has
+  not acted on the claim for this checkout.
+  """
+  if discount_amounts(claimed.get("totals")) != discount_amounts(
+    baseline.get("totals")
+  ):
+    return True
+  before, after = _total_amount(baseline), _total_amount(claimed)
+  return before is not None and after is not None and after < before
+
+
+def _provisional_for_claim(raw, claim: str) -> list[dict]:
+  """Return applied discounts that attribute a provisional to `claim`."""
+  return [
+    entry
+    for entry in _applied(raw)
+    if entry.get("provisional") is True and entry.get("eligibility") == claim
+  ]
+
+
+def _remaining_provisional_discounts(raw) -> list[dict]:
+  """Return applied discounts that are still marked provisional."""
+  return [entry for entry in _applied(raw) if entry.get("provisional") is True]
+
+
+@requires_capability("dev.ucp.shopping.discount")
+class DiscountEligibilityTest(ShoppingIntegrationTestBase):
+  """Provisional discounts for eligibility claims (discount.md).
+
+  Businesses choose whether to accept eligibility claims. The fixtures
+  name a claim the business recognizes and prices
+  (`recognized_eligibility_claim`); without that key the tests skip, so a
+  business that does not accept claims, including the sample server, is
+  not failed. When the claim is declared and the business ignores it
+  without changing pricing, the tests skip as not exercised: accepting
+  claims is optional, and the MUSTs apply only once a claim is accepted
+  and affects pricing.
+  """
+
+  def _checkout_with_claim(self, claim: str | None):
+    """Create a checkout, optionally carrying `claim` in context."""
+    context = {"eligibility": [claim]} if claim else None
+    return self.create_checkout_session(
+      buyer=self.DEFAULT_BUYER,
+      context=context,
+    )
+
+  def _complete_keeping_claim(self, checkout_id: str, claim: str):
+    """Drive completion while keeping `claim` on every replacement PUT.
+
+    A business may echo neither `context` nor `buyer`. The helpers that
+    prepare Complete Checkout rebuild a full-replacement body, so the
+    claim is passed explicitly. Completion itself is not required to
+    succeed: a business that cannot verify the claim MUST NOT complete,
+    which is how an unresolved claim is kept off a completed checkout.
+    """
+    context = {"eligibility": [claim]}
+    checkout_data = self.ensure_fulfillment_ready(checkout_id, context=context)
+    checkout_data = self.ensure_buyer(
+      checkout_data, self.DEFAULT_BUYER, context=context
+    )
+    response = self.attempt_complete_checkout(checkout_id)
+    self.assert_response_status(response, 200)
+    return self.settle_completion(checkout_id, response.json())
+
+  @spec_assert(
+    "REQ-SHOPPING-DISCOUNT-0006",  # accepted claims surface as provisional
+    "REQ-SHOPPING-DISCOUNT-0008",  # recognized claim that prices is applied
+  )
+  def test_recognized_claim_surfaces_provisional_discount(self):
+    """A recognized claim that changes pricing is a provisional discount.
+
+    Given a checkout created with a `context.eligibility` claim the
+    fixtures say the business recognizes and prices,
+    When the business accepts the claim and the priced total changes,
+    Then `discounts.applied` contains a matching provisional discount
+    whose `eligibility` is that claim.
+    """
+    claim = self.require_trigger("recognized_eligibility_claim")
+    baseline = self._checkout_with_claim(None)
+    claimed = self._checkout_with_claim(claim)
+    if not _pricing_changed(baseline, claimed):
+      self.skip_not_exercised(
+        "the business did not change pricing for the configured "
+        "eligibility claim"
+      )
+    matching = _provisional_for_claim(claimed, claim)
+    self.assertTrue(
+      matching,
+      "when a recognized eligibility claim affects pricing, "
+      "discounts.applied must contain a provisional discount whose "
+      f"eligibility is {claim!r} (applied: {_applied(claimed)})",
+    )
+    for entry in matching:
+      amount = entry.get("amount")
+      self.assertIsInstance(
+        amount,
+        int,
+        f"a provisional discount needs an integer amount: {entry}",
+      )
+      self.assertGreater(
+        amount,
+        0,
+        f"a provisional discount amount must be positive, got {amount}",
+      )
+
+  @spec_assert(
+    "REQ-SHOPPING-DISCOUNT-0009",  # remaining provisional claims resolved
+  )
+  def test_provisional_claims_are_resolved_at_completion(self):
+    """A completed checkout carries no remaining provisional discount.
+
+    Given a checkout whose recognized eligibility claim was surfaced as a
+    provisional discount,
+    When Complete Checkout is attempted with that claim still on the
+    resource,
+    Then either the checkout does not complete (the claim is still
+    unresolved) or it completes with no applied discount left
+    provisional.
+    """
+    claim = self.require_trigger("recognized_eligibility_claim")
+    baseline = self._checkout_with_claim(None)
+    claimed = self._checkout_with_claim(claim)
+    if not _pricing_changed(baseline, claimed):
+      self.skip_not_exercised(
+        "the business did not change pricing for the configured "
+        "eligibility claim"
+      )
+    matching = _provisional_for_claim(claimed, claim)
+    self.assertTrue(
+      matching,
+      "precondition: a recognized claim that affects pricing must "
+      f"surface a provisional discount for {claim!r} "
+      f"(applied: {_applied(claimed)})",
+    )
+    finished = self._complete_keeping_claim(claimed["id"], claim)
+    if finished.get("status") != "completed":
+      return
+    remaining = _remaining_provisional_discounts(finished)
+    self.assertEqual(
+      remaining,
+      [],
+      "at checkout completion, remaining provisional claims must be "
+      f"resolved; discounts.applied still has {remaining}",
     )
 
 
