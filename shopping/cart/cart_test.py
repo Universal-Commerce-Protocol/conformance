@@ -22,6 +22,11 @@ non-blocking Cart Actions and embedded service binding delegation:
     contents and MUST ignore overlapping fields in the checkout payload.
     Checked for the line items and for the buyer, two of the three cart
     contents the page says initialize the checkout.
+    Both checks apply up to 2026-08-25: ucp#1052 replaced the rule.
+  * After ucp#1052 (outside the catalog until it is refreshed): conversion
+    by reference sends `cart_id` alone. The business MUST reject a request
+    that adds `line_items` or `buyer`, without creating a checkout, and
+    accepts request-scoped `signals` and `attribution`.
   * CART-0005: a second conversion of a cart whose checkout is still
     incomplete MUST return that checkout.
   * CART-0010: an outstanding Action on a cart is non-blocking and MUST NOT
@@ -49,7 +54,12 @@ from typing import Any
 
 from absl.testing import absltest
 from framework.base_test import flag_value
-from framework.decorators import partly, requires_capability, spec_assert
+from framework.decorators import (
+  outside_catalog,
+  partly,
+  requires_capability,
+  spec_assert,
+)
 from framework.outcomes import CAPABILITY, skip_reason
 from shopping.base import (
   ShoppingIntegrationTestBase,
@@ -208,6 +218,7 @@ class CartTest(ShoppingIntegrationTestBase):
     Then the checkout holds the cart's lines (CART-0003), not the
     payload's (CART-0004).
     """
+    self._skip_if_by_reference()
     sku = self.fixture_ctx.get_test_sku()
     cart = self.create_cart(quantity=2)
     cart_bag = self.line_item_bag(cart)
@@ -253,6 +264,7 @@ class CartTest(ShoppingIntegrationTestBase):
     it was created with leaves nothing to initialize the checkout with, so
     the test skips as not exercised (no rule makes a cart keep its buyer).
     """
+    self._skip_if_by_reference()
     cart = self.create_cart(buyer=_CART_BUYER)
     cart_buyer = cart.get("buyer")
     if (
@@ -317,6 +329,79 @@ class CartTest(ShoppingIntegrationTestBase):
       "a second conversion must return the existing checkout (cart.md: if an "
       "incomplete checkout already exists for the cart_id, the business MUST "
       "return it rather than creating a new one)",
+    )
+
+  @outside_catalog(
+    "cart.md, Cart-to-Checkout Conversion (changed by ucp#1052, after the "
+    "catalog's commit): the business MUST reject as invalid, without "
+    "creating a checkout, a request that supplies line_items alongside "
+    "cart_id"
+  )
+  def test_conversion_rejects_line_items_beside_cart_id(self) -> None:
+    """Line items sent with cart_id are refused and create no checkout.
+
+    Given a cart holding two of the item,
+    When Create Checkout carries its cart_id and line_items asking for nine,
+    Then the request is refused with no checkout in the response, and a
+    clean conversion afterwards holds the cart's lines.
+    """
+    self._skip_unless_by_reference()
+    sku = self.fixture_ctx.get_test_sku()
+    cart = self.create_cart(quantity=2)
+    self._assert_refused_beside_cart_id(
+      cart, "line_items", [{"item": {"id": sku}, "quantity": 9}]
+    )
+
+  @outside_catalog(
+    "cart.md, Cart-to-Checkout Conversion (changed by ucp#1052, after the "
+    "catalog's commit): the business MUST reject as invalid, without "
+    "creating a checkout, a request that supplies buyer alongside cart_id"
+  )
+  def test_conversion_rejects_buyer_beside_cart_id(self) -> None:
+    """A buyer sent with cart_id is refused and creates no checkout.
+
+    Given a cart,
+    When Create Checkout carries its cart_id and a buyer,
+    Then the request is refused with no checkout in the response, and a
+    clean conversion afterwards does not carry that buyer.
+    """
+    self._skip_unless_by_reference()
+    cart = self.create_cart(buyer=_CART_BUYER)
+    checkout = self._assert_refused_beside_cart_id(
+      cart, "buyer", _PAYLOAD_BUYER
+    )
+    self.assertNotEqual(
+      (checkout.get("buyer") or {}).get("email"),
+      _PAYLOAD_BUYER["email"],
+      "the refused request's buyer reached the checkout a clean conversion "
+      f"returned: {checkout.get('buyer')!r}",
+    )
+
+  @outside_catalog(
+    "cart.md, Cart-to-Checkout Conversion (changed by ucp#1052, after the "
+    "catalog's commit): the platform MAY include request-scoped signals and "
+    "attribution alongside cart_id"
+  )
+  def test_conversion_accepts_signals_and_attribution_beside_cart_id(
+    self,
+  ) -> None:
+    """Signals and attribution may travel with cart_id.
+
+    Given a cart,
+    When Create Checkout carries its cart_id, signals and attribution,
+    Then a checkout is created and holds the cart's lines.
+    """
+    self._skip_unless_by_reference()
+    cart = self.create_cart(quantity=2)
+    checkout = self.convert_cart(
+      cart["id"],
+      signals={"dev.ucp.user_agent": "ucp-conformance"},
+      attribution={"utm_source": "ucp-conformance"},
+    )
+    self.assertEqual(
+      self.line_item_bag(checkout),
+      self.line_item_bag(cart),
+      "a conversion with signals and attribution must hold the cart's lines",
     )
 
   # ── cart.md, Overview: Actions ───────────────────────────────────────────
@@ -488,6 +573,64 @@ class CartTest(ShoppingIntegrationTestBase):
     self.assert_embedded_service_binding(
       cart, rule_id="CART-0030", where="Create Cart"
     )
+
+  def _assert_refused_beside_cart_id(
+    self, cart: dict[str, Any], field: str, value: Any
+  ) -> dict[str, Any]:
+    """Assert a conversion adding `field` is refused; return a clean one."""
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json={"cart_id": cart["id"], field: value},
+      headers=self.get_headers(),
+    )
+    about = f"{field} alongside cart_id (cart.md, after ucp#1052)"
+    self.assert_business_error(
+      response,
+      about=about,
+      paths=(f"$.{field}", "$.cart_id"),
+      words=(field, "cart_id"),
+    )
+    if response.status_code < 400:
+      self.assertNotIn(
+        "id",
+        response.json(),
+        f"a refusal of {about} must not create a checkout; the response "
+        "carries one",
+      )
+    # A checkout the refused request left behind would come back here.
+    checkout = self.convert_cart(cart["id"])
+    self.assertEqual(
+      self.line_item_bag(checkout),
+      self.line_item_bag(cart),
+      f"after refusing {about}, a clean conversion must hold the cart's lines",
+    )
+    return checkout
+
+  def _skip_if_by_reference(self) -> None:
+    """Skip for a server that implements ucp#1052, which replaced the rule."""
+    gating = str(flag_value("version_gating") or "on").strip().lower()
+    if gating != "off" and self.converts_by_reference():
+      self.skip_not_applicable(
+        "the server implements the specification after v2026-08-25, where "
+        "ucp#1052 replaced ignoring overlapping fields with refusing them"
+      )
+
+  def _skip_unless_by_reference(self) -> None:
+    """Skip for a server on 2026-08-25 or earlier.
+
+    ucp#1052 is in no release yet, so there is no release to give
+    `skip_unless_server_implements`.
+    """
+    gating = str(flag_value("version_gating") or "on").strip().lower()
+    if (
+      gating != "off"
+      and self.server_profile is not None
+      and not self.converts_by_reference()
+    ):
+      self.skip_not_applicable(
+        f"the server implements {self.advertised_release(_CART, _CHECKOUT)}; "
+        "ucp#1052 added these rules on main after v2026-08-25"
+      )
 
 
 if __name__ == "__main__":

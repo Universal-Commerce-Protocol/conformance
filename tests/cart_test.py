@@ -25,7 +25,8 @@ from framework.outcomes import CAPABILITY, NO_TRIGGER, NOT_EXERCISED
 import httpx
 from shopping import base
 from shopping.cart import cart_test
-from tests.strict_store import ENDPOINT, ORIGIN, failure, skipped
+from framework.outcomes import NOT_APPLICABLE_PREFIX
+from tests.strict_store import ENDPOINT, ORIGIN, _error, failure, skipped
 
 
 def _profile(
@@ -79,6 +80,7 @@ class _CartStore:
     block_action_update: bool = False,
     embedded_delegate: list[str] | None = None,
     embedded_without_delegate: bool = False,
+    by_reference: str | None = None,
   ) -> None:
     self.use_payload_lines = use_payload_lines
     self.split_and_expand_bundle = split_and_expand_bundle
@@ -96,6 +98,8 @@ class _CartStore:
     self.block_action_update = block_action_update
     self.embedded_delegate = embedded_delegate
     self.embedded_without_delegate = embedded_without_delegate
+    # ucp#1052 conversion: None ignores overlap, else how state is refused.
+    self.by_reference = by_reference
     self.carts: dict[str, dict[str, Any]] = {}
     self.cart_checkouts: dict[str, dict[str, Any]] = {}
     self.requests: list[httpx.Request] = []
@@ -258,12 +262,31 @@ class _CartStore:
 
   def _convert_cart(self, body: dict[str, Any]) -> httpx.Response:
     cart_id = body["cart_id"]
+    refused = [k for k in ("line_items", "buyer", "context") if k in body]
+    if self.by_reference == "reject_extras":
+      refused += [k for k in ("signals", "attribution") if k in body]
+    mode = self.by_reference if refused else None
+    if mode in ("reject", "reject_extras"):
+      return httpx.Response(
+        400, json={"detail": f"{refused[0]} is not allowed with cart_id"}
+      )
+    if mode == "reject_in_band":
+      return httpx.Response(
+        200,
+        json={
+          "ucp": {"version": "2026-08-25", "status": "error"},
+          "messages": [
+            _error("invalid", f"$.{refused[0]}", "not allowed with cart_id")
+          ],
+        },
+      )
     if self.idempotent_convert and cart_id in self.cart_checkouts:
       return httpx.Response(
         200, json=copy.deepcopy(self.cart_checkouts[cart_id])
       )
     cart = self.carts[cart_id]
-    if self.use_payload_lines and body.get("line_items"):
+    payload_wins = self.use_payload_lines or mode == "create_then_reject"
+    if payload_wins and body.get("line_items"):
       lines = self._build_lines(body["line_items"])
     elif self.split_and_expand_bundle:
       sku = cart["line_items"][0]["item"]["id"]
@@ -287,7 +310,9 @@ class _CartStore:
       "line_items": lines,
       "totals": copy.deepcopy(cart["totals"]),
     }
-    if self.use_payload_buyer and body.get("buyer"):
+    if (self.use_payload_buyer or mode == "create_then_reject") and body.get(
+      "buyer"
+    ):
       checkout["buyer"] = dict(body["buyer"])
     elif (
       self.merge_payload_first_name and cart.get("buyer") and body.get("buyer")
@@ -314,6 +339,12 @@ class _CartStore:
       elif self.carry_discount_mode == "auto_total_only":
         checkout["totals"] = self._totals_for(lines, discount=200)
     self.cart_checkouts[cart_id] = checkout
+    if mode == "create_then_reject":
+      return httpx.Response(400, json={"detail": f"{refused[0]} not allowed"})
+    if mode == "reject_with_checkout":
+      view = copy.deepcopy(checkout)
+      view["messages"] = [_error("invalid", f"$.{refused[0]}", "not allowed")]
+      return httpx.Response(200, json=view)
     return httpx.Response(201, json=copy.deepcopy(checkout))
 
 
@@ -953,6 +984,90 @@ class CartSuiteTestsTest(unittest.TestCase):
       missing_delegate.test_embedded_cart_response_includes_config_delegate
     )
     self.assertIn("CART-0030", message)
+
+
+_REJECTS_LINES = "test_conversion_rejects_line_items_beside_cart_id"
+_REJECTS_BUYER = "test_conversion_rejects_buyer_beside_cart_id"
+_ACCEPTS_EXTRAS = (
+  "test_conversion_accepts_signals_and_attribution_beside_cart_id"
+)
+_IGNORES_LINES = "test_conversion_uses_cart_contents_over_payload"
+_IGNORES_BUYER = "test_conversion_uses_cart_buyer_over_payload"
+_AFTER_1052 = "2027-01-07"  # any release date after 2026-08-25
+
+
+class ConversionByReferenceTest(unittest.TestCase):
+  """Tests for the ucp#1052 conversion checks and their version gate."""
+
+  def run_on(self, method, store, version=_AFTER_1052):
+    """Return the suite test method, wired to the store."""
+    case = _wired_cart_test(method, store, profile=_profile(version=version))
+    return getattr(case, method)
+
+  def conversions(self, store):
+    """Return the Create Checkout bodies the store received."""
+    return [
+      json.loads(r.content)
+      for r in store.requests
+      if r.url.path.endswith("/checkout-sessions")
+    ]
+
+  def test_helper_sends_cart_id_alone_after_1052(self):
+    """Test the conversion body on each side of the gate."""
+    new = _CartStore(by_reference="reject")
+    self.run_on("test_second_conversion_returns_the_existing_checkout", new)()
+    self.assertTrue(all(set(b) == {"cart_id"} for b in self.conversions(new)))
+    old = _CartStore()
+    self.run_on(
+      "test_second_conversion_returns_the_existing_checkout", old, "2026-08-25"
+    )()
+    self.assertTrue(
+      all(b.get("line_items") == [] for b in self.conversions(old))
+    )
+
+  def test_conforming_stores_pass(self):
+    """Test a store that refuses over 4xx or in band passes every check."""
+    for mode in ("reject", "reject_in_band"):
+      for method in (_REJECTS_LINES, _REJECTS_BUYER, _ACCEPTS_EXTRAS):
+        with self.subTest(mode=mode, method=method):
+          self.run_on(method, _CartStore(by_reference=mode))()
+
+  def test_faults_fail(self):
+    """Test each way to break the rule fails its check."""
+    for method, mode, message in (
+      (_REJECTS_LINES, None, "refusal"),
+      (_REJECTS_BUYER, None, "refusal"),
+      (_REJECTS_LINES, "reject_with_checkout", "must not create a checkout"),
+      (_REJECTS_BUYER, "reject_with_checkout", "must not create a checkout"),
+      (_REJECTS_LINES, "create_then_reject", "must hold the cart's lines"),
+      (_REJECTS_BUYER, "create_then_reject", "buyer reached the checkout"),
+      (_ACCEPTS_EXTRAS, "reject_extras", "400"),
+    ):
+      with self.subTest(method=method, mode=mode):
+        self.assertIn(
+          message, failure(self.run_on(method, _CartStore(by_reference=mode)))
+        )
+
+  def test_version_gate(self):
+    """Test each side's checks skip on the other side, unless gating is off."""
+    for method, version in (
+      (_REJECTS_LINES, "2026-08-25"),
+      (_REJECTS_BUYER, "2026-08-25"),
+      (_ACCEPTS_EXTRAS, "2026-08-25"),
+      (_IGNORES_LINES, _AFTER_1052),
+      (_IGNORES_BUYER, _AFTER_1052),
+    ):
+      with (
+        self.subTest(method=method),
+        self.assertRaisesRegex(unittest.SkipTest, NOT_APPLICABLE_PREFIX),
+      ):
+        self.run_on(method, _CartStore(), version)()
+    with flagsaver.flagsaver(version_gating="off"):
+      self.run_on(_IGNORES_LINES, _CartStore())()
+      self.assertIn(
+        "refusal",
+        failure(self.run_on(_REJECTS_LINES, _CartStore(), "2026-08-25")),
+      )
 
 
 if __name__ == "__main__":
