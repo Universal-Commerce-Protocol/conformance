@@ -40,7 +40,7 @@ from framework.base_test import (
   merged_headers,
   redact_secrets,
 )
-from framework.decorators import requires_capability
+from framework.decorators import VERSION_RE, requires_capability
 from framework.outcomes import CAPABILITY, skip_reason
 import httpx
 from ucp_sdk.models.schemas import payment_handler
@@ -3363,13 +3363,33 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       headers=self.get_headers(),
     )
 
+  def converts_by_reference(self) -> bool:
+    """Return whether the server takes `cart_id` alone on conversion.
+
+    ucp#1052 (on main after v2026-08-25, in no release yet) makes the
+    platform send `cart_id` without other checkout state, and the business
+    reject a request that adds any. A server that advertises 2026-08-25 or
+    earlier keeps the older rule; one whose profile is not known is taken
+    to keep it too, as `server_implements` takes it.
+    """
+    if self.server_profile is None:
+      return False
+    advertised = self.advertised_release(
+      "dev.ucp.shopping.cart", "dev.ucp.shopping.checkout"
+    )
+    return not (
+      advertised and VERSION_RE.match(advertised) and advertised <= "2026-08-25"
+    )
+
   def convert_cart(self, cart_id: str, **payload: Any) -> dict[str, Any]:
     """Create a checkout from a cart; return the checkout.
 
     cart.md (Cart-to-Checkout Conversion): the platform passes `cart_id` in
-    the Create Checkout request, MUST include `line_items` and SHOULD set it
-    to an empty array. Each call sends a fresh Idempotency-Key, so a second
-    conversion is a new request, not a replay.
+    the Create Checkout request. Up to 2026-08-25 it MUST include
+    `line_items` and SHOULD set it to an empty array; after ucp#1052 it
+    sends `cart_id` alone (see `converts_by_reference`). Each call sends a
+    fresh Idempotency-Key, so a second conversion is a new request, not a
+    replay.
 
     Args:
       cart_id: The cart to convert.
@@ -3380,7 +3400,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       The checkout entity, as the server returned it.
 
     """
-    body: dict[str, Any] = {"cart_id": cart_id, "line_items": []}
+    body: dict[str, Any] = {"cart_id": cart_id}
+    if not self.converts_by_reference():
+      body["line_items"] = []
     body.update(payload)
     response = self.client.post(
       self.get_shopping_url("/checkout-sessions"),
