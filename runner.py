@@ -73,6 +73,7 @@ SUITE_REGISTRY: dict[str, list[str]] = {
     "shopping.checkout.field_ownership_test",
     "shopping.checkout.credential_response_test",
     "shopping.checkout.nested_line_items_test",
+    "shopping.checkout.complete_terms_test",
     "shopping.checkout.mcp_test",
     "shopping.cart.mcp_test",
     "shopping.catalog.mcp_test",
