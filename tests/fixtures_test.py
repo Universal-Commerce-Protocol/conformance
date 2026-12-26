@@ -53,6 +53,7 @@ UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
   {
     "action_item_sku",
     "bundle_item",
+    "unverifiable_eligibility_claim",
     "catalog_product_with_options",
     "catalog_variant",
     "catalog_unit_price_item_sku",
@@ -113,6 +114,7 @@ class TriggerTest(unittest.TestCase):
       {
         "action_item_sku": "warranty_registration_bouquet",
         "bundle_item": "gift_basket",
+        "unverifiable_eligibility_claim": "com.example.store_card",
         "catalog_product_with_options": {
           "id": "prod_runner",
           "selected": [{"name": "Color", "label": "Blue"}],
@@ -165,6 +167,7 @@ class TriggerTest(unittest.TestCase):
           "catalog_product_with_options": {"id": "prod_runner"},
           "catalog_variant": {"product_id": "prod_runner"},
           "catalog_search_default_page_size": 0,
+          "unverifiable_eligibility_claim": "store card",
         }
       }
     )
@@ -176,6 +179,7 @@ class TriggerTest(unittest.TestCase):
       "catalog_product_with_options",
       "catalog_variant",
       "catalog_search_default_page_size",
+      "unverifiable_eligibility_claim",
     ):
       with self.subTest(key=key):
         self.assertIsNone(context.trigger(key))
@@ -186,6 +190,7 @@ class TriggerTest(unittest.TestCase):
         "valid_fixed_discount_code",
         "free_shipping_item_sku",
         "bundle_item",
+        "unverifiable_eligibility_claim",
         "action_item_sku",
         "catalog_unit_price_item_sku",
         "unit_price_item_sku",

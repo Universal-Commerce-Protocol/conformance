@@ -12,7 +12,11 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-"""Conformance test for eligibility claims that a business does not recognize.
+"""Conformance tests for eligibility claims at completion.
+
+`UnverifiedEligibilityClaimTest` covers a claim the business accepts and cannot
+verify, which must stop the completion. The rest of this text is about
+`CheckoutEligibilityTest` and a claim the business does not recognize.
 
 checkout.md "Eligibility Verification at Completion" says platforms provide
 `context.eligibility`, that these are claims rather than verified facts, and
@@ -49,6 +53,8 @@ from absl.testing import absltest
 from framework.decorators import requires_capability
 from framework.decorators import spec_assert
 from shopping.base import ShoppingIntegrationTestBase
+from shopping.base import describe_messages
+from shopping.base import error_messages
 
 _CHECKOUT_CAPABILITY = "dev.ucp.shopping.checkout"
 
@@ -107,6 +113,67 @@ class CheckoutEligibilityTest(ShoppingIntegrationTestBase):
     self.complete_checkout_session(
       checkout_id, context={"eligibility": [_UNRECOGNIZED_CLAIM]}
     )
+
+
+@requires_capability(_CHECKOUT_CAPABILITY)
+class UnverifiedEligibilityClaimTest(ShoppingIntegrationTestBase):
+  """An accepted claim the business cannot verify stops the completion."""
+
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0047",  # accepted claims resolved before completing
+    "REQ-SHOPPING-CHECKOUT-0051",  # an unverified one results in an error
+    "REQ-SHOPPING-CHECKOUT-0052",  # no completion with an unresolved claim
+    "REQ-SHOPPING-CHECKOUT-0053",  # eligibility_invalid, severity recoverable
+  )
+  def test_unverified_eligibility_claim_stops_the_completion(self) -> None:
+    """A claim that fails verification is reported and no order is placed.
+
+    Given a checkout with a claim the business accepts and that nothing this
+    test sends can prove,
+    When Complete Checkout is called with the claim still in place,
+    Then the checkout does not complete and `messages` carries a recoverable
+    `eligibility_invalid` error.
+    """
+    claim = self.require_trigger("unverifiable_eligibility_claim")
+    context = {"eligibility": [claim]}
+    checkout_data = self.create_checkout_session(
+      buyer=self.DEFAULT_BUYER, context=context
+    )
+    if any(
+      message.get("code") == "eligibility_not_accepted"
+      for message in checkout_data.get("messages") or []
+    ):
+      self.skip_no_trigger(
+        "an unverifiable_eligibility_claim the business accepts (it answered "
+        f"{claim!r} with eligibility_not_accepted)"
+      )
+    checkout_id = checkout_data["id"]
+    # A PUT without `context` would rescind the claim, see `ensure_buyer`.
+    self.ensure_buyer(checkout_data, context=context)
+    response = self.attempt_complete_checkout(checkout_id)
+    # Business outcomes, errors included, are HTTP 200 (checkout/rest.md).
+    self.assert_response_status(response, 200)
+    body = self.settle_completion(checkout_id, response.json())
+
+    self.assertNotEqual(
+      body.get("status"),
+      "completed",
+      f"the business completed the checkout with {claim!r} unverified",
+    )
+    errors = error_messages(body)
+    invalid = [m for m in errors if m.get("code") == "eligibility_invalid"]
+    self.assertTrue(
+      invalid,
+      f"Complete Checkout returned status {body.get('status')!r} without an "
+      f"eligibility_invalid error; the business reported:\n"
+      f"{describe_messages(errors)}",
+    )
+    for message in invalid:
+      self.assertEqual(
+        message.get("severity"),
+        "recoverable",
+        f"an eligibility_invalid error must be recoverable: {message}",
+      )
 
 
 if __name__ == "__main__":
