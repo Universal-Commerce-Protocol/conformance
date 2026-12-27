@@ -46,6 +46,10 @@ def resource_urls(body: dict[str, Any]) -> list[tuple[str, Any]]:
     (f"line_items[{i}].item.image_url", line["item"].get("image_url"))
     for i, line in enumerate(body.get("line_items") or [])
   ]
+  found += [
+    (f"policies[{i}].url", policy.get("url"))
+    for i, policy in enumerate(body.get("policies") or [])
+  ]
   for i, message in enumerate(body.get("messages") or []):
     found += [
       (f"messages[{i}].{k}", message.get(k)) for k in ("url", "image_url")
@@ -67,15 +71,16 @@ class HttpsUrlsTest(ShoppingIntegrationTestBase):
 
   @outside_catalog(
     "common/types/https_url.json (added by ucp#1176, after the catalog's "
-    "commit): links[].url, item.image_url, the warning message url and "
-    "image_url, and order.permalink_url are absolute HTTPS URLs"
+    "commit): links[].url, item.image_url, policies[].url, the warning "
+    "message url and image_url, and order.permalink_url are absolute HTTPS "
+    "URLs"
   )
   def test_resource_urls_use_https(self) -> None:
     """Test that the URLs a checkout carries are absolute HTTPS URLs.
 
     Given a checkout created and then completed,
-    When either response carries a link, an item image, a message URL or
-    an order permalink,
+    When either response carries a link, an item image, a policy URL, a
+    message URL or an order permalink,
     Then every one of them is an absolute HTTPS URL.
     """
     self._skip_unless_stated()

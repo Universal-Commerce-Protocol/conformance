@@ -28,7 +28,7 @@ from shopping.checkout import https_urls_test
 from tests.strict_store import ORIGIN, StrictStore, failure, skipped, wired
 
 METHOD = "test_resource_urls_use_https"
-FIELDS = ("link", "image", "message", "permalink")
+FIELDS = ("link", "image", "policy", "message", "permalink")
 
 
 class UrlStore(StrictStore):
@@ -50,6 +50,8 @@ class UrlStore(StrictStore):
       body["messages"] = (
         [warning | {"url": u["message"]}] if u["message"] else []
       )
+      policy = {"type": "returns", "description": "x", "url": u["policy"]}
+      body["policies"] = [policy] if u["policy"] else []
       for line in body["line_items"]:
         line["item"]["image_url"] = u["image"]
       if body.get("order"):
@@ -77,6 +79,7 @@ class HttpsUrlsTest(unittest.TestCase):
     paths = {
       "link": "links[0].url",
       "image": "line_items[0].item.image_url",
+      "policy": "policies[0].url",
       "message": "messages[0].url",
       "permalink": "Complete Checkout order.permalink_url",
     }
@@ -95,7 +98,9 @@ class HttpsUrlsTest(unittest.TestCase):
       failure(
         self.check(UrlStore(link="http://x.example"), version="2026-08-25")
       )
-    none = UrlStore(link=None, image=None, message=None, permalink=None)
+    none = UrlStore(
+      link=None, image=None, policy=None, message=None, permalink=None
+    )
     self.assertEqual(skipped(self.check(none))[0], NOT_EXERCISED)
     local = "http://localhost:8182"
     store = UrlStore(permalink=f"{local}/orders/1")
