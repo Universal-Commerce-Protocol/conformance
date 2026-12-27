@@ -139,46 +139,22 @@ def _booking_session(
   return session
 
 
-def _completed_booking(
-  *,
-  accepted_term: dict[str, Any] | None = None,
-  omit_accepted: bool = False,
-  total: int = 50000,
-  adjustments: list[dict[str, Any]] | None = None,
-  complete_terms: list[dict[str, Any]] | None = None,
-  complete_selected_id: str | None = None,
-  messages: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-  """Build a completed lodging booking response."""
-  payment: dict[str, Any] = {}
-  if complete_terms is not None:
-    payment["terms"] = complete_terms
-  if complete_selected_id is not None:
-    payment["selected_term_id"] = complete_selected_id
-  if not omit_accepted:
-    payment["accepted_term"] = (
-      _deposit_term() if accepted_term is None else accepted_term
-    )
-  body: dict[str, Any] = {
-    "id": "bkg_1",
-    "status": "completed",
-    "currency": "USD",
-    "totals": [{"type": "total", "amount": total}],
-    "payment": payment,
-    "confirmation": {"id": "conf_1"},
-  }
-  if adjustments is not None:
-    body["adjustments"] = adjustments
-  if messages is not None:
-    body["messages"] = messages
+def _completed_booking(**overrides: Any) -> dict[str, Any]:
+  """Build a completed lodging booking response.
+
+  payment_terms.json extends lodging booking with payment.terms and
+  payment.selected_term_id only, so the booking carries no accepted_term.
+  """
+  body = _booking_session(status="completed", **overrides)
+  body["confirmation"] = {"id": "conf_1"}
   return body
 
 
 def _make_lodging_probe(
   handler,
   *,
-  skip_completed_record: bool = False,
   completed_record: dict[str, Any] | None = None,
+  session_is_record: bool = True,
 ):
   """Create a minimal non-shopping PaymentTermsTestMixin probe."""
 
@@ -211,6 +187,7 @@ def _make_lodging_probe(
 
     session_noun = "booking"
     completed_record_noun = "booking"
+    completed_session_is_record = session_is_record
     terms_profile_server = _LodgingTermsAgentProfileServer
 
     def _create_terms_session(self, *, ready_for_complete: bool = False):
@@ -244,13 +221,11 @@ def _make_lodging_probe(
       return resp.json()
 
     def _resolve_completed_record(self, complete_data):
-      if skip_completed_record:
-        self.skipTest("lodging server does not project accepted_term yet")
-      return (
-        complete_data
-        if completed_record is None
-        else copy.deepcopy(completed_record)
-      )
+      if completed_record is not None:
+        return copy.deepcopy(completed_record)
+      resp = self.client.get(f"/booking-sessions/{complete_data['id']}")
+      self.assertEqual(resp.status_code, 200)
+      return resp.json()
 
   probe = LodgingPaymentTermsProbe()
   client = httpx.Client(
@@ -267,8 +242,9 @@ def _run_lodging_test(
   create_session: dict[str, Any] | None = None,
   on_put=None,
   complete_response: dict[str, Any] | None = None,
+  reread_response: dict[str, Any] | None = None,
   completed_record: dict[str, Any] | None = None,
-  skip_completed_record: bool = False,
+  session_is_record: bool = True,
 ) -> None:
   """Run one PaymentTermsTestMixin test against a lodging MockTransport."""
   state = {
@@ -303,12 +279,16 @@ def _run_lodging_test(
       return httpx.Response(200, json=updated)
     if request.method == "POST" and path == "/booking-sessions/bkg_1/complete":
       return httpx.Response(200, json=completed)
+    if request.method == "GET" and path == "/booking-sessions/bkg_1":
+      return httpx.Response(
+        200, json=completed if reread_response is None else reread_response
+      )
     return httpx.Response(404, json={"detail": f"unexpected {path}"})
 
   probe, client = _make_lodging_probe(
     handler,
-    skip_completed_record=skip_completed_record,
     completed_record=completed_record,
+    session_is_record=session_is_record,
   )
   with client:
     getattr(probe, test_name)()
@@ -515,50 +495,163 @@ class LodgingReuseAndMutantTest(unittest.TestCase):
       on_put=in_band_refusal,
     )
 
-  def test_pt006_kills_missing_or_mutated_accepted_term_and_allows_skip(self):
-    """PT-006 catches missing/mutated accepted_term and allows domain skip."""
-    with self.assertRaisesRegex(AssertionError, "payment.accepted_term"):
-      _run_lodging_test(
-        "test_accepted_term_travels_to_completed_record",
-        complete_response=_completed_booking(omit_accepted=True),
-      )
-
-    with self.assertRaisesRegex(AssertionError, "preserve the agreed"):
-      _run_lodging_test(
-        "test_accepted_term_travels_to_completed_record",
-        complete_response=_completed_booking(
-          accepted_term=_deposit_term(amounts=(20000, 30000))
-        ),
-      )
-
-    with self.assertRaisesRegex(
-      AssertionError, "completion changed the booking total"
-    ):
-      _run_lodging_test(
-        "test_accepted_term_travels_to_completed_record",
-        complete_response=_completed_booking(total=60000),
-      )
-
-    with self.assertRaisesRegex(AssertionError, "sum to the booking total"):
-      _run_lodging_test(
-        "test_accepted_term_travels_to_completed_record",
-        completed_record=_completed_booking(total=60000),
-      )
-
-    # Post-completion adjustment does not fail PT-006 when accepted_term holds.
+  def _pt006(self, **kwargs: Any) -> None:
+    """Run PT-006 against the lodging probe."""
     _run_lodging_test(
-      "test_accepted_term_travels_to_completed_record",
-      completed_record=_completed_booking(
-        total=45000, adjustments=[{"id": "adj_1", "amount": -5000}]
-      ),
+      "test_accepted_term_travels_to_completed_record", **kwargs
     )
 
-    # A domain without an accepted_term projection can skip cleanly.
-    with self.assertRaises(unittest.SkipTest):
-      _run_lodging_test(
-        "test_accepted_term_travels_to_completed_record",
-        skip_completed_record=True,
+  def test_pt006_kills_silent_change_on_completion(self):
+    """PT-006 catches a silent term or total change in the completion."""
+    rewritten = [_deposit_term(amounts=(20000, 30000)), _full_term()]
+    cases = [
+      (
+        _completed_booking(selected_term_id="term_full"),
+        "completion changed the selected term",
+      ),
+      (
+        _completed_booking(terms=rewritten),
+        "completion changed the selected term",
+      ),
+      (
+        _completed_booking(omit_terms=True, omit_selected=True, total=60000),
+        "completion changed the booking total",
+      ),
+    ]
+    for completed, pattern in cases:
+      with (
+        self.subTest(pattern=pattern),
+        self.assertRaisesRegex(AssertionError, pattern),
+      ):
+        self._pt006(complete_response=completed)
+
+    # A warned change on completion becomes the agreed term.
+    self._pt006(
+      complete_response=_completed_booking(
+        terms=rewritten, messages=[_TERM_CHANGED_WARNING]
+      ),
+      reread_response=_completed_booking(terms=rewritten),
+    )
+
+  def test_pt006_kills_silent_change_on_reread_booking(self):
+    """PT-006 holds the re-read completed booking to the agreed term."""
+    rewritten = [_deposit_term(amounts=(20000, 30000)), _full_term()]
+    cases = [
+      (
+        _completed_booking(selected_term_id="term_full"),
+        "re-read booking changed the term agreed at completion",
+      ),
+      (
+        _completed_booking(terms=rewritten),
+        "re-read booking changed the term agreed at completion",
+      ),
+      (
+        _completed_booking(total=60000),
+        "sum to the booking total 60000",
+      ),
+      (
+        _completed_booking(omit_terms=True, omit_selected=True, total=60000),
+        "re-read booking changed the total",
+      ),
+      (
+        _completed_booking(omit_terms=True),
+        "must not carry payment.selected_term_id",
+      ),
+      (_completed_booking(terms=[]), "present but empty"),
+      (
+        _completed_booking(omit_selected=True),
+        "must carry selected_term_id",
+      ),
+      (_completed_booking(total=None), "must carry a 'total' totals entry"),
+    ]
+    for reread, pattern in cases:
+      with (
+        self.subTest(pattern=pattern),
+        self.assertRaisesRegex(AssertionError, pattern),
+      ):
+        self._pt006(reread_response=reread)
+
+    # A change the re-read reports with payment_term_changed is accepted.
+    self._pt006(
+      reread_response=_completed_booking(
+        terms=rewritten, messages=[_TERM_CHANGED_WARNING]
       )
+    )
+
+  def test_pt006_accepts_completed_booking_without_terms(self):
+    """No rule requires a completed booking to carry payment.terms."""
+    bare = _completed_booking(omit_terms=True, omit_selected=True)
+    self._pt006(complete_response=bare)
+    self._pt006(reread_response=bare)
+    # Completion omitted terms, so the re-read is held to the ready term.
+    self._pt006(complete_response=bare, reread_response=_completed_booking())
+    with self.assertRaisesRegex(AssertionError, "changed the term agreed"):
+      self._pt006(
+        complete_response=bare,
+        reread_response=_completed_booking(selected_term_id="term_full"),
+      )
+
+    # A warned omission on completion narrows to the completed total.
+    warned = _completed_booking(
+      omit_terms=True,
+      omit_selected=True,
+      total=60000,
+      messages=[_TERM_CHANGED_WARNING],
+    )
+    self._pt006(
+      complete_response=warned,
+      reread_response=_completed_booking(
+        total=60000,
+        terms=[_full_term(amount=60000)],
+        selected_term_id="term_full",
+      ),
+    )
+    with self.assertRaisesRegex(AssertionError, "changed the term agreed"):
+      self._pt006(
+        complete_response=warned, reread_response=_completed_booking()
+      )
+
+  def test_pt006_default_still_requires_accepted_term(self):
+    """Without completed_session_is_record, PT-006 reads accepted_term."""
+    self.assertFalse(
+      terms_mixin.PaymentTermsTestMixin.completed_session_is_record
+    )
+    self.assertFalse(terms_test.PaymentTermsTest.completed_session_is_record)
+    with self.assertRaisesRegex(AssertionError, "payment.accepted_term"):
+      self._pt006(session_is_record=False)
+
+    def record(term: dict[str, Any], **extra: Any) -> dict[str, Any]:
+      return {
+        "id": "rec_1",
+        "totals": [{"type": "total", "amount": 50000}],
+        "payment": {"accepted_term": term},
+        **extra,
+      }
+
+    self._pt006(
+      session_is_record=False, completed_record=record(_deposit_term())
+    )
+    with self.assertRaisesRegex(AssertionError, "preserve the agreed"):
+      self._pt006(
+        session_is_record=False,
+        completed_record=record(_deposit_term(amounts=(20000, 30000))),
+      )
+    with self.assertRaisesRegex(AssertionError, "sum to the booking total"):
+      self._pt006(
+        session_is_record=False,
+        completed_record=record(
+          _deposit_term(), totals=[{"type": "total", "amount": 60000}]
+        ),
+      )
+    # Post-completion adjustment does not fail PT-006 when accepted_term holds.
+    self._pt006(
+      session_is_record=False,
+      completed_record=record(
+        _deposit_term(),
+        totals=[{"type": "total", "amount": 45000}],
+        adjustments=[{"id": "adj_1", "amount": -5000}],
+      ),
+    )
 
   def test_pt007_validates_rfc3339_edge_cases(self):
     """PT-007 accepts lowercase t/z and leap seconds; rejects bad dates."""

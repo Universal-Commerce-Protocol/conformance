@@ -32,7 +32,9 @@ without importing ``shopping`` or SDK shopping models:
           a ``payment_term_changed`` warning in ``messages[]``
   PT-006  the accepted term travels unchanged to the completed record,
           and on an unadjusted record its schedule amounts sum to the
-          record total
+          record total; where the completed session is itself the record
+          (``completed_session_is_record``), a re-read of that session
+          keeps the term agreed at completion
   PT-007  ``due_at``, where a schedule carries one, is a parseable
           RFC 3339 date-time
 
@@ -62,6 +64,10 @@ than ``shopping-agent-test.json``, and implement the five session hooks:
   - ``_raw_selection_put(raw, term_id)``
   - ``_complete_ready_session(ready)``
   - ``_resolve_completed_record(complete_data)``
+
+Domains with no separate post-completion record, such as lodging booking,
+set ``completed_session_is_record = True`` and have
+``_resolve_completed_record`` re-read the completed session.
 """
 
 import datetime
@@ -152,6 +158,13 @@ class PaymentTermsBaseMixin:
   session_noun: str = "session"
   completed_record_noun: str = "order"
 
+  # False (default): the completed record is a separate resource that
+  # projects the agreed term as payment.accepted_term (shopping order).
+  # True: the completed session is itself the record and states the agreed
+  # term through payment.selected_term_id and payment.terms (lodging
+  # booking, which payment_terms.json extends without accepted_term).
+  completed_session_is_record: bool = False
+
   # Profile server class and optional template path used to negotiate
   # dev.ucp.common.payment.terms. Non-shopping suites override these with a
   # TermsAgentProfileServer subclass declaring their domain's TERMS_EXTENDS.
@@ -241,10 +254,13 @@ class PaymentTermsBaseMixin:
   def _resolve_completed_record(
     self, complete_data: dict[str, Any]
   ) -> dict[str, Any]:
-    """Return the post-completion record carrying ``payment.accepted_term``.
+    """Return the post-completion record PT-006 examines.
 
-    Domains that do not project ``payment.accepted_term`` onto a completed
-    record may call ``self.skipTest(...)`` here.
+    By default this is the separate record carrying
+    ``payment.accepted_term``. With ``completed_session_is_record`` set, it
+    is a fresh read of the completed session itself (for example Get
+    Booking), so PT-006 observes the persisted session rather than the
+    completion response it has already checked.
     """
     raise NotImplementedError(
       f"{type(self).__name__} must implement _resolve_completed_record"
@@ -496,6 +512,76 @@ class PaymentTermsBaseMixin:
       return None, None, complete_total
 
     return ready_term, ready_id, ready_sum
+
+  def _assert_completed_session_keeps_term(
+    self,
+    record: dict[str, Any],
+    expected_term: dict[str, Any] | None,
+    expected_id: str | None,
+    expected_sum: int,
+  ) -> None:
+    """Check a re-read completed session against the term agreed at completion.
+
+    payment_terms.json defines no ``accepted_term`` for a session that is
+    its own record, and no rule requires a completed session to carry
+    ``payment.terms``, so an omitted ``terms`` is accepted. Where the
+    re-read session carries ``terms``, the selected term's schedules sum to
+    its total, and a change from the term agreed at completion is reported
+    with a ``payment_term_changed`` warning, as on any other response.
+    """
+    noun = self.completed_record_noun
+    record_total = self._total_amount(record)
+    self.assertIsNotNone(
+      record_total, f"the re-read {noun} must carry a 'total' totals entry"
+    )
+    warnings = self._warning_codes(record)
+    terms = self._terms(record)
+    if terms is None:
+      self.assertIsNone(
+        self._selected_id(record),
+        f"the re-read {noun} must not carry payment.selected_term_id "
+        "when payment.terms is absent "
+        "(payment_terms.json: present whenever terms is, absent otherwise)",
+      )
+      if record_total != expected_sum:
+        self.assertIn(
+          PT_WARNING_CODE,
+          warnings,
+          f"the re-read {noun} changed the total from {expected_sum} to "
+          f"{record_total} without reporting a '{PT_WARNING_CODE}' warning "
+          f"(warning codes: {warnings})",
+        )
+      return
+
+    self.assertTrue(
+      terms,
+      f"the re-read {noun} payment.terms is present but empty "
+      "(terms.md: where terms is present it MUST contain at least one term)",
+    )
+    term = self._selected_term(record)
+    term_sum = self._schedule_sum(term)
+    self.assertEqual(
+      term_sum,
+      record_total,
+      f"the re-read {noun} selected term '{term.get('id')}' schedule "
+      f"amounts must sum to the {noun} total {record_total}",
+    )
+    if expected_term is None:
+      changed = term_sum != expected_sum
+      agreed: Any = expected_sum
+      observed: Any = term_sum
+    else:
+      agreed = (expected_id, self._order_term_shape(expected_term))
+      observed = (term.get("id"), self._order_term_shape(term))
+      changed = observed != agreed
+    if changed:
+      self.assertIn(
+        PT_WARNING_CODE,
+        warnings,
+        f"the re-read {noun} changed the term agreed at completion from "
+        f"{agreed} to {observed} without reporting a '{PT_WARNING_CODE}' "
+        f"warning (warning codes: {warnings})",
+      )
 
   # ── PT-001: selected_term_id present and resolving ──────────────────────
   def assert_selected_term_names_an_offered_term(self) -> None:
@@ -782,6 +868,16 @@ class PaymentTermsBaseMixin:
     schedule-sum check against the completed session total. Records
     carrying adjustments are never blanket-skipped, and credits are never
     required to be netted into totals.
+
+    With ``completed_session_is_record`` set, the completed record is a
+    re-read of the completed session and carries no
+    ``payment.accepted_term``. The completion response is checked against
+    the ready session as above, and the re-read session is then held to
+    the same session rules: where it carries ``payment.terms``, the
+    selected term's schedules sum to its total and any change from the
+    term agreed at completion is reported with a ``payment_term_changed``
+    warning. Omitting ``payment.terms`` is accepted, since no rule
+    requires a completed session to carry it.
     """
     noun = self.session_noun
     record_noun = self.completed_record_noun
@@ -813,6 +909,11 @@ class PaymentTermsBaseMixin:
       self._resolve_accepted_term_baseline(ready, complete_data)
     )
     record = self._resolve_completed_record(complete_data)
+    if self.completed_session_is_record:
+      self._assert_completed_session_keeps_term(
+        record, expected_term, expected_id, expected_sum
+      )
+      return
     record_payment = record.get("payment")
     accepted = (
       record_payment.get("accepted_term")
