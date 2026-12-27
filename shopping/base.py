@@ -3381,7 +3381,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       advertised and VERSION_RE.match(advertised) and advertised <= "2026-08-25"
     )
 
-  def convert_cart(self, cart_id: str, **payload: Any) -> dict[str, Any]:
+  def convert_cart(
+    self, cart_id: str, *, by_reference: bool = False, **payload: Any
+  ) -> dict[str, Any]:
     """Create a checkout from a cart; return the checkout.
 
     cart.md (Cart-to-Checkout Conversion): the platform passes `cart_id` in
@@ -3393,6 +3395,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
 
     Args:
       cart_id: The cart to convert.
+      by_reference: Send `cart_id` alone whatever the server advertises, for
+        checks of the ucp#1052 rule that run with gating off or an unknown
+        profile.
       **payload: Further request members, such as the overlapping fields a
         test wants the business to ignore.
 
@@ -3401,7 +3406,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
 
     """
     body: dict[str, Any] = {"cart_id": cart_id}
-    if not self.converts_by_reference():
+    if not by_reference and not self.converts_by_reference():
       body["line_items"] = []
     body.update(payload)
     response = self.client.post(

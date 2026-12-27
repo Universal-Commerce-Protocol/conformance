@@ -1048,6 +1048,19 @@ class ConversionByReferenceTest(unittest.TestCase):
           message, failure(self.run_on(method, _CartStore(by_reference=mode)))
         )
 
+  def test_new_checks_send_cart_id_alone_on_any_server(self):
+    """Test the checks pass a conforming store with gating off or no profile."""
+    for method in (_REJECTS_LINES, _REJECTS_BUYER, _ACCEPTS_EXTRAS):
+      with self.subTest(method=method, profile="unknown"):
+        store = _CartStore(by_reference="reject")
+        getattr(_wired_cart_test(method, store), method)()
+      with (
+        self.subTest(method=method, version="2026-08-25"),
+        flagsaver.flagsaver(version_gating="off"),
+      ):
+        # The store refuses `"line_items": []`, as the reference store does.
+        self.run_on(method, _CartStore(by_reference="reject"), "2026-08-25")()
+
   def test_version_gate(self):
     """Test each side's checks skip on the other side, unless gating is off."""
     for method, version in (

@@ -395,6 +395,7 @@ class CartTest(ShoppingIntegrationTestBase):
     cart = self.create_cart(quantity=2)
     checkout = self.convert_cart(
       cart["id"],
+      by_reference=True,
       signals={"dev.ucp.user_agent": "ucp-conformance"},
       attribution={"utm_source": "ucp-conformance"},
     )
@@ -598,7 +599,7 @@ class CartTest(ShoppingIntegrationTestBase):
         "carries one",
       )
     # A checkout the refused request left behind would come back here.
-    checkout = self.convert_cart(cart["id"])
+    checkout = self.convert_cart(cart["id"], by_reference=True)
     self.assertEqual(
       self.line_item_bag(checkout),
       self.line_item_bag(cart),
