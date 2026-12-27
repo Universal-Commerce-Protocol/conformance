@@ -19,7 +19,8 @@ binding's Conformance list, or a constraint of the catalog schemas. The pages
 are specification/shopping/catalog/ in the 2026-08-25 release and
 specification/catalog/ in 2026-04-08, and the rules tested are the same in
 both, except the unit-price and default page size rules, which 2026-08-25
-introduced.
+introduced. The variant condition tests check ucp#1070, which is on main after
+v2026-08-25, so they apply only to a server that advertises a newer version.
 
 The merchant names a query that returns at least one product under
 `catalog.search_query` in its conformance input. Tests that need a product
@@ -41,7 +42,8 @@ builds on the checkout tests' base and needs that capability too.
 import re
 import uuid
 from absl.testing import absltest
-from framework.base_test import BaseIntegrationTest
+from framework.base_test import BaseIntegrationTest, flag_value
+from framework.decorators import VERSION_RE
 from framework.decorators import no_rule
 from framework.decorators import partly
 from framework.decorators import requires_capability
@@ -149,6 +151,20 @@ def resolved_variant(products, identifier: str) -> dict | None:
     if by_id is None and product.get("id") == identifier and variants:
       by_id = variants[0]
   return by_id
+
+
+def condition_problem(condition) -> str | None:
+  """Return what is wrong with a variant's `condition`, or None.
+
+  ucp#1070, variant.json: a non-empty array of distinct, non-empty strings.
+  """
+  if not isinstance(condition, list) or not condition:
+    return "expected a non-empty array"
+  if not all(isinstance(label, str) and label for label in condition):
+    return "expected every label to be a non-empty string"
+  if len(set(condition)) != len(condition):
+    return "expected distinct labels"
+  return None
 
 
 def reference_unit(unit_price) -> str | None:
@@ -517,6 +533,138 @@ class CatalogSearchTest(CatalogTestBase):
         "no variant returned by /catalog/search carries `unit_price`"
       )
     self.assertFalse(problems, msg="\n".join(problems))
+
+  @no_rule(
+    "catalog/index.md, Variant, and variant.json (ucp#1070, on main after "
+    "v2026-08-25): `condition` is a non-empty array of distinct labels; "
+    "the schema states it with minItems and uniqueItems, not a keyword"
+  )
+  def test_search_variant_condition_is_distinct_labels(self) -> None:
+    """Any `condition` on a returned variant is a set of labels, not empty.
+
+    variant.json: `condition` is an array of non-empty strings with
+    minItems 1 and uniqueItems. An unstated condition is omitted, not sent
+    as an empty array (catalog/index.md, Variant). Skips as not exercised
+    when no returned variant carries `condition`.
+    """
+    self._skip_unless_condition_stated()
+    problems, checked = [], 0
+    for product in self.products_of(self.search()):
+      for variant in self.variants_of(product):
+        if "condition" not in variant:
+          continue
+        checked += 1
+        problem = condition_problem(variant["condition"])
+        if problem:
+          problems.append(
+            f"variant {variant.get('id')!r}: {problem}, got "
+            f"{variant['condition']!r}"
+          )
+    if not checked:
+      self.skip_not_exercised(
+        "no variant returned by /catalog/search carries `condition`"
+      )
+    # One failure for the whole page, so the summary counts this rule once.
+    self.assertFalse(
+      problems,
+      msg="`condition` MUST be a non-empty array of distinct non-empty "
+      "strings (variant.json):\n" + "\n".join(problems),
+    )
+
+  @no_rule(
+    "search.md, Condition Filter (ucp#1070, on main after v2026-08-25): "
+    "filters.condition matches a variant whose `condition` contains any "
+    "requested label, and a variant with no stated condition does not "
+    "match; the section states it without a keyword"
+  )
+  def test_search_condition_filter_matches_a_labeled_variant(self) -> None:
+    """Each product a condition filter returns has a variant with the label.
+
+    search.md, Condition Filter: a variant matches if its `condition`
+    contains any requested label; one with no stated condition doesn't.
+    The label is one the merchant's own query returns, preferring one that
+    not every product carries, so an ignored filter shows. Only the product
+    is checked: the specification doesn't say a matching product must drop
+    its other variants. A filter the server reports it didn't apply, in a
+    message whose `path` names it, or refuses, is not exercised.
+    """
+    self._skip_unless_condition_stated()
+    query = self.catalog_config.get("search_query")
+    if not query:
+      self.skip_no_trigger("catalog.search_query in the conformance input")
+    carried: dict[str, int] = {}
+    for product in self.products_of(self.search()):
+      labels = set()
+      for variant in self.variants_of(product):
+        condition = variant.get("condition")
+        if condition_problem(condition) is None:
+          labels.update(condition)
+      for label in labels:
+        carried[label] = carried.get(label, 0) + 1
+    if not carried:
+      self.skip_not_exercised(
+        "no variant returned by /catalog/search carries a `condition` label"
+      )
+    label = min(sorted(carried), key=carried.get)
+    response = self.post(
+      "/catalog/search", {"query": query, "filters": {"condition": [label]}}
+    )
+    if refused(response):
+      self.skip_not_exercised(
+        f"the server refused filters.condition {[label]!r}: "
+        f"HTTP {response.status_code} {response.text[:200]}"
+      )
+    self.assert_response_status(response, 200)
+    body = self.json_body(response)
+    messages = body.get("messages")
+    if isinstance(messages, list) and any(
+      isinstance(m, dict) and "condition" in str(m.get("path") or "")
+      for m in messages
+    ):
+      self.skip_not_exercised(
+        "the server reported in `messages` that it did not apply "
+        "filters.condition"
+      )
+    products = self.products_of(body)
+    if not products:
+      self.skip_not_exercised(
+        f"the search with filters.condition {[label]!r} returned no products"
+      )
+    unmatched = [
+      f"product {product.get('id')!r}: variant conditions "
+      f"{[v.get('condition') for v in self.variants_of(product)]!r}"
+      for product in products
+      if not any(
+        isinstance(v.get("condition"), list) and label in v["condition"]
+        for v in self.variants_of(product)
+      )
+    ]
+    self.assertFalse(
+      unmatched,
+      msg=f"filters.condition {[label]!r} matches only a variant whose "
+      "`condition` contains the label, never one without `condition` "
+      "(search.md, Condition Filter); these products have no such "
+      "variant:\n" + "\n".join(unmatched),
+    )
+
+  def _skip_unless_condition_stated(self) -> None:
+    """Skip for a server on 2026-08-25 or earlier.
+
+    ucp#1070 is in no release yet, so there is no release to give
+    `skip_unless_server_implements`.
+    """
+    gating = str(flag_value("version_gating") or "on").strip().lower()
+    advertised = self.advertised_release(SEARCH)
+    if (
+      gating != "off"
+      and advertised
+      and VERSION_RE.match(advertised)
+      and advertised <= "2026-08-25"
+    ):
+      self.skip_not_applicable(
+        f"the server implements {advertised}; ucp#1070 added variant "
+        "condition on main after v2026-08-25"
+      )
 
 
 @requires_capability(LOOKUP)
