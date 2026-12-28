@@ -149,6 +149,7 @@ class UnverifiedEligibilityClaimTest(ShoppingIntegrationTestBase):
       )
     checkout_id = checkout_data["id"]
     # A PUT without `context` would rescind the claim, see `ensure_buyer`.
+    checkout_data = self.ensure_fulfillment_ready(checkout_id, context=context)
     self.ensure_buyer(checkout_data, context=context)
     response = self.attempt_complete_checkout(checkout_id)
     # Business outcomes, errors included, are HTTP 200 (checkout/rest.md).
