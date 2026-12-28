@@ -14,9 +14,9 @@
 
 """Catalog tests: search, lookup and get product over the REST binding.
 
-Each test checks a MUST of the catalog specification, an item of the REST
-binding's Conformance list, or a constraint of the catalog schemas. The pages
-are specification/shopping/catalog/ in the 2026-08-25 release and
+The tests cover an opt-in price and condition scenario, MUSTs of the catalog
+specification, the REST binding's Conformance list and schema constraints.
+The pages are specification/shopping/catalog/ in the 2026-08-25 release and
 specification/catalog/ in 2026-04-08, and the rules tested are the same in
 both, except the unit-price and default page size rules, which 2026-08-25
 introduced.
@@ -41,10 +41,12 @@ builds on the checkout tests' base and needs that capability too.
 import re
 import uuid
 from absl.testing import absltest
-from framework.base_test import BaseIntegrationTest
+from framework.base_test import BaseIntegrationTest, flag_value
+from framework.decorators import VERSION_RE
 from framework.decorators import no_rule
 from framework.decorators import partly
 from framework.decorators import requires_capability
+from framework.decorators import scenario
 from framework.decorators import spec_assert
 from framework.services import gated_scopes, rest_endpoint
 import httpx
@@ -396,6 +398,119 @@ class CatalogSearchTest(CatalogTestBase):
     self.assertFalse(
       invalid, msg="Variants without a valid `price`:\n" + "\n".join(invalid)
     )
+
+  @scenario(
+    "The merchant expects one variant to satisfy both filters. search.md "
+    "combines filters with AND but leaves the level of matching open."
+  )
+  def test_search_price_and_condition_match_one_variant(self) -> None:
+    """Check the merchant's price cap and condition on each product."""
+    gating = str(flag_value("version_gating") or "on").strip().lower()
+
+    def check_release(version: str | None) -> None:
+      if (
+        gating != "off"
+        and version
+        and VERSION_RE.match(version)
+        and version <= "2026-08-25"
+      ):
+        self.skip_not_applicable(f"Search {version} predates `condition`")
+
+    check_release(self.advertised_release(SEARCH))
+
+    catalog = self.catalog_config
+    query = catalog.get("search_query") if isinstance(catalog, dict) else None
+    if not isinstance(query, str) or not query.strip():
+      self.skip_no_trigger("catalog.search_query in the conformance input")
+    case = catalog.get("price_condition")
+    if not isinstance(case, dict):
+      self.skip_no_trigger("catalog.price_condition in the conformance input")
+    label = case.get("condition")
+    currency = case.get("currency")
+    cap = case.get("max")
+    if not (
+      isinstance(label, str)
+      and label.strip()
+      and isinstance(currency, str)
+      and CURRENCY_CODE.fullmatch(currency)
+      and is_integer(cap)
+      and 0 <= cap < 2**53
+    ):
+      self.skip_no_trigger("catalog.price_condition with valid filter values")
+
+    response = self.post(
+      "/catalog/search",
+      {
+        "query": query,
+        "context": {"currency": currency},
+        "filters": {"condition": [label], "price": {"max": cap}},
+      },
+    )
+    if refused(response):
+      self.skip_not_exercised("The business refused the filtered search")
+    self.assert_response_status(response, 200)
+    body = self.json_body(response)
+    self.assert_ucp_envelope(body, SEARCH)
+    # A business can negotiate an older profile. UCP's own capabilities
+    # follow the protocol version in that response.
+    check_release(body["ucp"]["version"])
+    products = self.products_of(body)
+    if not products:
+      self.skip_not_exercised("The filtered search returned no products")
+    messages = body.get("messages", [])
+    self.assertIsInstance(messages, list)
+    for message in messages:
+      self.assertIsInstance(message, dict)
+      # The draft defines no standard code for an unapplied filter. Avoid
+      # guessing from prose (e.g. "Price dropped since last week").
+      if message.get("code") in ("unsupported_filter", "filter_ignored"):
+        self.skip_not_exercised("The business dropped a search filter")
+
+    # A foreign price for the right condition leaves that product undecided.
+    # Finish the page in case another product definitely fails.
+    incomparable = None
+    for product in products:
+      product_id = product.get("id")
+      if not isinstance(product_id, str) or not product_id.strip():
+        self.fail("Missing or invalid product id")
+      variants = self.variants_of(product)
+      if not variants or len(variants) != len(product["variants"]):
+        self.fail(f"{product_id}: invalid or missing variants")
+      matched = needs_conversion = False
+      for variant in variants:
+        labels = variant.get("condition", [])
+        if "condition" in variant and (
+          not isinstance(labels, list)
+          or not labels
+          or not all(isinstance(item, str) and item for item in labels)
+          or len(set(labels)) != len(labels)
+        ):
+          self.fail(f"{product_id}: invalid variant condition")
+        price = variant.get("price")
+        self.assertIsInstance(price, dict, msg=f"{product_id}: missing price")
+        amount, code = price.get("amount"), price.get("currency")
+        if not (
+          is_integer(amount)
+          and 0 <= amount < 2**53
+          and isinstance(code, str)
+          and CURRENCY_CODE.fullmatch(code)
+        ):
+          self.fail(f"{product_id}: invalid variant price")
+        if label in labels:
+          if code != currency:
+            needs_conversion = True
+          elif amount <= cap:
+            matched = True
+      if matched:
+        continue
+      if not needs_conversion:
+        self.fail(
+          f"{product_id}: no {label!r} variant at or below "
+          f"{cap} minor units of {currency}"
+        )
+      incomparable = product_id
+    if incomparable:
+      self.skip_not_exercised(f"{incomparable}: comparison needs conversion")
 
   @spec_assert(
     "REQ-SHOPPING-CATALOG-SEARCH-0003",  # validate at least one input
