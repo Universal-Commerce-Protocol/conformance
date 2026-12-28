@@ -96,6 +96,8 @@ Example `conformance_input.json`:
   - `max_lookup_ids`: Your lookup batch limit. When set, a lookup with one more identifier must answer `400` with `request_too_large`. Over MCP, it must answer with the JSON-RPC invalid params error instead.
 - `identity_linking`: **Optional**. Used by `common/identity_linking/identity_linking_test.py`, whose tests run when your profile advertises `dev.ucp.common.identity_linking`. They read your protected-resource and authorization server metadata, and send one request with a made-up token to an operation you gate.
   - `request`: An operation gated by a scope in your `config.scopes`, as `{"path": "/catalog/search", "body": {...}}` on your shopping REST endpoint. It must answer the made-up token with `401` and the full `identity_required` challenge. Without it, the test uses a catalog search for `catalog.search_query` when you gate catalog search, and skips otherwise.
+- `ask`: **Optional**. Used by `common/ask/ask_test.py`, whose tests run when your profile advertises `dev.ucp.common.ask` and lists a REST endpoint for the `dev.ucp.common` service. They send a few questions and check the shape of each response and the status of a refused request, never what an answer says.
+  - `query`: The question the tests ask. Without it they ask "What is your return policy?". Give one whose answer links a page: the links test skips when the answer carries no links.
 
 ### 3. Configure Test Fixtures (`test_fixtures.json`)
 
