@@ -82,11 +82,10 @@ class UcpProfile:
     )
 
     # Extract version
-    version_val = ucp_section.get("version", "")
+    version_val = ucp_section.get("version")
     if isinstance(version_val, dict):
-      self.ucp_version: str = str(version_val.get("root", ""))
-    else:
-      self.ucp_version: str = str(version_val)
+      version_val = version_val.get("root")
+    self.ucp_version: str = "" if version_val is None else str(version_val)
 
     # Extract capabilities
     self.capabilities: dict[str, Capability] = {}
@@ -108,11 +107,15 @@ class UcpProfile:
     # Extract payment handlers
     self.payment_handlers: set[str] = set()
 
+    ucp_payment = ucp_section.get("payment")
+    raw_payment = raw_data.get("payment")
     handlers_data = (
       ucp_section.get("payment_handlers")
-      or ucp_section.get("payment", {}).get("handlers")
+      or (
+        ucp_payment.get("handlers") if isinstance(ucp_payment, dict) else None
+      )
       or raw_data.get("payment_handlers")
-      or raw_data.get("payment", {}).get("handlers", {})
+      or (raw_payment.get("handlers") if isinstance(raw_payment, dict) else {})
     )
 
     if isinstance(handlers_data, list):
@@ -180,7 +183,8 @@ class UcpProfile:
       capability = self.capabilities.get(name)
       if capability is None:
         continue
-      return not (min_version and capability.version < min_version)
+      if not (min_version and capability.version < min_version):
+        return True
     return False
 
   def extension_extends(self, extension: str, capability: str) -> bool:
