@@ -49,6 +49,7 @@ idless
 ietf
 ingestions
 inlinehilite
+keyid
 Kroger
 levelname
 linenums
@@ -83,6 +84,7 @@ resourceless
 runtest
 schemas
 sdjwt
+SECP
 Sephora
 shellcheck
 Shopee
