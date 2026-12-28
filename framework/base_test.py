@@ -61,6 +61,7 @@ __all__ = [
   "is_local_url",
   "merged_headers",
   "redact_secrets",
+  "unsupported_checkout_profile_url",
   "unsupported_version_profile_url",
 ]
 
@@ -248,6 +249,21 @@ def unsupported_version_profile_url() -> str | None:
   when its path does not end in the suite's profile path (that is, when the
   profile comes from somewhere else).
   """
+  return _suite_profile_url(AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH)
+
+
+def unsupported_checkout_profile_url() -> str | None:
+  """Return the URL of the suite's profile listing an unsupported checkout.
+
+  Built and limited like `unsupported_version_profile_url`.
+  """
+  return _suite_profile_url(
+    AgentProfileServer.UNSUPPORTED_CHECKOUT_PROFILE_PATH
+  )
+
+
+def _suite_profile_url(profile_path: str) -> str | None:
+  """Return the agent profile URL with its path swapped for `profile_path`."""
   parsed = urlsplit(agent_profile_url())
   if parsed.query or parsed.fragment:
     return None
@@ -256,10 +272,7 @@ def unsupported_version_profile_url() -> str | None:
     AgentProfileServer.LEGACY_PROFILE_PATH,
   ):
     if parsed.path.endswith(path):
-      new_path = (
-        parsed.path[: -len(path)]
-        + AgentProfileServer.UNSUPPORTED_VERSION_PROFILE_PATH
-      )
+      new_path = parsed.path[: -len(path)] + profile_path
       return urlunsplit(parsed._replace(path=new_path))
   return None
 
@@ -780,6 +793,34 @@ class BaseIntegrationTest(absltest.TestCase):
     self.skip_not_applicable(
       f"the server implements {self.advertised_release(*capabilities)}, "
       f"which doesn't state {what} (introduced in {release})"
+    )
+
+  def skip_if_server_implements(
+    self, release: str, *capabilities: str, what: str
+  ) -> None:
+    """Skip as not applicable if the server implements a release or later.
+
+    The upper-bound twin of `skip_unless_server_implements`, for a check
+    that a later release made impossible or undefined. It stands aside the
+    same way: with version gating off, or when the server's profile is not
+    known, the test runs.
+
+    Args:
+      release: The first release the check no longer applies to, such as
+        "2026-08-25".
+      *capabilities: The capabilities the check belongs to (see
+        `server_implements`).
+      what: What the release changed, worded to follow "where", such as
+        "every dev.ucp.* entry carries the profile's ucp.version".
+
+    """
+    if not _version_gating_enabled() or self.server_profile is None:
+      return
+    if not self.server_implements(release, *capabilities):
+      return
+    self.skip_not_applicable(
+      f"the server implements {self.advertised_release(*capabilities)}, "
+      f"where {what} (from {release})"
     )
 
   def reached_over_local_http(self) -> bool:
