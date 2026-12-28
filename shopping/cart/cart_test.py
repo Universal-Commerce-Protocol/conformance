@@ -489,6 +489,20 @@ class CartTest(ShoppingIntegrationTestBase):
       cart, rule_id="CART-0030", where="Create Cart"
     )
 
+  @spec_assert(
+    "REQ-SHOPPING-CART-0063",  # HTTPS with minimum TLS version 1.3
+  )
+  def test_endpoints_are_served_over_tls_1_3(self) -> None:
+    """The profile and the cart endpoint speak TLS 1.3 and nothing older.
+
+    A TLS 1.3 handshake must complete and a handshake capped at TLS 1.2
+    must be refused. A plaintext endpoint on a local address skips as an
+    environment limit; anywhere else it fails.
+    """
+    self.assert_tls_minimum_1_3(
+      [self.discovery_url, self.get_shopping_url("/carts")]
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
