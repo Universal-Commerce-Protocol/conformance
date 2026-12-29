@@ -17,8 +17,8 @@
 Each test checks a MUST of the identity linking specification
 (specification/common/identity-linking in the 2026-08-25 release,
 specification/identity-linking in 2026-04-08) or of the RFC it cites. The
-tests read public metadata and send one request with a made-up token. They
-never run an authorization flow or need an account.
+tests read public metadata and try a gated operation without a token and
+with a made-up token. They never run an authorization flow or need an account.
 
 The rules are the same in both releases, except the `oauth2` provider rule,
 which is new in 2026-08-25 and applies only to a profile that lists such a
@@ -257,17 +257,25 @@ class IdentityLinkingTest(BaseIntegrationTest):
         msg="No authorization server lists the JWT bearer grant",
       )
 
+  def test_missing_token_on_gated_operation_gets_bearer_challenge(
+    self,
+  ) -> None:
+    """A gated operation challenges a caller who has no token yet.
+
+    Error Handling, `identity_required`: an absent token requires the same
+    401, Bearer challenge, issuer realm and message as an invalid token.
+    Without a token the business SHOULD omit `error`, so either is allowed.
+    """
+    self._check_identity_required(send_token=False)
+
   def test_rejected_token_on_gated_operation_gets_bearer_challenge(
     self,
   ) -> None:
-    """A gated operation answers a made-up token with the full challenge.
+    """A rejected token also requires `error="invalid_token"`."""
+    self._check_identity_required(send_token=True)
 
-    Error Handling, `identity_required`: when an operation is gated by a
-    scope in `config.scopes` and the token is invalid, the business MUST
-    return 401, a `WWW-Authenticate: Bearer` challenge, and a message with
-    code `identity_required`. The header MUST include `realm` set to the
-    issuer declared in the RFC 8414 metadata, and MUST include
-    `error="invalid_token"` because a token was sent.
+  def _check_identity_required(self, *, send_token: bool) -> None:
+    """Check the challenge and message for a scope in `config.scopes`.
 
     The gated operation is `identity_linking.request` from the conformance
     input (`path` on the shopping REST endpoint, and `body`), or a catalog
@@ -296,7 +304,8 @@ class IdentityLinkingTest(BaseIntegrationTest):
       )
 
     headers = self.get_headers()
-    headers["Authorization"] = f"Bearer ucp-conformance-{uuid.uuid4().hex}"
+    if send_token:
+      headers["Authorization"] = f"Bearer ucp-conformance-{uuid.uuid4().hex}"
     response = self.client.post(
       endpoint.rstrip("/") + path, json=body, headers=headers
     )
@@ -317,7 +326,8 @@ class IdentityLinkingTest(BaseIntegrationTest):
       for issuer, _ in self.issuer_candidates()
     } - {None}
     self.assertIn(params.get("realm"), issuers, msg="`realm`")
-    self.assertEqual(params.get("error"), "invalid_token", msg="`error`")
+    if send_token:
+      self.assertEqual(params.get("error"), "invalid_token", msg="`error`")
 
 
 if __name__ == "__main__":
