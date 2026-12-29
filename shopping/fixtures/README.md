@@ -189,7 +189,7 @@ top-level:
 | `items`                  | A fallback for `valid_item` when `test_fixtures.json` lacks it                 |
 | `out_of_stock_item`      | `validation_test`: an item the server has none of, by `id`                     |
 | `non_existent_item`      | `validation_test`: an `id` the server doesn't sell                             |
-| `catalog`                | `catalog_test` reads `search_query`, `price_condition` and `max_lookup_ids`       |
+| `catalog`                | `catalog_test` reads `search_query`, `price_condition` and `max_lookup_ids`    |
 
 ## Checking a target folder
 

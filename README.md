@@ -100,7 +100,11 @@ Example `conformance_input.json`:
     {
       "catalog": {
         "search_query": "cable",
-        "price_condition": {"condition": "new", "currency": "USD", "max": 1800}
+        "price_condition": {
+          "condition": "new",
+          "currency": "USD",
+          "max": 1800
+        }
       }
     }
     ```
