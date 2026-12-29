@@ -55,8 +55,12 @@ def success(*locations: dict) -> httpx.Response:
   return httpx.Response(200, json={"ucp": UCP, "locations": locations})
 
 
-class LocationSearchTest(unittest.TestCase):
-  """Exercise the suite through discovery, setup and scripted responses."""
+class LocationTestCase(unittest.TestCase):
+  """Exercise a location operation through discovery and scripted responses."""
+
+  suite: type[BaseIntegrationTest]
+  operation: str
+  ucp: dict
 
   def _check(
     self, method, expected, *exchanges, config=None, advertised=True, rest=True
@@ -70,14 +74,16 @@ class LocationSearchTest(unittest.TestCase):
         {"transport": "rest", "endpoint": "https://shop.example"}
       ],
     }
-    profile = UcpProfile({**(UCP if advertised else {}), "services": services})
+    profile = UcpProfile(
+      {**(self.ucp if advertised else {}), "services": services}
+    )
     requests = []
 
     def handle(request):
       requests.append(request)
       return exchanges[len(requests) - 1][1]
 
-    case = search_test.LocationSearchTest(method)
+    case = self.suite(method)
     client = partial(httpx.Client, transport=httpx.MockTransport(handle))
     with (
       flagsaver.flagsaver(server_url="https://store.example"),
@@ -97,11 +103,20 @@ class LocationSearchTest(unittest.TestCase):
     self.assertEqual(
       outcome.category or outcome.status, expected, outcome.detail
     )
+    url = f"{ENDPOINT}locations/{self.operation}"
     for request, (body, _) in zip(requests, exchanges, strict=True):
       self.assertEqual(request.method, "POST")
-      self.assertEqual(str(request.url), ENDPOINT + "locations/search")
+      self.assertEqual(str(request.url), url)
       self.assertEqual(json.loads(request.content), body)
       self.assertIn("UCP-Agent", request.headers)
+
+
+class LocationSearchTest(LocationTestCase):
+  """Check the search constraints against scripted businesses."""
+
+  suite = search_test.LocationSearchTest
+  operation = "search"
+  ucp = UCP
 
   def test_exact_keys_per_location(self):
     """A union across locations, a prefix or an array cannot satisfy the map."""
@@ -208,12 +223,17 @@ class LocationSearchTest(unittest.TestCase):
       self._check(UNSUPPORTED, outcomes.NO_TRIGGER, config=config)
 
   def test_bundled_profile(self):
-    """Only advertise Location Search in a release that has it."""
+    """Only filter location capabilities from older bundled profiles."""
     server = AgentProfileServer(port=0, webhook_port=0, ucp_version=VERSION)
-    caps = server.render_profile()["ucp"]["capabilities"]
-    self.assertEqual(caps[CAPABILITY][0]["version"], VERSION)
+    profile = server.render_profile()
+    caps = profile["ucp"]["capabilities"]
     older = server.render_profile("2026-04-08")["ucp"]["capabilities"]
-    self.assertNotIn(CAPABILITY, older)
+    for name in (CAPABILITY, "dev.ucp.common.location.lookup"):
+      self.assertEqual(caps[name][0]["version"], VERSION)
+      self.assertNotIn(name, older)
+    profile["ucp"]["version"] = "2026-04-08"
+    custom = AgentProfileServer(port=0, webhook_port=0, profile_dict=profile)
+    self.assertEqual(custom.render_profile(), profile)
 
   def test_no_mutual_version(self):
     """A pre-Location agent cannot negotiate a search."""

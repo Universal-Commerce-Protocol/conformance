@@ -11,6 +11,14 @@
           "schema": "https://ucp.dev/{ucp_version}/schemas/common/location_search.json"
         }
       ],
+      "dev.ucp.common.location.lookup": [
+        {
+          "name": "dev.ucp.common.location.lookup",
+          "version": "{ucp_version}",
+          "spec": "https://ucp.dev/{ucp_version}/specification/common/location/lookup",
+          "schema": "https://ucp.dev/{ucp_version}/schemas/common/location_lookup.json"
+        }
+      ],
       "dev.ucp.shopping.cart": [
         {
           "name": "dev.ucp.shopping.cart",

@@ -119,9 +119,11 @@ class AgentProfileServer:
       "{ucp_version}", self.ucp_version if version is None else version
     )
     profile = json.loads(content)
-    # Location Search first shipped in the August release.
+    # Location Search and Lookup first shipped in the August release.
     if self._bundled and profile["ucp"]["version"] < "2026-08-25":
-      profile["ucp"]["capabilities"].pop("dev.ucp.common.location.search", None)
+      capabilities = profile["ucp"]["capabilities"]
+      capabilities.pop("dev.ucp.common.location.search", None)
+      capabilities.pop("dev.ucp.common.location.lookup", None)
     return profile
 
   def render_unsupported_checkout_profile(self) -> dict[str, Any]:

@@ -59,6 +59,7 @@ SUITE_REGISTRY: dict[str, list[str]] = {
     "common.payments.terms_test",
     "common.identity_linking.identity_linking_test",
     "common.location.search_test",
+    "common.location.lookup_test",
   ],
   "shopping": [
     "shopping.cart.cart_test",
