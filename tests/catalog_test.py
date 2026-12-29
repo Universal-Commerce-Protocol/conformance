@@ -37,6 +37,7 @@ from framework.base_test import BaseIntegrationTest
 from framework.discovery import UcpProfile
 from framework.outcomes import (
   CAPABILITY,
+  FAILED,
   NO_TRIGGER,
   NOT_APPLICABLE,
   NOT_EXERCISED,
@@ -615,6 +616,8 @@ def run(
   server_profile: UcpProfile,
   business: Business,
   fixtures: dict[str, Any],
+  *,
+  stream: io.StringIO | None = None,
 ) -> Outcome:
   """Run one catalog test from its `setUp` on; return its outcome.
 
@@ -650,7 +653,7 @@ def run(
       mock.patch.object(httpx, "Client", client),
     ):
       result = unittest.TextTestRunner(
-        stream=io.StringIO(), resultclass=RecordingResult
+        stream=stream or io.StringIO(), resultclass=RecordingResult
       ).run(unittest.TestSuite([case(method)]))
   (outcome,) = result.outcomes.values()
   return outcome
@@ -1110,6 +1113,131 @@ class TriggersTest(CatalogCase):
       with self.subTest(test=method):
         outcome = run(case, method, older, Business(), declared)
         self.assertEqual(outcome.status, PASSED, outcome)
+
+
+class LoyaltySearchTest(unittest.TestCase):
+  """Exercise the privacy rule through the catalog suite and its fixture."""
+
+  CLAIM = "com.example.store_card"
+  LOYALTY = "dev.ucp.common.loyalty"
+  METHOD = "test_provisional_loyalty_omits_display_id"
+  MEMBER = {"id": "club", "name": "Club", "provisional": True}
+
+  def probe(
+    self, *, parent=SEARCH, claim=CLAIM, search_release=RELEASE, **fields
+  ) -> Outcome:
+    """Run a search against a business with the given response fields."""
+    discovery = Business.discovery((SEARCH,), RELEASE)
+    discovery["ucp"]["capabilities"][SEARCH][0]["version"] = search_release
+    if parent:
+      discovery["ucp"]["capabilities"][self.LOYALTY] = [
+        {"version": RELEASE, "extends": [parent]}
+      ]
+    shop = Business()
+    stream = io.StringIO()
+    response = shop._ok(SEARCH, products=[], **fields).json()
+    response["ucp"]["capabilities"][self.LOYALTY] = [{"version": RELEASE}]
+    with (
+      mock.patch.object(
+        shop, "_search", return_value=httpx.Response(200, json=response)
+      ),
+      flagsaver.flagsaver(
+        agent_profile_url="https://agent.example/profiles/agent.json"
+      ),
+    ):
+      outcome = run(
+        catalog_test.CatalogSearchTest,
+        self.METHOD,
+        UcpProfile(discovery),
+        shop,
+        {"catalog_loyalty_claim": claim} if claim is not None else {},
+        stream=stream,
+      )
+    if outcome.status == FAILED:
+      self.assertIn("Last HTTP exchange:", stream.getvalue())
+      self.assertIn(
+        "https://agent.example/profiles/agent-loyalty.json", stream.getvalue()
+      )
+      self.assertNotIn(self.CLAIM, stream.getvalue())
+      self.assertNotIn("****5678", stream.getvalue())
+    if outcome.status == NOT_APPLICABLE or outcome.category in (
+      NO_TRIGGER,
+      CAPABILITY,
+    ):
+      self.assertEqual(shop.requests, [])
+    else:
+      self.assertEqual(
+        shop.bodies("/catalog/search"),
+        [{"query": "c", "context": {"eligibility": [claim]}}],
+      )
+    return outcome
+
+  def test_verified_sibling_can_have_a_masked_id(self):
+    """A masked ID is permitted on a verified sibling."""
+    result = self.probe(
+      loyalty={
+        "com.example.other": dict(
+          self.MEMBER, provisional=False, display_id="****1234"
+        ),
+        self.CLAIM: self.MEMBER,
+      }
+    )
+    self.assertEqual(result.status, PASSED, result)
+
+  def test_even_a_second_provisional_membership_cannot_show_an_id(self):
+    """A clean first entry must not hide a later disclosure."""
+    for value in ("****5678", "", None):
+      with self.subTest(value=value):
+        result = self.probe(
+          loyalty={
+            self.CLAIM: self.MEMBER,
+            "com.example.other": dict(self.MEMBER, display_id=value),
+          }
+        )
+        self.assertEqual(result.status, FAILED, result)
+        self.assertIn("display_id", result.detail)
+        self.assertNotIn("5678", result.detail)
+
+  def test_no_provisional_membership_does_not_pass(self):
+    """Missing or verified-only memberships leave the rule untested."""
+    for fields in (
+      {},
+      {"loyalty": {}},
+      {"loyalty": {self.CLAIM: dict(self.MEMBER, provisional=False)}},
+    ):
+      with self.subTest(fields=fields):
+        self.assertEqual(self.probe(**fields).category, NOT_EXERCISED)
+
+  def test_malformed_memberships_cannot_pass_or_skip(self):
+    """Only a boolean can distinguish verified and provisional entries."""
+    for loyalty in (
+      None,
+      [],
+      {self.CLAIM: None},
+      {self.CLAIM: {}},
+      {self.CLAIM: dict(self.MEMBER, provisional=1)},
+    ):
+      with self.subTest(loyalty=loyalty):
+        self.assertEqual(self.probe(loyalty=loyalty).status, FAILED)
+
+  def test_search_release_limits_the_claim(self):
+    """April names cannot have the interior hyphens August allows."""
+    claim = "com.example-shop.card"
+    self.assertEqual(
+      self.probe(search_release="2026-04-08", claim=claim).category, NO_TRIGGER
+    )
+    self.assertEqual(
+      self.probe(claim=claim, loyalty={claim: self.MEMBER}).status, PASSED
+    )
+
+  def test_requires_loyalty_on_search_and_a_claim(self):
+    """Missing or unusable inputs skip before a search is sent."""
+    for parent in (None, CHECKOUT):
+      with self.subTest(parent=parent):
+        self.assertEqual(self.probe(parent=parent).category, CAPABILITY)
+    for claim in (None, "invalid", "buyer@example.com", "a..b"):
+      with self.subTest(claim=claim):
+        self.assertEqual(self.probe(claim=claim).category, NO_TRIGGER)
 
 
 class SearchTestsTest(CatalogCase):

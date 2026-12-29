@@ -37,6 +37,7 @@ class AgentProfileServer:
   """Serves a test agent profile with dynamic port resolution."""
 
   PROFILE_PATH = "/profiles/agent.json"
+  LOYALTY_PROFILE_PATH = "/profiles/agent-loyalty.json"
   LEGACY_PROFILE_PATH = "/profiles/shopping-agent.json"
   # The same profile declaring a protocol version no business implements
   # yet, for the incompatible-version check (overview/index.md, Request-Time
@@ -135,6 +136,26 @@ class AgentProfileServer:
   def _setup_routes(self) -> None:
     async def _respond_profile() -> JSONResponse:
       return JSONResponse(content=self.render_profile())
+
+    @self.app.get(self.LOYALTY_PROFILE_PATH, response_model=None)
+    async def _respond_loyalty_profile() -> JSONResponse:
+      # Keep membership data out of other tests and cached agent profiles.
+      profile = self.render_profile()
+      version = self.ucp_version
+      if version >= "2026-04-08":
+        path = (
+          "common/extensions/loyalty" if version >= "2026-08-25" else "loyalty"
+        )
+        profile["ucp"]["capabilities"]["dev.ucp.common.loyalty"] = [
+          {
+            "name": "dev.ucp.common.loyalty",
+            "version": version,
+            "extends": ["dev.ucp.shopping.catalog.search"],
+            "spec": f"https://ucp.dev/{version}/specification/{path}/",
+            "schema": f"https://ucp.dev/{version}/schemas/common/loyalty.json",
+          }
+        ]
+      return JSONResponse(content=profile)
 
     async def _respond_unsupported_version_profile() -> JSONResponse:
       return JSONResponse(
