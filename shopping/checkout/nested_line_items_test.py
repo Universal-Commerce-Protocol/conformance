@@ -269,11 +269,16 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
     top_level = [line for line in line_items if not line.get("parent_id")]
     components = [line for line in line_items if line.get("parent_id")]
     checkout_totals = body.get("totals") or []
-    if _has_non_zero_total(components, "subtotal") and any(
-      t.get("type") == "subtotal"
-      for line in top_level
-      for t in (line.get("totals") or [])
+    checked = False
+    if (
+      _has_non_zero_total(components, "subtotal")
+      and top_level
+      and all(
+        any(t.get("type") == "subtotal" for t in (line.get("totals") or []))
+        for line in top_level
+      )
     ):
+      checked = True
       expected_subtotal = sum(
         _total_sum(line.get("totals"), "subtotal") for line in top_level
       )
@@ -283,6 +288,7 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
         f"{where} subtotal includes component line items",
       )
     if _has_non_zero_total(components, "items_discount"):
+      checked = True
       expected_discount = sum(
         _total_sum(line.get("totals"), "items_discount") for line in top_level
       )
@@ -291,6 +297,11 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
         actual_discount,
         expected_discount,
         f"{where} items_discount includes component line items",
+      )
+    if not checked:
+      self.skip_not_exercised(
+        f"{where} top-level lines omit subtotal and components carry no "
+        "non-zero items_discount"
       )
 
   def _top_level_lines(self, body: dict[str, Any]) -> list[dict[str, Any]]:

@@ -35,11 +35,20 @@ TOTALS = "test_returned_bundle_excludes_components_from_checkout_totals"
 class BundleStore(StrictStore):
   """A store that sells `kit` as a bundle, with one optional fault."""
 
-  def __init__(self, fault: str | None = None, *, priced: bool = False) -> None:
+  def __init__(
+    self,
+    fault: str | None = None,
+    *,
+    priced: bool = False,
+    top_level_subtotal: str = "all",
+    component_discount: bool = True,
+  ) -> None:
     """Take the fault an update or bundle response shows."""
     super().__init__()
     self.fault = fault
     self.priced = priced
+    self.top_level_subtotal = top_level_subtotal
+    self.component_discount = component_discount
     self.updates: list[list[dict[str, Any]]] = []
 
   def _component(
@@ -73,9 +82,55 @@ class BundleStore(StrictStore):
         child = self._component(comp["id"], "lid", 0)
         return [comp, child]
       return [comp]
-    mug = self._component(parent_id, "mug", 2000, items_discount=-200)
+    discount = -200 if self.component_discount else 0
+    mug = self._component(parent_id, "mug", 2000, items_discount=discount)
     lid = self._component(parent_id, "lid", 103200)
     return [mug, lid]
+
+  def _apply_top_level_subtotal_mode(self, checkout: dict[str, Any]) -> None:
+    if not self.priced:
+      return
+    lines = checkout["line_items"]
+    if self.top_level_subtotal == "none":
+      for li in lines:
+        if not li.get("parent_id"):
+          li["totals"] = [
+            t for t in li["totals"] if t.get("type") != "subtotal"
+          ]
+    elif self.top_level_subtotal == "partial":
+      if not any(li["item"]["id"] == "extra" for li in lines):
+        lines.append(
+          {
+            "id": self._new_id("li"),
+            "item": {"id": "extra", "title": "Extra", "price": 500},
+            "quantity": 1,
+            "totals": [{"type": "total", "amount": 500}],
+          }
+        )
+      else:
+        for li in lines:
+          if not li.get("parent_id") and li["item"]["id"] == "extra":
+            li["totals"] = [
+              t for t in li["totals"] if t.get("type") != "subtotal"
+            ]
+    top_subtotal = 0
+    for li in lines:
+      if li.get("parent_id"):
+        continue
+      totals = li.get("totals") or []
+      subtotal_entry = next(
+        (t["amount"] for t in totals if t.get("type") == "subtotal"), None
+      )
+      if subtotal_entry is not None:
+        top_subtotal += subtotal_entry
+      else:
+        top_subtotal += next(
+          (t["amount"] for t in totals if t.get("type") == "total"), 0
+        )
+    checkout["totals"] = [
+      {"type": "subtotal", "amount": top_subtotal},
+      {"type": "total", "amount": top_subtotal},
+    ]
 
   def _apply_total_fault(self, checkout: dict[str, Any]) -> None:
     if not self.priced:
@@ -111,6 +166,8 @@ class BundleStore(StrictStore):
     lines = checkout["line_items"]
     if lines[0]["item"]["id"] == "kit":
       lines.extend(self._bundle_components(lines[0]["id"]))
+      if self.priced:
+        self._apply_top_level_subtotal_mode(checkout)
       self._apply_total_fault(checkout)
     return httpx.Response(201, json=self._view(checkout))
 
@@ -150,17 +207,7 @@ class BundleStore(StrictStore):
       # StrictStore._settle sums every line including components; restore the
       # top-level-only totals required by checkout/index.md before injecting
       # any fault under test.
-      top_subtotal = sum(
-        t["amount"]
-        for li in checkout["line_items"]
-        if not li.get("parent_id")
-        for t in li["totals"]
-        if t["type"] == "subtotal"
-      )
-      checkout["totals"] = [
-        {"type": "subtotal", "amount": top_subtotal},
-        {"type": "total", "amount": top_subtotal},
-      ]
+      self._apply_top_level_subtotal_mode(checkout)
       self._apply_total_fault(checkout)
       return httpx.Response(200, json=self._view(checkout))
     return response
@@ -195,6 +242,14 @@ class NestedLineItemsTest(unittest.TestCase):
 
     self.check(GRAPH, BundleStore())()
     self.check(TOTALS, BundleStore(priced=True))()
+    self.check(
+      TOTALS,
+      BundleStore(
+        priced=True,
+        top_level_subtotal="partial",
+        component_discount=True,
+      ),
+    )()
 
   def test_faults_fail(self):
     """Test that each way to break a rule fails its check."""
@@ -245,6 +300,14 @@ class NestedLineItemsTest(unittest.TestCase):
     self.assertEqual(
       skipped(self.check(TOTALS, BundleStore(priced=False)))[0], NOT_EXERCISED
     )
+    for subtotal_mode in ("none", "partial"):
+      with self.subTest(top_level_subtotal=subtotal_mode):
+        store = BundleStore(
+          priced=True,
+          top_level_subtotal=subtotal_mode,
+          component_discount=False,
+        )
+        self.assertEqual(skipped(self.check(TOTALS, store))[0], NOT_EXERCISED)
 
 
 if __name__ == "__main__":
