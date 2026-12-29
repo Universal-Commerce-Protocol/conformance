@@ -28,10 +28,8 @@ The test suite follows a 4-tier modular architecture per UCP RFC #520:
 - **`core/`**: Agnostic protocol tests (`protocol_test`, `binding_test`) that
   only need the discovery document. Can be run against any UCP server
   regardless of business vertical.
-- **`common/`**: Cross-cutting protocol capabilities such as payment
-  credentials and extensions (`common/payments/`). These currently use the
-  shopping checkout as their vehicle and are gated on the capabilities they
-  need.
+- **`common/`**: Cross-cutting protocol capabilities including Location Search,
+  identity linking and payment extensions. Payment tests use shopping checkout.
 - **`shopping/`**: Retail shopping domain tests organized by functional domain:
   `checkout/` (including idempotency and the MCP binding), `cart/` (including
   the MCP binding), `catalog/` (MCP binding), `discount/`, `fulfillment/`,
@@ -94,6 +92,8 @@ Example `conformance_input.json`:
 - `catalog`: **Optional**. Used by `shopping/catalog/catalog_test.py`, whose tests run when your profile advertises `dev.ucp.shopping.catalog.search` or `dev.ucp.shopping.catalog.lookup`. The lookup tests that need a known product find it by search, so they also need the search capability. These tests send no user token, so a capability you gate with a scope in identity linking `config.scopes` is skipped. Tests that need a particular product, such as one with configurable options, take it from the catalog triggers of `test_fixtures.json`, which [shopping/fixtures/README.md](shopping/fixtures/README.md) lists. The MCP catalog tests in `shopping/catalog/mcp_test.py` use the same keys.
   - `search_query`: A query that returns at least one product. Tests that need a product skip without it.
   - `max_lookup_ids`: Your lookup batch limit. When set, a lookup with one more identifier must answer `400` with `request_too_large`. Over MCP, it must answer with the JSON-RPC invalid params error instead.
+- `location`: **Optional**. To test REST Location Search, set `ucp_version` to `2026-08-25` or later. The suite checks that every location returned for Wi-Fi and parking has both amenities. An empty page skips that check. The suite also sends a distance without a center.
+  - `unsupported_filter`: A custom filter key your server does not support. For example, `{"location": {"unsupported_filter": "com.example.drive_through"}}` tests that the server rejects that filter with value `true`.
 - `identity_linking`: **Optional**. Used by `common/identity_linking/identity_linking_test.py`, whose tests run when your profile advertises `dev.ucp.common.identity_linking`. They read your protected-resource and authorization server metadata, and send one request with a made-up token to an operation you gate.
   - `request`: An operation gated by a scope in your `config.scopes`, as `{"path": "/catalog/search", "body": {...}}` on your shopping REST endpoint. It must answer the made-up token with `401` and the full `identity_required` challenge. Without it, the test uses a catalog search for `catalog.search_query` when you gate catalog search, and skips otherwise.
 

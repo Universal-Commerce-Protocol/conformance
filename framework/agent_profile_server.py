@@ -85,6 +85,7 @@ class AgentProfileServer:
     self.webhook_base_url = webhook_base_url
     self.app = FastAPI()
 
+    self._bundled = profile_dict is None and not profile_template_path
     if profile_dict is not None:
       self._profile_template = json.dumps(profile_dict)
     else:
@@ -117,7 +118,11 @@ class AgentProfileServer:
     content = content.replace(
       "{ucp_version}", self.ucp_version if version is None else version
     )
-    return json.loads(content)
+    profile = json.loads(content)
+    # Location Search first shipped in the August release.
+    if self._bundled and profile["ucp"]["version"] < "2026-08-25":
+      profile["ucp"]["capabilities"].pop("dev.ucp.common.location.search", None)
+    return profile
 
   def render_unsupported_checkout_profile(self) -> dict[str, Any]:
     """Return the profile with checkout only at an unsupported version.
