@@ -278,7 +278,7 @@ class IdentityLinkingTest(BaseIntegrationTest):
     """Check the challenge and message for a scope in `config.scopes`.
 
     The gated operation is `identity_linking.request` from the conformance
-    input (`path` on the shopping REST endpoint, and `body`), or a catalog
+    input (GET or POST on the shopping REST endpoint), or a catalog
     search for `catalog.search_query` when `config.scopes` lists a
     `dev.ucp.shopping.catalog.search` scope. The test skips otherwise: the
     specification leaves to the business how an operation that no scope
@@ -293,7 +293,13 @@ class IdentityLinkingTest(BaseIntegrationTest):
       scope.startswith(f"{CATALOG_SEARCH}:")
       for scope in gated_scopes(self.server_profile)
     )
+    method = "POST"
     if isinstance(request, dict) and request.get("path"):
+      method = request.get("method", "POST")
+      if method not in ("GET", "POST"):
+        self.fail("identity_linking.request.method must be GET or POST")
+      if method == "GET" and "body" in request:
+        self.fail("Omit identity_linking.request.body for GET")
       path, body = request["path"], request.get("body", {})
     elif query and search_gated:
       path, body = "/catalog/search", {"query": query}
@@ -306,9 +312,11 @@ class IdentityLinkingTest(BaseIntegrationTest):
     headers = self.get_headers()
     if send_token:
       headers["Authorization"] = f"Bearer ucp-conformance-{uuid.uuid4().hex}"
-    response = self.client.post(
-      endpoint.rstrip("/") + path, json=body, headers=headers
-    )
+    url = endpoint.rstrip("/") + path
+    if method == "GET":
+      response = self.client.get(url, headers=headers)
+    else:
+      response = self.client.post(url, json=body, headers=headers)
     self.assert_response_status(response, 401)
     try:
       reply = response.json()

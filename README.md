@@ -95,7 +95,7 @@ Example `conformance_input.json`:
   - `search_query`: A query that returns at least one product. Tests that need a product skip without it.
   - `max_lookup_ids`: Your lookup batch limit. When set, a lookup with one more identifier must answer `400` with `request_too_large`. Over MCP, it must answer with the JSON-RPC invalid params error instead.
 - `identity_linking`: **Optional**. Used by `common/identity_linking/identity_linking_test.py`, whose tests run when your profile advertises `dev.ucp.common.identity_linking`. They read your protected-resource and authorization server metadata and try an operation you gate twice, once without a token and once with a made-up token.
-  - `request`: An operation gated by a scope in your `config.scopes`, as `{"path": "/catalog/search", "body": {...}}` on your shopping REST endpoint. Both requests must get `401`, a Bearer challenge with the issuer as `realm` and an `identity_required` message. Only the made-up token requires `error="invalid_token"`. If you omit `request`, both tests use `catalog.search_query` when you gate catalog search and skip otherwise.
+  - `request`: An operation gated by a scope in your `config.scopes`, as `{"path": "/catalog/search", "body": {...}}` on your shopping REST endpoint. The method defaults to POST. For a read, set `{"method": "GET", "path": "/orders/order-1"}` with the path of a test order that requires sign-in and omit `body`. Both requests must get `401`, a Bearer challenge with the issuer as `realm` and an `identity_required` message. Only the made-up token requires `error="invalid_token"`. If you omit `request`, both tests use `catalog.search_query` when you gate catalog search and skip otherwise.
 
 ### 3. Configure Test Fixtures (`test_fixtures.json`)
 
