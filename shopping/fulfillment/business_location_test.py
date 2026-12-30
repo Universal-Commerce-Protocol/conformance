@@ -43,8 +43,8 @@ from typing import Any
 from absl.testing import absltest
 from framework.decorators import requires_capability
 from framework.decorators import spec_assert
+from framework.sdk_models import Checkout
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
 
 _FULFILLMENT_CAPABILITY = "dev.ucp.shopping.fulfillment"
 _BUSINESS_LOCATION = "business_location"
@@ -128,7 +128,11 @@ class BusinessLocationTest(ShoppingIntegrationTestBase):
     seen = {"the create response": business_locations(created)}
 
     if not seen["the create response"]:
-      checkout_obj = checkout.Checkout(**created)
+      # The update below replaces fulfillment, so the returned value, which
+      # the business may have sent malformed, is not validated or carried over.
+      checkout_obj = Checkout(
+        **{k: v for k, v in created.items() if k != "fulfillment"}
+      )
       fulfillment = {
         "methods": [
           {

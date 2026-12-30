@@ -54,17 +54,15 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
+from framework.sdk_models import (
+  Checkout,
+  CheckoutCreateRequest,
+  ItemCreateRequest,
+  LineItemCreateRequest,
+  PaymentCreateRequest,
+  PaymentHandlerBase,
+)
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-from ucp_sdk.models.schemas.shopping import checkout_create_request
-
-try:
-  from ucp_sdk.models.schemas.shopping import payment_create_request
-except ImportError:
-  from ucp_sdk.models.schemas.common.types import payment_create_request
-from ucp_sdk.models.schemas import payment_handler
-from ucp_sdk.models.schemas.shopping.types import item_create_request
-from ucp_sdk.models.schemas.shopping.types import line_item_create_request
 import uuid
 
 _FULFILLMENT_CAPABILITY = "dev.ucp.shopping.fulfillment"
@@ -213,7 +211,7 @@ class FulfillmentStructureTest(ShoppingIntegrationTestBase):
     update response JSON.
     """
     response_json = self.create_checkout_session(select_fulfillment=False)
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
 
     dest = self.fixture_ctx.get_test_destination()
     destination = {
@@ -368,7 +366,7 @@ class FulfillmentStructureTest(ShoppingIntegrationTestBase):
     version = self.conformance_config.get("ucp_version", "2026-04-08")
 
     handlers = [
-      payment_handler.Base(
+      PaymentHandlerBase(
         id="google_pay",
         name="google.pay",
         version=version,
@@ -382,22 +380,22 @@ class FulfillmentStructureTest(ShoppingIntegrationTestBase):
     line_item_ids = ["li_1", "li_2"]
     line_items = []
     for li_id in line_item_ids:
-      li = line_item_create_request.LineItemCreateRequest(
+      li = LineItemCreateRequest(
         quantity=1,
-        item=item_create_request.ItemCreateRequest(id=item_id),
+        item=ItemCreateRequest(id=item_id),
       )
       li.id = li_id
       li.item.price = price
       li.totals = []
       line_items.append(li)
 
-    payment = payment_create_request.PaymentCreateRequest(
+    payment = PaymentCreateRequest(
       instruments=[],
       handlers=[h.model_dump(mode="json", exclude_none=True) for h in handlers],
     )
 
     dest = self.fixture_ctx.get_test_destination()
-    create_req = checkout_create_request.CheckoutCreateRequest(
+    create_req = CheckoutCreateRequest(
       id=str(uuid.uuid4()),
       currency=currency,
       line_items=line_items,

@@ -251,9 +251,9 @@ class CompletionPathCarriesContextTest(unittest.TestCase):
 
 def _as_model(created: dict):
   """Parse a create response into the Checkout model."""
-  from ucp_sdk.models.schemas.shopping import checkout as checkout_model
+  from framework.sdk_models import Checkout
 
-  return checkout_model.Checkout(**created)
+  return Checkout(**created)
 
 
 if __name__ == "__main__":

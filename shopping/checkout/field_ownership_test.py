@@ -34,16 +34,6 @@ in the create response and when the session is read back afterward.
 from absl.testing import absltest
 from framework.decorators import no_rule, outside_catalog, requires_capability
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import Payment
-except ImportError:
-  # ucp-sdk 0.5.0 moved Payment to common.types.payment.
-  from ucp_sdk.models.schemas.common.types.payment import Payment
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 @requires_capability("dev.ucp.shopping.checkout")

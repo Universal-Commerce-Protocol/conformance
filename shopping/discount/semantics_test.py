@@ -43,12 +43,12 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
+from framework.sdk_models import Checkout
 from shopping.base import (
   ShoppingIntegrationTestBase,
   discount_amounts,
   discount_total_entries,
 )
-from ucp_sdk.models.schemas.shopping import checkout as checkout
 
 
 @requires_capability("dev.ucp.shopping.discount")
@@ -65,7 +65,7 @@ class DiscountSemanticsTest(ShoppingIntegrationTestBase):
   def _new_checkout(self):
     """Create a checkout and return (checkout_model, raw_dict)."""
     raw = self.create_checkout_session(select_fulfillment=False)
-    return checkout.Checkout(**raw), raw
+    return Checkout(**raw), raw
 
   def _apply_codes(self, checkout_obj, codes):
     """Apply a discount code set; return the raw updated-checkout dict."""
@@ -253,7 +253,7 @@ class DiscountSemanticsTest(ShoppingIntegrationTestBase):
       self._discounts(base_raw),
       "precondition: code applied",
     )
-    cleared = self._apply_codes(checkout.Checkout(**applied_raw), [])
+    cleared = self._apply_codes(Checkout(**applied_raw), [])
     self.assertEqual(
       self._discounts(cleared),
       self._discounts(base_raw),
@@ -274,7 +274,7 @@ class DiscountSemanticsTest(ShoppingIntegrationTestBase):
     second = self.require_trigger("valid_discount_code_2")
     base, _ = self._new_checkout()
     applied_raw = self._apply_codes(base, [self._code])
-    applied_obj = checkout.Checkout(**applied_raw)
+    applied_obj = Checkout(**applied_raw)
     replaced = self._apply_codes(applied_obj, [second])
     applied = [c.upper() for c in self._applied_codes(replaced)]
     self.assertIn(

@@ -23,31 +23,18 @@ from framework.decorators import (
   scenario,
   spec_assert,
 )
+from framework.sdk_models import (
+  Adjustment,
+  Checkout,
+  FulfillmentEvent,
+  FulfillmentEventLineItem,
+  Order,
+  Total,
+)
 from pydantic import AnyUrl
 from shopping.base import get_valid_payment_payload
 from shopping.base import shopping_test_data
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-from ucp_sdk.models.schemas.shopping import order
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-from ucp_sdk.models.schemas.shopping.types import adjustment
-from ucp_sdk.models.schemas.shopping.types import fulfillment_event
-
-try:
-  from ucp_sdk.models.schemas.shopping.types import total
-except ImportError:
-  from ucp_sdk.models.schemas.common.types import total
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 FLAGS = flags.FLAGS
 
@@ -83,7 +70,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(response, 200)
 
-    order_data = order.Order(**response.json())
+    order_data = Order(**response.json())
     self.assertEqual(order_data.id, order_id, "Order ID mismatch")
     self.assertEqual(
       order_data.checkout_id, checkout_id, "Checkout ID mismatch"
@@ -102,7 +89,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     matching the selected option.
     """
     checkout_data = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
     checkout_id = checkout_obj.id
 
     # Update with Address to get options
@@ -153,7 +140,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(response, 200)
 
-    checkout.Checkout(**response.json())
+    Checkout(**response.json())
 
     # Check options in hierarchical structure
     checkout_json = response.json()
@@ -199,7 +186,7 @@ class OrderTest(ShoppingIntegrationTestBase):
       self.get_order_url(order_id), headers=self.get_headers()
     )
     self.assert_response_status(response, 200)
-    order_obj = order.Order(**response.json())
+    order_obj = Order(**response.json())
 
     self.assertTrue(
       order_obj.fulfillment.expectations, "No expectations in order"
@@ -225,7 +212,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     the new event.
     """
     checkout_data = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**checkout_data)
+    checkout_obj = Checkout(**checkout_data)
     checkout_id = checkout_obj.id
 
     # Update with Address to get options
@@ -314,15 +301,15 @@ class OrderTest(ShoppingIntegrationTestBase):
       self.get_order_url(order_id), headers=self.get_headers()
     )
     self.assert_response_status(resp, 200)
-    order_obj = order.Order(**resp.json())
+    order_obj = Order(**resp.json())
 
     # Update Order (Add Shipment Event)
-    new_event = fulfillment_event.FulfillmentEvent(
+    new_event = FulfillmentEvent(
       id=f"evt_{uuid.uuid4()}",
       occurred_at=datetime.datetime.now(datetime.timezone.utc),
       type="shipped",
       line_items=[
-        fulfillment_event.LineItem(id=li.id, quantity=li.quantity.total)
+        FulfillmentEventLineItem(id=li.id, quantity=li.quantity.total)
         for li in order_obj.line_items
       ],
       tracking_number="TRACK123",
@@ -340,7 +327,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(resp, 200)
 
-    updated_order = order.Order(**resp.json())
+    updated_order = Order(**resp.json())
     self.assertTrue(updated_order.fulfillment.events, "No events returned")
     self.assertEqual(
       updated_order.fulfillment.events[0].tracking_number,
@@ -366,15 +353,15 @@ class OrderTest(ShoppingIntegrationTestBase):
       self.get_order_url(order_id), headers=self.get_headers()
     )
     self.assert_response_status(resp, 200)
-    order_obj = order.Order(**resp.json())
+    order_obj = Order(**resp.json())
 
     # Add Adjustment
-    adj = adjustment.Adjustment(
+    adj = Adjustment(
       id=f"adj_{uuid.uuid4()}",
       type="refund",
       occurred_at=datetime.datetime.now(datetime.timezone.utc),
       status="pending",
-      totals=[total.Total(type="total", amount=-500)],
+      totals=[Total(type="total", amount=-500)],
       description="Customer refund request",
     )
 
@@ -389,7 +376,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     )
     self.assert_response_status(resp, 200)
 
-    updated_order = order.Order(**resp.json())
+    updated_order = Order(**resp.json())
     self.assertTrue(updated_order.adjustments, "No adjustments returned")
     self.assertEqual(updated_order.adjustments[0].totals[0].amount, -500)
     self.assertEqual(updated_order.adjustments[0].type, "refund")

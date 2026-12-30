@@ -157,6 +157,7 @@ def _checkout(
           "line_item_ids": ["li_1"],
           "destinations": [
             {
+              "type": "shipping_address",
               "id": "dest_1",
               "street_address": "123 Main St",
               "address_locality": "Anytown",
@@ -171,7 +172,13 @@ def _checkout(
               "id": "group_1",
               "line_item_ids": ["li_1"],
               "selected_option_id": "std-ship",
-              "options": [{"id": "std-ship", "title": "Standard"}],
+              "options": [
+                {
+                  "id": "std-ship",
+                  "title": "Standard",
+                  "totals": [{"type": "total", "amount": 0}],
+                }
+              ],
             }
           ],
         }

@@ -25,6 +25,7 @@ fixture file is needed.
 
 import unittest
 
+from framework.sdk_models import Checkout
 from shopping import base
 from shopping.checkout import totals_test
 from shopping.discount import discount_test, semantics_test
@@ -143,7 +144,7 @@ class DiscountSuiteTestsTest(unittest.TestCase):
         created = probe.create_checkout_session(select_fulfillment=False)
 
         discounted = probe.update_checkout_session(
-          semantics_test.checkout.Checkout(**created),
+          Checkout(**created),
           discounts={"codes": [CODE.upper()]},
         )
 

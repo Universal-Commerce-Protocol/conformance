@@ -16,21 +16,8 @@
 
 from absl.testing import absltest
 from framework.decorators import requires_capability
+from framework.sdk_models import Checkout
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 # Token binding is a property of the credential type, not an advertised
@@ -51,7 +38,7 @@ class TokenBindingTest(ShoppingIntegrationTestBase):
     Then the request should succeed with status 200.
     """
     response_json = self.create_checkout_session()
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     payment_payload = {
       "payment": {

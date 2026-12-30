@@ -23,6 +23,11 @@ from framework.decorators import (
   requires_capability,
   spec_assert,
 )
+from framework.sdk_models import (
+  Checkout,
+  ItemUpdateRequest,
+  LineItemUpdateRequest,
+)
 import httpx
 from shopping.base import _is_int
 from shopping.base import explains
@@ -30,22 +35,6 @@ from shopping.base import get_valid_payment_payload
 from shopping.base import message_text
 from shopping.base import rfc9535_jsonpath_problems
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-from ucp_sdk.models.schemas.shopping.types import item_update_request
-from ucp_sdk.models.schemas.shopping.types import line_item_update_request
-
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 def _new_messages(baseline: Any, after: Any) -> list[dict[str, Any]]:
@@ -193,9 +182,7 @@ class ValidationTest(ShoppingIntegrationTestBase):
   # More units than a store stocks, to see what a business does about it.
   _EXCESSIVE_QUANTITY = 10001
 
-  def _request_line_quantity(
-    self, checkout_obj: checkout.Checkout, quantity: int
-  ):
+  def _request_line_quantity(self, checkout_obj: Checkout, quantity: int):
     """PUT the checkout with its first line's quantity set to `quantity`.
 
     Args:
@@ -207,9 +194,9 @@ class ValidationTest(ShoppingIntegrationTestBase):
 
     """
     line = checkout_obj.line_items[0]
-    line_item_update = line_item_update_request.LineItemUpdateRequest(
+    line_item_update = LineItemUpdateRequest(
       id=line.id,
-      item=item_update_request.ItemUpdateRequest(id=line.item.id),
+      item=ItemUpdateRequest(id=line.item.id),
       quantity=quantity,
     )
     return self.client.put(
@@ -236,7 +223,7 @@ class ValidationTest(ShoppingIntegrationTestBase):
     units than are in stock).
     """
     response_json = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
     response = self._request_line_quantity(
       checkout_obj, self._EXCESSIVE_QUANTITY
     )
@@ -306,7 +293,7 @@ class ValidationTest(ShoppingIntegrationTestBase):
     """
     initial = self.create_checkout_session()
     baseline_messages = initial.get("messages")
-    checkout_obj = checkout.Checkout(**initial)
+    checkout_obj = Checkout(**initial)
     asked_line = checkout_obj.line_items[0]
     asked = self._EXCESSIVE_QUANTITY
     response = self._request_line_quantity(checkout_obj, asked)
@@ -429,7 +416,7 @@ class ValidationTest(ShoppingIntegrationTestBase):
     response_json = self.create_checkout_session(
       handlers=[], buyer=self.DEFAULT_BUYER
     )
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     # Use the helper to get valid structure, but request the failing instrument
     # 'instr_fail' is loaded from payment_instruments.csv
@@ -586,7 +573,7 @@ class ValidationTest(ShoppingIntegrationTestBase):
     checked += self._judge_message_paths(
       "Update Checkout with an excessive quantity",
       self._request_line_quantity(
-        checkout.Checkout(**created), self._EXCESSIVE_QUANTITY
+        Checkout(**created), self._EXCESSIVE_QUANTITY
       ),
     )
     out_of_stock_item = self.conformance_config.get(

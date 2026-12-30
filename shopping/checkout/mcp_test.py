@@ -22,24 +22,12 @@ from framework.decorators import outside_catalog
 from framework.decorators import no_rule
 from framework.decorators import partly
 from framework.decorators import requires_capability
+from framework.sdk_models import Checkout
 from shopping.base import get_valid_payment_payload
 from shopping.base import ShoppingIntegrationTestBase
 from shopping.mcp import McpIntegrationTestBase
 from shopping.mcp import METHOD_NOT_FOUND
 from shopping.mcp import PROTOCOL_ERROR
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 CHECKOUT_TOOLS = (
   "create_checkout",
@@ -182,7 +170,7 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
     """
     checkout_data = self.create_over_mcp()
 
-    checkout.Checkout(**checkout_data)
+    Checkout(**checkout_data)
     self.assertTrue(checkout_data.get("id"))
     self.assertIn("version", checkout_data.get("ucp", {}))
 
@@ -219,7 +207,7 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
     Then the returned checkout holds two units.
     """
     created = self.create_over_mcp()
-    checkout_obj = checkout.Checkout(**created)
+    checkout_obj = Checkout(**created)
     checkout_obj.line_items[0].quantity = 2
 
     updated = self.update_checkout_session(checkout_obj)

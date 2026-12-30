@@ -24,18 +24,9 @@ import re
 
 from absl.testing import absltest
 from framework.base_test import BaseIntegrationTest, DEFAULT_UCP_VERSION
+from framework.sdk_models import ReverseDomainName, UcpBusinessSchema
 import httpx
 from pydantic import TypeAdapter, ValidationError
-from ucp_sdk.models.schemas.ucp import BusinessSchema
-
-try:
-  from ucp_sdk.models.schemas.common.types.reverse_domain_name import (
-    ReverseDomainName,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.shopping.types.reverse_domain_name import (
-    ReverseDomainName,
-  )
 
 
 class ProtocolTest(BaseIntegrationTest):
@@ -46,7 +37,7 @@ class ProtocolTest(BaseIntegrationTest):
   """
 
   def _extract_document_urls(
-    self, profile: BusinessSchema
+    self, profile: UcpBusinessSchema
   ) -> list[tuple[str, str]]:
     """Extract all spec and schema URLs from the discovery profile.
 
@@ -194,7 +185,7 @@ class ProtocolTest(BaseIntegrationTest):
     )
 
     # Validate schema using SDK model
-    BusinessSchema(**ucp_data)
+    UcpBusinessSchema(**ucp_data)
 
     # Universal structural validation: UCP versions are date-based
     # (YYYY-MM-DD) regardless of which release the server implements.

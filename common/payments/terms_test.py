@@ -54,24 +54,14 @@ from absl.testing import absltest
 from common.payments.terms_support import TermsAgentProfileServer
 from framework.base_test import FLAGS
 from framework.decorators import requires_capability
+from framework.sdk_models import (
+  Checkout,
+  ItemUpdateRequest,
+  LineItemUpdateRequest,
+)
 from shopping.base import ShoppingIntegrationTestBase
 from shopping.base import UnifiedUpdate
 from shopping.base import get_valid_payment_payload
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-from ucp_sdk.models.schemas.shopping.types import item_update_request
-from ucp_sdk.models.schemas.shopping.types import line_item_update_request
-
-try:
-  # ucp#741 moved the payment constructs from schemas/shopping/ to
-  # schemas/common/types/ (ucp-sdk>=0.5.0).
-  from ucp_sdk.models.schemas.common.types.payment import Payment
-except ImportError:
-  # ucp-sdk<=0.4.6, pre-#741.
-  from ucp_sdk.models.schemas.shopping.payment import Payment
-
-# Rebuild models to resolve forward references (needed to parse a full
-# checkout response before driving a selection update).
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 _PT_CAPABILITY = "dev.ucp.common.payment.terms"
 _PT_WARNING_CODE = "payment_term_changed"
@@ -294,7 +284,7 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
   def _select_term(self, raw, term_id):
     """Select a term via checkout update; return the raw updated dict."""
     return self.update_checkout_session(
-      checkout.Checkout(**raw),
+      Checkout(**raw),
       payment={"selected_term_id": term_id},
     )
 
@@ -308,11 +298,11 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
     payload's selected_term_id must first prove this body shape is
     otherwise acceptable with a control call using a valid id.
     """
-    checkout_obj = checkout.Checkout(**raw)
+    checkout_obj = Checkout(**raw)
     line_items = [
-      line_item_update_request.LineItemUpdateRequest(
+      LineItemUpdateRequest(
         id=li.id,
-        item=item_update_request.ItemUpdateRequest(id=li.item.id),
+        item=ItemUpdateRequest(id=li.item.id),
         quantity=li.quantity,
         parent_id=li.parent_id,
       )

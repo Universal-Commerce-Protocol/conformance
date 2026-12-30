@@ -16,21 +16,8 @@
 
 from absl.testing import absltest
 from framework.decorators import requires_capability
+from framework.sdk_models import Checkout
 from shopping.base import ShoppingIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 # A card credential is a payment data type (common/types/card_credential.json),
@@ -52,7 +39,7 @@ class CardCredentialTest(ShoppingIntegrationTestBase):
     Then the request should succeed with status 200.
     """
     response_json = self.create_checkout_session()
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     payment_instrument = {
       "id": "instr_card",

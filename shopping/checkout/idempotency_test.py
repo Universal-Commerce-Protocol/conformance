@@ -20,24 +20,12 @@ from framework.decorators import (
   outside_catalog,
   requires_capability,
 )
+from framework.sdk_models import Checkout
 from shopping.base import (
   completion_problem,
   get_valid_payment_payload,
   ShoppingIntegrationTestBase,
 )
-from ucp_sdk.models.schemas.shopping import checkout as checkout
-
-try:
-  from ucp_sdk.models.schemas.shopping.payment import (
-    Payment,
-  )
-except ImportError:
-  from ucp_sdk.models.schemas.common.types.payment import (
-    Payment,
-  )
-
-# Rebuild models to resolve forward references
-checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 
 
 @requires_capability("dev.ucp.shopping.checkout")
@@ -128,7 +116,7 @@ class IdempotencyTest(ShoppingIntegrationTestBase):
     Conflict that leaves the checkout as the first update left it.
     """
     response_json = self.create_checkout_session()
-    checkout_obj = checkout.Checkout(**response_json)
+    checkout_obj = Checkout(**response_json)
 
     # 1. Initial Update
     idem_key = str(uuid.uuid4())
@@ -228,7 +216,7 @@ class IdempotencyTest(ShoppingIntegrationTestBase):
     # identical refusals would pass the replay check without an order ever
     # being placed.
     response_json = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     # 1. Initial Complete
     idem_key = str(uuid.uuid4())
@@ -289,7 +277,7 @@ class IdempotencyTest(ShoppingIntegrationTestBase):
     Then the subsequent responses should match the first response exactly.
     """
     response_json = self.create_checkout_session()
-    checkout_id = checkout.Checkout(**response_json).id
+    checkout_id = Checkout(**response_json).id
 
     # 1. Initial Cancel
     idem_key = str(uuid.uuid4())

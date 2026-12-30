@@ -22,8 +22,8 @@ from framework.decorators import outside_catalog
 from framework.decorators import no_rule
 from framework.decorators import partly
 from framework.decorators import requires_capability
+from framework.sdk_models import Cart
 from shopping.mcp import McpIntegrationTestBase
-from ucp_sdk.models.schemas.shopping import cart as cart
 
 CART_TOOLS = ("create_cart", "get_cart", "update_cart", "cancel_cart")
 
@@ -93,7 +93,7 @@ class McpCartTest(McpIntegrationTestBase):
     """
     created = self.create_cart()
 
-    cart.Cart(**created)
+    Cart(**created)
     self.assertTrue(created.get("id"))
     self.assertIn("version", created.get("ucp", {}))
 

@@ -23,13 +23,13 @@ from framework.decorators import (
   outside_catalog,
   requires_capability,
 )
+from framework.sdk_models import Checkout
 from shopping.base import (
   ShoppingIntegrationTestBase,
   describe_messages,
   error_messages,
   explains,
 )
-from ucp_sdk.models.schemas.shopping import checkout
 
 _CHECKOUT = "dev.ucp.shopping.checkout"
 
@@ -91,7 +91,7 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
       "parent_id": lines[0]["id"],
     }
     updated = self.update_checkout_session(
-      checkout.Checkout(**created), line_items=[*lines, added]
+      Checkout(**created), line_items=[*lines, added]
     )
     response = self.client.get(
       self.get_shopping_url(f"/checkout-sessions/{created['id']}"),
@@ -128,7 +128,7 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
       self.skip_not_exercised("the bundle_item checkout has no parent_id line")
     # Without line_items the helper echoes every line, parent_id included.
     components = _quantities(created, nested=True)
-    body = self.update_checkout_session(checkout.Checkout(**created))
+    body = self.update_checkout_session(Checkout(**created))
     self._assert_same_purchase(created, body, "The echo of every line")
     self.assertEqual(
       _quantities(body, nested=True),
@@ -136,7 +136,7 @@ class NestedLineItemsTest(ShoppingIntegrationTestBase):
       "The echo of every line changed the bundle's components",
     )
     body = self.update_checkout_session(
-      checkout.Checkout(**body), line_items=self._top_level_lines(body)
+      Checkout(**body), line_items=self._top_level_lines(body)
     )
     self._assert_same_purchase(created, body, "The update with the parent")
     self.assertEqual(
