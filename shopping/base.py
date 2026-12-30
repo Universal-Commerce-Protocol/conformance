@@ -935,6 +935,7 @@ class DynamicFixtureContext:
     "action_item_sku": "get_action_item_sku",
     "order_update_request": "get_order_update_request",
     "bundle_item": "get_bundle_item",
+    "unverifiable_eligibility_claim": "get_unverifiable_eligibility_claim",
     "catalog_product_with_options": "get_catalog_product_with_options",
     "catalog_variant": "get_catalog_variant",
     "catalog_unit_price_item_sku": "get_catalog_unit_price_item_sku",
@@ -1276,6 +1277,15 @@ class DynamicFixtureContext:
     None when the server declares none, or one that isn't a non-blank string.
     """
     return self._non_blank_string(self._get_test_fixture("bundle_item"))
+
+  def get_unverifiable_eligibility_claim(self) -> str | None:
+    """Get a claim the business accepts and this suite cannot prove.
+
+    Returns None when the server under test declares none, or one that isn't
+    a reverse-domain name, the only form `context.eligibility` takes.
+    """
+    claim = self._get_test_fixture("unverifiable_eligibility_claim")
+    return claim if _is_reverse_domain_name(claim) else None
 
   def get_dynamic_fulfillment(self) -> DynamicFulfillmentFixture | None:
     """Get destination/option pairs for dynamic fulfillment tests.
