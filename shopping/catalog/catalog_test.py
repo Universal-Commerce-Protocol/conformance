@@ -167,6 +167,24 @@ def condition_problem(condition) -> str | None:
   return None
 
 
+def negotiated(body) -> str | None:
+  """Return the `ucp.version` a response body negotiated, if it states one."""
+  ucp = body.get("ucp") if isinstance(body, dict) else None
+  version = ucp.get("version") if isinstance(ucp, dict) else None
+  return version if isinstance(version, str) else None
+
+
+# `$.filters.condition`, `$.filters["condition"]` or `$.filters['condition']`.
+CONDITION_FILTER_PATH = re.compile(
+  r"^\$\.filters(\.condition|\[[\"']condition[\"']\])"
+)
+
+
+def names_condition_filter(path) -> bool:
+  """Return whether a message `path` points at `filters.condition`."""
+  return isinstance(path, str) and bool(CONDITION_FILTER_PATH.match(path))
+
+
 def reference_unit(unit_price) -> str | None:
   """Return the non-blank unit a `unit_price` is quoted per, if it names one."""
   reference = (
@@ -548,8 +566,10 @@ class CatalogSearchTest(CatalogTestBase):
     when no returned variant carries `condition`.
     """
     self._skip_unless_condition_stated()
+    body = self.search()
+    self._skip_unless_condition_stated(negotiated(body))
     problems, checked = [], 0
-    for product in self.products_of(self.search()):
+    for product in self.products_of(body):
       for variant in self.variants_of(product):
         if "condition" not in variant:
           continue
@@ -616,9 +636,10 @@ class CatalogSearchTest(CatalogTestBase):
       )
     self.assert_response_status(response, 200)
     body = self.json_body(response)
+    self._skip_unless_condition_stated(negotiated(body))
     messages = body.get("messages")
     if isinstance(messages, list) and any(
-      isinstance(m, dict) and "condition" in str(m.get("path") or "")
+      isinstance(m, dict) and names_condition_filter(m.get("path"))
       for m in messages
     ):
       self.skip_not_exercised(
@@ -647,22 +668,26 @@ class CatalogSearchTest(CatalogTestBase):
       "variant:\n" + "\n".join(unmatched),
     )
 
-  def _skip_unless_condition_stated(self) -> None:
+  def _skip_unless_condition_stated(self, version: str | None = None) -> None:
     """Skip for a server on 2026-08-25 or earlier.
 
-    ucp#1070 is in no release yet, so there is no release to give
+    Checks the advertised release, or `version` when given: the one a
+    response negotiated, which can be older than the profile. ucp#1070 is in
+    no release yet, so there is no release to give
     `skip_unless_server_implements`.
     """
     gating = str(flag_value("version_gating") or "on").strip().lower()
-    advertised = self.advertised_release(SEARCH)
+    release = (
+      version if version is not None else self.advertised_release(SEARCH)
+    )
     if (
       gating != "off"
-      and advertised
-      and VERSION_RE.match(advertised)
-      and advertised <= "2026-08-25"
+      and release
+      and VERSION_RE.match(release)
+      and release <= "2026-08-25"
     ):
       self.skip_not_applicable(
-        f"the server implements {advertised}; ucp#1070 added variant "
+        f"the server implements {release}; ucp#1070 added variant "
         "condition on main after v2026-08-25"
       )
 

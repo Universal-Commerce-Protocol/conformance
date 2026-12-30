@@ -40,6 +40,7 @@ from framework.outcomes import (
   FAILED,
   NO_TRIGGER,
   NOT_APPLICABLE,
+  NOT_APPLICABLE_PREFIX,
   NOT_EXERCISED,
   PASSED,
   SKIPPED,
@@ -1295,7 +1296,9 @@ class ConditionBusiness(Business):
         matches every filter. "reports_drop": it ignores the filter and
         says so in an info message. "refuses": it answers the filter 400.
         "keeps_variants": a matching product keeps its other variants,
-        which the specification allows.
+        which the specification allows. "notes_a_variant": it ignores the
+        filter and sends a message about one variant's `condition`.
+        "negotiates_back": it ignores the filter and answers on 2026-08-25.
       **options: What `Business` takes.
 
     """
@@ -1339,10 +1342,27 @@ class ConditionBusiness(Business):
       )
     return products
 
+  def _ok(self, capability: str, **members: Any) -> httpx.Response:
+    # Answers on a release after 2026-08-25 unless it negotiates back.
+    version = RELEASE if self.fault == "negotiates_back" else "2026-12-22"
+    envelope = {
+      "version": version,
+      "capabilities": {capability: [{"version": version}]},
+    }
+    return httpx.Response(200, json={"ucp": envelope, **members})
+
   def _search(self, body: dict[str, Any]) -> httpx.Response:
     wanted = (body.get("filters") or {}).get("condition")
     products = self.catalog()
-    if wanted is None or self.fault == "ignores_filter":
+    if self.fault == "notes_a_variant":
+      message = {
+        "type": "info",
+        "code": "condition_estimated",
+        "path": "$.products[1].variants[0].condition",
+        "content": "This condition is the seller's estimate.",
+      }
+      return self._ok(SEARCH, products=products, messages=[message])
+    if wanted is None or self.fault in ("ignores_filter", "negotiates_back"):
       return self._ok(SEARCH, products=products)
     if self.fault == "refuses":
       return httpx.Response(400, json={"code": "invalid_request"})
@@ -1420,6 +1440,28 @@ class ConditionTestsTest(CatalogCase):
     self.assertIn("filters.condition ['refurbished']", message)
     self.assertIn("product 'prod_case'", message)
     self.assertIn("product 'prod_gift_card'", message)
+
+  def test_a_message_about_a_variant_does_not_skip(self) -> None:
+    """Only a message on `filters.condition` reads as a dropped filter."""
+    message = failure(
+      self.check(self.FILTER, ConditionBusiness("notes_a_variant"))
+    )
+    self.assertIn("product 'prod_gift_card'", message)
+    for path in ("$.filters.condition", '$.filters["condition"]'):
+      self.assertTrue(catalog_test.names_condition_filter(path), path)
+    for path in (None, "$.products[0].variants[0].condition", "$.filters"):
+      self.assertFalse(catalog_test.names_condition_filter(path), path)
+
+  def test_a_response_negotiated_back_is_not_applicable(self) -> None:
+    """A newer profile that answers on 2026-08-25 is not graded."""
+    for method in (self.SHAPE, self.FILTER):
+      with self.subTest(method=method):
+        with self.assertRaises(unittest.SkipTest) as skipped:
+          self.check(method, ConditionBusiness("negotiates_back"))()
+        self.assertTrue(
+          str(skipped.exception).startswith(NOT_APPLICABLE_PREFIX),
+          skipped.exception,
+        )
 
   def test_a_variant_without_condition_does_not_match(self) -> None:
     """The gift card states no condition, so no filter returns it."""
