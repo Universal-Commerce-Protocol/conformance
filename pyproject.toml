@@ -9,6 +9,7 @@ authors = [
 ]
 dependencies = [
     "absl-py>=1.0.0",
+    "cryptography>=44.0.0",
     "httpx>=0.26.0",
     "pydantic>=2.12.0",
     "ucp-sdk==0.4.6",
@@ -50,10 +51,6 @@ only-include = [
 # Package the catalog inside `framework/` so wheel installs find it without
 # putting a top-level `requirements/` directory into `site-packages`.
 "requirements/catalog" = "framework/_catalog"
-
-[tool.uv.sources]
-# The relative path is stored here
-ucp-sdk = { path = "../python-sdk/", editable = true }
 
 [tool.pytest.ini_options]
 # A bare `pytest` runs the conformance suites against SERVER_URL. The unit

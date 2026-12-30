@@ -57,6 +57,7 @@ import ucp_sdk.models.schemas
 __all__ = [
   "Adjustment",
   "BuyerUpdateRequest",
+  "Cart",
   "Checkout",
   "CheckoutCreateRequest",
   "CheckoutUpdateRequest",
@@ -92,6 +93,7 @@ if hasattr(ucp_sdk.models.schemas, "Checkout"):
   from ucp_sdk.models.schemas import (
     Adjustment,
     BuyerUpdateRequest,
+    Cart,
     Checkout,
     CheckoutCreateRequest,
     CheckoutUpdateRequest,
@@ -123,6 +125,7 @@ elif importlib.util.find_spec("ucp_sdk.models.schemas.shopping") is not None:
   from ucp_sdk.models.schemas.payment_handler import (
     Base as PaymentHandlerBase,
   )
+  from ucp_sdk.models.schemas.shopping.cart import Cart
   from ucp_sdk.models.schemas.shopping.checkout import Checkout
   from ucp_sdk.models.schemas.shopping.checkout_create_request import (
     CheckoutCreateRequest,

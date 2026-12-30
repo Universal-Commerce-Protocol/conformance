@@ -912,6 +912,7 @@ class DynamicFixtureContext:
     "dynamic_fulfillment": "get_dynamic_fulfillment",
     "action_item_sku": "get_action_item_sku",
     "order_update_request": "get_order_update_request",
+    "bundle_item": "get_bundle_item",
     "catalog_product_with_options": "get_catalog_product_with_options",
     "catalog_variant": "get_catalog_variant",
     "catalog_unit_price_item_sku": "get_catalog_unit_price_item_sku",
@@ -1246,6 +1247,14 @@ class DynamicFixtureContext:
       self._get_test_fixture("free_shipping_item_sku")
     )
 
+  def get_bundle_item(self) -> str | None:
+    """Get the SKU of an item the business returns as a bundle.
+
+    A bundle is a parent line with components carrying `parent_id`. Returns
+    None when the server declares none, or one that isn't a non-blank string.
+    """
+    return self._non_blank_string(self._get_test_fixture("bundle_item"))
+
   def get_dynamic_fulfillment(self) -> DynamicFulfillmentFixture | None:
     """Get destination/option pairs for dynamic fulfillment tests.
 
@@ -1485,6 +1494,19 @@ def rest_entry(entries: Any) -> dict[str, Any] | None:
       item
       for item in items
       if isinstance(item, dict) and item.get("transport") == "rest"
+    ),
+    None,
+  )
+
+
+def mcp_entry(entries: Any) -> dict[str, Any] | None:
+  """Return the MCP entry of a service's discovery entries, if any."""
+  items = entries if isinstance(entries, list) else [entries]
+  return next(
+    (
+      item
+      for item in items
+      if isinstance(item, dict) and item.get("transport") == "mcp"
     ),
     None,
   )
@@ -2779,6 +2801,27 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       f" got: {response.text[:500]}",
     )
 
+  def fetch_checkout(self, checkout_id: str) -> Any:
+    """Read a checkout. Tests for another transport override this."""
+    response = self.client.get(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
+      headers=self.get_headers(),
+    )
+    self.assert_response_status(response, 200)
+    return self.checkout_from(response, "Get Checkout")
+
+  def send_checkout_update(
+    self, checkout_id: str, payload: dict[str, Any], headers: dict[str, str]
+  ) -> Any:
+    """Send a checkout update. Tests for another transport override this."""
+    response = self.client.put(
+      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
+      json=payload,
+      headers=headers,
+    )
+    self.assert_response_status(response, 200)
+    return self.checkout_from(response, "Update Checkout")
+
   def ensure_fulfillment_ready(
     self,
     checkout_id: str,
@@ -2800,12 +2843,7 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         falling back to the default test address).
 
     """
-    response = self.client.get(
-      self.get_shopping_url(f"/checkout-sessions/{checkout_id}"),
-      headers=self.get_headers(),
-    )
-    self.assert_response_status(response, 200)
-    checkout_data = self.checkout_from(response, "Get Checkout")
+    checkout_data = self.fetch_checkout(checkout_id)
 
     def is_ready(data):
       if not data.get("fulfillment") or not data["fulfillment"].get("methods"):
@@ -3143,9 +3181,9 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
     if headers:
       request_headers.update(headers)
 
-    response = self.client.put(
-      self.get_shopping_url(f"/checkout-sessions/{checkout_obj.id}"),
-      json=self.checkout_update_payload(
+    return self.send_checkout_update(
+      checkout_obj.id,
+      self.checkout_update_payload(
         checkout_obj,
         currency=currency,
         line_items=line_items,
@@ -3156,10 +3194,8 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
         platform=platform,
         context=context,
       ),
-      headers=request_headers,
+      request_headers,
     )
-    self.assert_response_status(response, 200)
-    return self.checkout_from(response, "Update Checkout")
 
   def assert_outstanding_actions(
     self, body: Any, where: str = "entity"
