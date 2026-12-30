@@ -18,6 +18,7 @@ import copy
 import json
 from typing import Any
 import unittest
+import unittest.mock
 
 from absl.testing import flagsaver
 from framework.discovery import UcpProfile
@@ -666,6 +667,53 @@ class CartHelpersTest(unittest.TestCase):
 
 class CartSuiteTestsTest(unittest.TestCase):
   """Drive every CartTest method offline against scripted stores."""
+
+  def test_cart_total_identity_counts_signed_repeated_and_custom_entries(
+    self,
+  ) -> None:
+    """Every top-level entry counts once, without double-counting lines."""
+    totals = [
+      {"type": "subtotal", "amount": 1000},
+      {"type": "tax", "amount": 60},
+      {"type": "tax", "amount": 25},
+      {"type": "account_credit", "display_text": "Credit", "amount": -75},
+      {
+        "type": "fee",
+        "amount": 15,
+        "lines": [{"display_text": "Handling", "amount": 15}],
+      },
+      {"type": "total", "amount": 1025},
+    ]
+    for reported in (1025, 1024, 1026, 1000, 1100, 1040):
+      response_totals = [*totals[:-1], {"type": "total", "amount": reported}]
+      for name, where, responses in (
+        ("test_created_cart_totals_add_up", "Create Cart", [response_totals]),
+        (
+          "test_updated_cart_totals_add_up",
+          "Update Cart",
+          [totals, response_totals],
+        ),
+      ):
+        store = _CartStore()
+        with (
+          self.subTest(where=where, total=reported),
+          unittest.mock.patch.object(
+            store, "_totals_for", side_effect=responses
+          ),
+        ):
+          test = _wired_cart_test(name, store)
+          if reported == 1025:
+            getattr(test, name)()
+          else:
+            message = failure(getattr(test, name))
+            self.assertIn(where, message)
+            self.assertIn("signed sum 1025", message)
+          if where == "Update Cart":
+            update = store.requests[-1]
+            self.assertEqual(update.method, "PUT")
+            self.assertEqual(
+              json.loads(update.content)["line_items"][0]["quantity"], 2
+            )
 
   def test_conversion_line_items_passes_and_catches_payload_override(
     self,
