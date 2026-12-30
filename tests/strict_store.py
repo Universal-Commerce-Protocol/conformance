@@ -168,6 +168,17 @@ class StrictStore:
     update_secret: str | None = "admin-secret",
     update_refusal: int = 403,
     update_delivery: str = "full",
+    free_shipping_min_subtotal: int | None = None,
+    free_shipping_item_ids: tuple[str, ...] = (),
+    free_shipping_always: bool = False,
+    free_shipping_billed: int = 0,
+    item_price: int = 105000,
+    item_prices: dict[str, int] | None = None,
+    omit_priced_shipping_from_total: bool = False,
+    free_shipping_billed_in_total_only: int = 0,
+    free_shipping_billed_via_subtotal: int = 0,
+    free_option_last: bool = False,
+    surcharge_when_free_offered: int = 0,
   ) -> None:
     """Configure the store.
 
@@ -216,6 +227,42 @@ class StrictStore:
         "delta_then_full": that delta, then the order as it now is.
         "none": no delivery at all.
 
+      free_shipping_min_subtotal: Offer a zero-cost option once the cart
+        subtotal reaches this, in minor units. The order-value rule.
+      free_shipping_item_ids: Offer a zero-cost option when the cart holds
+        any of these items, at any order value. The item rule.
+      free_shipping_always: Offer a zero-cost option for every cart.
+      free_shipping_billed: What the store actually charges for a zero-cost
+        option once it is selected. Non-zero models a server that lists an
+        option at zero and then bills for it.
+      item_price: The unit price the store charges, in minor units. Set it
+        to the fixture price when a test reasons about order-value
+        thresholds, so the suite and the store agree on the subtotal.
+      item_prices: Per-item unit prices, by item id, overriding item_price.
+        For a test that needs two items at different prices.
+      omit_priced_shipping_from_total: Report the fulfillment entry but
+        leave its amount out of the grand total, for a priced option only.
+        Models a server whose totals do not add up once shipping costs
+        something.
+      free_shipping_billed_in_total_only: Keep the fulfillment entry at zero
+        for a selected free option but add this to the grand total. Models a
+        server that bills for a free option somewhere the entry does not
+        show, so summing the entries alone would not notice.
+      free_shipping_billed_via_subtotal: Keep the fulfillment entry at zero
+        for a selected free option and add this to both the subtotal and the
+        grand total. The totals still add up, so it is caught only by
+        comparing the subtotal with a baseline that is not read from the
+        totals themselves.
+      free_option_last: Offer free shipping as an extra option after the
+        priced ones instead of zeroing the cheapest, so the free option is
+        not the first in the list. For a test that must show which option a
+        suite test actually selects.
+      surcharge_when_free_offered: Add this to the subtotal and the grand
+        total in every response that offers a zero-cost option, not only
+        when one is selected. The subtotal of any such response is already
+        inflated, so it is caught by a baseline that does not come from the
+        totals: the declared fixture price, or the line items.
+
     """
     self.needs_buyer = needs_buyer
     self.tax = tax
@@ -230,6 +277,17 @@ class StrictStore:
     self.update_secret = update_secret
     self.update_refusal = update_refusal
     self.update_delivery = update_delivery
+    self.free_shipping_min_subtotal = free_shipping_min_subtotal
+    self.free_shipping_item_ids = free_shipping_item_ids
+    self.free_shipping_always = free_shipping_always
+    self.free_shipping_billed = free_shipping_billed
+    self.item_price = item_price
+    self.item_prices = item_prices or {}
+    self.omit_priced_shipping_from_total = omit_priced_shipping_from_total
+    self.free_shipping_billed_in_total_only = free_shipping_billed_in_total_only
+    self.free_shipping_billed_via_subtotal = free_shipping_billed_via_subtotal
+    self.free_option_last = free_option_last
+    self.surcharge_when_free_offered = surcharge_when_free_offered
     self.checkouts: dict[str, dict[str, Any]] = {}
     self.orders: dict[str, dict[str, Any]] = {}
     self.requests: list[httpx.Request] = []
@@ -374,11 +432,21 @@ class StrictStore:
       "line_items": [
         {
           "id": self._new_id("li"),
-          "item": {"id": li["item"]["id"], "title": "Thing", "price": 105000},
+          "item": {
+            "id": li["item"]["id"],
+            "title": "Thing",
+            "price": self._price_of(li["item"]["id"]),
+          },
           "quantity": li["quantity"],
           "totals": [
-            {"type": "subtotal", "amount": 105000 * li["quantity"]},
-            {"type": "total", "amount": 105000 * li["quantity"]},
+            {
+              "type": "subtotal",
+              "amount": self._price_of(li["item"]["id"]) * li["quantity"],
+            },
+            {
+              "type": "total",
+              "amount": self._price_of(li["item"]["id"]) * li["quantity"],
+            },
           ],
         }
         for li in body.get("line_items", [])
@@ -420,8 +488,14 @@ class StrictStore:
           if wanted.get("id") == li["id"]:
             li["quantity"] = wanted.get("quantity", li["quantity"])
             li["totals"] = [
-              {"type": "subtotal", "amount": 105000 * li["quantity"]},
-              {"type": "total", "amount": 105000 * li["quantity"]},
+              {
+                "type": "subtotal",
+                "amount": self._price_of(li["item"]["id"]) * li["quantity"],
+              },
+              {
+                "type": "total",
+                "amount": self._price_of(li["item"]["id"]) * li["quantity"],
+              },
             ]
     if "fulfillment" in body:
       self._apply_fulfillment(checkout, body["fulfillment"])
@@ -531,7 +605,8 @@ class StrictStore:
     sent_groups = sent.get("groups") or [{}]
     selected_option = sent_groups[0].get("selected_option_id")
     problems = []
-    if selected_option and selected_option not in {o["id"] for o in _OPTIONS}:
+    offered = {o["id"] for o in self._options_for(checkout)}
+    if selected_option and selected_option not in offered:
       problems.append(
         _error(
           "option_unavailable",
@@ -561,7 +636,7 @@ class StrictStore:
             {
               "id": "group_1",
               "line_item_ids": [li["id"] for li in checkout["line_items"]],
-              "options": copy.deepcopy(_OPTIONS),
+              "options": self._options_for(checkout),
               "selected_option_id": selected_option,
             }
           ],
@@ -569,6 +644,47 @@ class StrictStore:
       ]
     }
     checkout["_fulfillment_problems"] = problems
+
+  def _price_of(self, item_id: str) -> int:
+    """Return the unit price the store charges for an item."""
+    return self.item_prices.get(item_id, self.item_price)
+
+  def _free_shipping_applies(self, checkout: dict[str, Any]) -> bool:
+    """Report whether this cart earns a zero-cost option."""
+    if self.free_shipping_always:
+      return True
+    item_ids = {li["item"]["id"] for li in checkout["line_items"]}
+    if self.free_shipping_item_ids and item_ids & set(
+      self.free_shipping_item_ids
+    ):
+      return True
+    if self.free_shipping_min_subtotal is None:
+      return False
+    subtotal = sum(
+      self._price_of(li["item"]["id"]) * li["quantity"]
+      for li in checkout["line_items"]
+    )
+    return subtotal >= self.free_shipping_min_subtotal
+
+  def _options_for(self, checkout: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the options offered for this cart.
+
+    The cheapest option is zeroed when the cart earns free shipping, which
+    is how the sample server reports it: the same option at no cost.
+    """
+    options = copy.deepcopy(_OPTIONS)
+    if self._free_shipping_applies(checkout):
+      if self.free_option_last:
+        options.append(
+          {
+            "id": "free_ship",
+            "title": "Free Shipping",
+            "totals": [{"type": "total", "amount": 0}],
+          }
+        )
+      else:
+        options[0]["totals"] = [{"type": "total", "amount": 0}]
+    return options
 
   def _stored_addresses(self, checkout: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the addresses kept for the checkout's buyer, when it may.
@@ -634,7 +750,9 @@ class StrictStore:
       )
     else:
       selected = method["groups"][0].get("selected_option_id")
-      option = next((o for o in _OPTIONS if o["id"] == selected), None)
+      option = next(
+        (o for o in self._options_for(checkout) if o["id"] == selected), None
+      )
       if option is None:
         problems.append(
           _error(
@@ -653,6 +771,19 @@ class StrictStore:
       )
     subtotal = sum(li["totals"][0]["amount"] for li in checkout["line_items"])
     shipping = option["totals"][0]["amount"] if option else 0
+    # A store that lists an option at no cost and then bills for it.
+    if option is not None and shipping == 0 and self.free_shipping_billed:
+      shipping = self.free_shipping_billed
+    if (
+      option is not None
+      and shipping == 0
+      and self.free_shipping_billed_via_subtotal
+    ):
+      subtotal += self.free_shipping_billed_via_subtotal
+    if self.surcharge_when_free_offered and self._free_shipping_applies(
+      checkout
+    ):
+      subtotal += self.surcharge_when_free_offered
     totals = [{"type": "subtotal", "amount": subtotal}]
     discounts = self._discounts(checkout)
     priced = [
@@ -681,8 +812,17 @@ class StrictStore:
     tax = self.tax or 0
     if tax:
       totals.append({"type": "tax", "amount": tax})
+    counted = shipping
+    if self.omit_priced_shipping_from_total and shipping:
+      counted = 0
+    if (
+      option is not None
+      and shipping == 0
+      and self.free_shipping_billed_in_total_only
+    ):
+      counted = self.free_shipping_billed_in_total_only
     totals.append(
-      {"type": "total", "amount": subtotal - discounted + shipping + tax}
+      {"type": "total", "amount": subtotal - discounted + counted + tax}
     )
     checkout["totals"] = totals
     checkout["messages"] = problems
