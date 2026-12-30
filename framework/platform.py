@@ -43,18 +43,21 @@ class PlatformProfile:
     with Path(path).open(encoding="utf-8") as f:
       data = yaml.safe_load(f) or {}
 
-    caps = [
-      PlatformRequirement(
-        name=c["name"],
-        min_version=c.get("min_version"),
-        required=c.get("required", True),
+    caps = []
+    for c in data.get("capabilities") or []:
+      if not (isinstance(c, dict) and "name" in c):
+        continue
+      raw_min = c.get("min_version")
+      caps.append(
+        PlatformRequirement(
+          name=str(c["name"]),
+          min_version=str(raw_min) if raw_min is not None else None,
+          required=bool(c.get("required", True)),
+        )
       )
-      for c in data.get("capabilities", [])
-      if isinstance(c, dict) and "name" in c
-    ]
-    handlers = [str(h) for h in data.get("payment_handlers", [])]
+    handlers = [str(h) for h in (data.get("payment_handlers") or [])]
     return cls(
-      platform_name=data.get("platform", "unknown"),
+      platform_name=str(data.get("platform") or "unknown"),
       required_capabilities=caps,
       required_payment_handlers=handlers,
     )
