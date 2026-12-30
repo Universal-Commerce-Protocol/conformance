@@ -99,16 +99,7 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
   whatever the base class requires.
   """
 
-  def _start_agent_server(self) -> None:
-    """Serve the agent profiles, including the one that declares terms."""
-    flags = FLAGS
-    self.agent_server = TermsAgentProfileServer(
-      port=flags.mock_agent_port if flags.is_parsed() else 8285,
-      webhook_port=flags.mock_webhook_port if flags.is_parsed() else 8284,
-      ucp_version=self.ucp_version,
-    )
-    self.agent_server.start()
-    self.addCleanup(self.agent_server.stop)
+  AGENT_SERVER_CLASS = TermsAgentProfileServer
 
   def _terms_profile_url(self) -> str:
     """Return the URL of the agent profile that declares terms."""

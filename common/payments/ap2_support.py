@@ -18,7 +18,6 @@ Holds the per-release AP2 names, the UCP capability intersection, and a mock
 agent profile server that declares the AP2 Mandates extension.
 """
 
-import json
 from typing import Any
 from fastapi.responses import JSONResponse
 from framework.agent_profile_server import AgentProfileServer
@@ -153,50 +152,50 @@ class Ap2AgentProfileServer(AgentProfileServer):
     "alg": "ES256",
   }
 
+  def render_ap2_profile(self) -> dict[str, Any]:
+    """Return an agent profile that negotiates the AP2 Mandates extension.
+
+    AP2 extends checkout, and the intersection algorithm prunes an
+    extension whose parent is absent, so checkout is declared as well. In
+    the trusted platform provider flow the platform also publishes at
+    least one top-level signing key. Names and URLs follow the declared
+    UCP release.
+    """
+    content_dict = self.render_profile()
+    ap2 = ap2_release(self.ucp_version)
+    if ap2 is None:
+      return content_dict
+    capabilities = content_dict["ucp"].setdefault("capabilities", {})
+    # Assigned, not defaulted: the profile template already declares
+    # checkout with one release's spec path.
+    capabilities["dev.ucp.shopping.checkout"] = [
+      {
+        "name": "dev.ucp.shopping.checkout",
+        "version": self.ucp_version,
+        "spec": ap2["checkout_spec"],
+        "schema": ap2["checkout_schema"],
+      }
+    ]
+    capabilities[ap2["capability"]] = [
+      {
+        "version": self.ucp_version,
+        "spec": ap2["spec"],
+        "schema": ap2["schema"],
+        "extends": "dev.ucp.shopping.checkout",
+      }
+    ]
+    keys = content_dict.setdefault(ap2["keys_field"], [])
+    if not any(
+      k.get("kid") == self.AP2_PLATFORM_KEY["kid"]
+      for k in keys
+      if isinstance(k, dict)
+    ):
+      keys.append(dict(self.AP2_PLATFORM_KEY))
+    return content_dict
+
   def _setup_routes(self) -> None:
     super()._setup_routes()
 
     @self.app.get(self.AP2_PROFILE_PATH, response_model=None)
     async def get_ap2_profile() -> JSONResponse:
-      """Return an agent profile that negotiates the AP2 Mandates extension.
-
-      AP2 extends checkout, and the intersection algorithm prunes an
-      extension whose parent is absent, so checkout is declared as well. In
-      the trusted platform provider flow the platform also publishes at
-      least one top-level signing key. Names and URLs follow the declared
-      UCP release.
-      """
-      content = self._profile_template.replace(
-        "{webhook_port}", str(self.webhook_port)
-      ).replace("{ucp_version}", self.ucp_version)
-      content_dict = json.loads(content)
-      ap2 = ap2_release(self.ucp_version)
-      if ap2 is None:
-        return JSONResponse(content=content_dict)
-      capabilities = content_dict["ucp"].setdefault("capabilities", {})
-      # Assigned, not defaulted: the profile template already declares
-      # checkout with one release's spec path.
-      capabilities["dev.ucp.shopping.checkout"] = [
-        {
-          "name": "dev.ucp.shopping.checkout",
-          "version": self.ucp_version,
-          "spec": ap2["checkout_spec"],
-          "schema": ap2["checkout_schema"],
-        }
-      ]
-      capabilities[ap2["capability"]] = [
-        {
-          "version": self.ucp_version,
-          "spec": ap2["spec"],
-          "schema": ap2["schema"],
-          "extends": "dev.ucp.shopping.checkout",
-        }
-      ]
-      keys = content_dict.setdefault(ap2["keys_field"], [])
-      if not any(
-        k.get("kid") == self.AP2_PLATFORM_KEY["kid"]
-        for k in keys
-        if isinstance(k, dict)
-      ):
-        keys.append(self.AP2_PLATFORM_KEY)
-      return JSONResponse(content=content_dict)
+      return JSONResponse(content=self.render_ap2_profile())
