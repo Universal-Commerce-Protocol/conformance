@@ -335,24 +335,33 @@ class McpCheckoutTest(McpIntegrationTestBase, ShoppingIntegrationTestBase):
     partly(
       "REQ-SHOPPING-CHECKOUT-0237",  # a conforming MCP implementation MUST
       "item 4 only (business outcomes as a JSON-RPC result with the UCP "
-      "envelope and messages), for one outcome: an out-of-stock item on "
-      "create_checkout",
+      "envelope and messages, and isError not true), for one outcome: an "
+      "out-of-stock item on create_checkout",
     ),
   )
   def test_business_outcome_is_a_result(self) -> None:
-    """Test that a business error is not a JSON-RPC error.
+    """Test that a business error is not a JSON-RPC error or a tool error.
 
     Given a product with no inventory,
     When create_checkout is called for it,
-    Then the response is a JSON-RPC result whose UCP envelope carries a
-    stock error message.
+    Then the response is a JSON-RPC result whose isError is not true and
+    whose UCP envelope carries a stock error message.
     """
     out_of_stock_item = self.conformance_config.get(
       "out_of_stock_item",
       {"id": "out_of_stock_item_1", "title": "Out of Stock Item"},
     )
 
-    outcome = self.create_over_mcp(item_id=out_of_stock_item["id"])
+    body = self.call_tool(
+      "create_checkout",
+      checkout=self.create_argument(item_id=out_of_stock_item["id"]),
+    )
+    self.assertIsNot(
+      self.rpc_result(body).get("isError"),
+      True,
+      msg="A business outcome is a normal tool result, not a tool error.",
+    )
+    outcome = self.tool_payload(body)
 
     errors = [
       m for m in outcome.get("messages", []) if m.get("type") == "error"

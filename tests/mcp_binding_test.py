@@ -71,10 +71,20 @@ def profile(capabilities: list[str], transports: list[str]) -> UcpProfile:
 class FakeMcpServer:
   """An MCP endpoint that lists tools on two pages and records tool calls."""
 
-  def __init__(self, tools: list[str], event_stream: bool = False) -> None:
-    """Serve `tools`, as JSON or as an event stream."""
+  def __init__(
+    self,
+    tools: list[str],
+    event_stream: bool = False,
+    tool_result: dict[str, Any] | None = None,
+  ) -> None:
+    """Serve `tools`, as JSON or as an event stream.
+
+    `tool_result` is the JSON-RPC result of every tools/call. When it is
+    omitted, the call answers with a UCP envelope in structuredContent.
+    """
     self.tools = tools
     self.event_stream = event_stream
+    self.tool_result = tool_result
     self.calls: list[dict[str, Any]] = []
 
   def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -94,7 +104,9 @@ class FakeMcpServer:
         result["nextCursor"] = "page-2"
     else:
       self.calls.append(params)
-      result = {"structuredContent": {"ucp": {"version": "2026-04-08"}}}
+      result = self.tool_result or {
+        "structuredContent": {"ucp": {"version": "2026-04-08"}}
+      }
     body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result})
     if self.event_stream:
       return httpx.Response(
@@ -486,6 +498,57 @@ class MissingAgentTest(unittest.TestCase):
       self.test.assert_missing_agent_rejected(
         {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {}}}
       )
+
+
+# The UCP envelope a server returns when create_checkout is called for an
+# item it has none of. The MCP binding requires this as a JSON-RPC result.
+STOCK_ERROR_ENVELOPE = {
+  "ucp": {"version": "2026-04-08", "status": "error"},
+  "messages": [
+    {
+      "type": "error",
+      "code": "OUT_OF_STOCK",
+      "content": "Insufficient stock for item gardenias",
+    }
+  ],
+}
+
+
+class BusinessOutcomeIsErrorTest(unittest.TestCase):
+  """Tests that a business outcome flagged isError is rejected."""
+
+  def run_outcome(self, result: dict[str, Any]) -> unittest.TestResult:
+    """Run the checkout business-outcome test against this tool result."""
+    server = FakeMcpServer(["create_checkout"], tool_result=result)
+    test_result, _ = run_test(
+      checkout_suite.McpCheckoutTest("test_business_outcome_is_a_result"),
+      profile([CHECKOUT], ["mcp"]),
+      server,
+    )
+    return test_result
+
+  def test_is_error_true_fails(self):
+    """Test that isError true fails even when the stock message is present."""
+    result = self.run_outcome(
+      {"isError": True, "structuredContent": STOCK_ERROR_ENVELOPE}
+    )
+    self.assertEqual(len(result.failures), 1)
+    self.assertEqual(result.errors, [])
+    self.assertIn("not a tool error", result.failures[0][1])
+
+  def test_is_error_omitted_passes(self):
+    """Test that a stock error without isError is a normal tool result."""
+    result = self.run_outcome({"structuredContent": STOCK_ERROR_ENVELOPE})
+    self.assertEqual(problems(result), [])
+    self.assertEqual(result.skipped, [])
+
+  def test_is_error_false_passes(self):
+    """Test that a stock error with isError false is a normal tool result."""
+    result = self.run_outcome(
+      {"isError": False, "structuredContent": STOCK_ERROR_ENVELOPE}
+    )
+    self.assertEqual(problems(result), [])
+    self.assertEqual(result.skipped, [])
 
 
 class AgentProfileTest(unittest.TestCase):
