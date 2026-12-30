@@ -272,10 +272,12 @@ class Business:
     }
 
   @staticmethod
-  def _ok(capability: str, **members: Any) -> httpx.Response:
+  def _ok(
+    capability: str, *, release: str = RELEASE, **members: Any
+  ) -> httpx.Response:
     envelope = {
-      "version": RELEASE,
-      "capabilities": {capability: [{"version": RELEASE}]},
+      "version": release,
+      "capabilities": {capability: [{"version": release}]},
     }
     return httpx.Response(200, json={"ucp": envelope, **members})
 
@@ -1113,14 +1115,163 @@ class TriggersTest(CatalogCase):
 
 
 class SearchTestsTest(CatalogCase):
-  """The two search tests, against businesses that follow the rule or don't."""
+  """Search tests against a scripted business."""
 
   EMPTY = "test_empty_search_request_is_rejected"
   PAGE_SIZE = "test_search_without_limit_applies_default_page_size"
+  PRICE_CONDITION = "test_search_price_and_condition_match_one_variant"
+  CASE = {"condition": "new", "currency": "USD", "max": 1800}
 
   def search_test(self, method: str, business: Business, **options: Any):
     """Return a search test wired to a business."""
     return wired(catalog_test.CatalogSearchTest, method, business, **options)
+
+  def price_condition_test(self, business: Business):
+    """Use a synthetic post-August profile, never a cached discovery result."""
+    test = self.search_test(self.PRICE_CONDITION, business)
+    test.server_profile = profile(SEARCH, release="2026-12-22")
+    test.catalog_config["price_condition"] = self.CASE
+    return test
+
+  def test_price_condition_needs_a_query_and_valid_case(self) -> None:
+    """Missing or malformed opt-ins skip before the POST."""
+    business = Business()
+    test = self.price_condition_test(business)
+    check = getattr(test, self.PRICE_CONDITION)
+    for query, case in (
+      (None, self.CASE),
+      (" ", self.CASE),
+      ("cable", None),
+      ("cable", "new"),
+      ("cable", {}),
+      ("cable", dict(self.CASE, condition=" ")),
+      ("cable", dict(self.CASE, currency="usd")),
+      ("cable", dict(self.CASE, max=True)),
+      ("cable", dict(self.CASE, max=-1)),
+      ("cable", dict(self.CASE, max=1.5)),
+      ("cable", dict(self.CASE, max=2**53)),
+    ):
+      with self.subTest(query=query, case=case):
+        test.catalog_config = {"search_query": query} if query else {}
+        if case is not None:
+          test.catalog_config["price_condition"] = case
+        self.assertEqual(self.skip_of(check)[0], NO_TRIGGER)
+    self.assertEqual(business.requests, [])
+
+  def test_price_condition_version_gating(self) -> None:
+    """A dated release through August 25 skips unless gating is off."""
+    for release in ("2026-04-08", RELEASE):
+      with self.subTest(release=release):
+        business = Business(matches=0)
+        test = self.price_condition_test(business)
+        test.server_profile = profile(SEARCH, release=release)
+        check = getattr(test, self.PRICE_CONDITION)
+        with (
+          flagsaver.flagsaver(version_gating="on"),
+          self.assertRaisesRegex(unittest.SkipTest, "not applicable"),
+        ):
+          check()
+        self.assertEqual(business.requests, [])
+        with flagsaver.flagsaver(version_gating="off"):
+          self.assertEqual(self.skip_of(check)[0], NOT_EXERCISED)
+        self.assertEqual(len(business.requests), 1)
+
+  def test_price_condition_skips_an_older_negotiated_release(self) -> None:
+    """A newer discovery profile can still answer on an older release."""
+    business = Business()
+    test = self.price_condition_test(business)
+    product = {"id": "cable", "variants": [{"price": SPOOL_PRICE}]}
+    older = Business._ok(SEARCH, products=[product])
+    with (
+      mock.patch.object(business, "_search", return_value=older),
+      flagsaver.flagsaver(version_gating="on"),
+      self.assertRaisesRegex(unittest.SkipTest, "not applicable"),
+    ):
+      getattr(test, self.PRICE_CONDITION)()
+    self.assertEqual(len(business.requests), 1)
+
+  def test_price_condition_checks_each_product_with_one_search(self) -> None:
+    """At least one variant per product must meet both filters."""
+    cheap = {"price": {"amount": 900, "currency": "USD"}}
+    used = dict(cheap, condition=["used"])
+    expensive = {"condition": ["new"], "price": SPOOL_PRICE}
+    match = {
+      "condition": ["sealed", "new"],
+      "price": {"amount": 1800, "currency": "USD"},
+    }
+    good = {"id": "good", "variants": [used, match, expensive]}
+    split = {"id": "split", "variants": [used, expensive]}
+    absent = {"id": "absent", "variants": [cheap]}
+    euro = dict(match, price={"amount": 900, "currency": "EUR"})
+    fx = {"id": "fx", "variants": [euro]}
+    ignored = {
+      "type": "warning",
+      "code": "filter_ignored",
+      "path": "$.filters.price",
+      "content": "Price filter ignored.",
+    }
+
+    def ok(**members: Any) -> httpx.Response:
+      return Business._ok(SEARCH, release="2026-12-22", **members)
+
+    dropped = ok(products=[good], messages=[ignored])
+    notice = {"type": "info", "content": "Price dropped since last week."}
+    reported = {
+      "type": "info",
+      "code": "unsupported_filter",
+      "path": '$.filters["condition"]',
+      "content": "Cannot apply this filter.",
+    }
+    mixed = {"id": "mixed", "variants": [used, euro]}
+    used_fx = {"id": "used-fx", "variants": [dict(euro, condition=["used"])]}
+    both = {"id": "both", "variants": [euro, match]}
+    refusal = httpx.Response(200, json={"ucp": {"status": "error"}})
+    malformed = dict(good, variants=[match, {}])
+    invalid = dict(good, variants=[dict(match, condition=[])])
+    for name, response, expected in (
+      ("second", ok(products=[good]), PASSED),
+      ("split", ok(products=[good, split]), "split"),
+      ("absent", ok(products=[absent]), "absent"),
+      ("fx first", ok(products=[fx, split]), "split"),
+      ("fx", ok(products=[good, fx]), NOT_EXERCISED),
+      ("mixed", ok(products=[mixed]), NOT_EXERCISED),
+      ("foreign used", ok(products=[used_fx]), "used-fx"),
+      ("foreign sibling", ok(products=[both]), PASSED),
+      ("notice", ok(products=[split], messages=[notice]), "split"),
+      (
+        "reported",
+        ok(products=[split], messages=[reported]),
+        NOT_EXERCISED,
+      ),
+      ("ignored", dropped, NOT_EXERCISED),
+      ("empty", ok(products=[]), NOT_EXERCISED),
+      ("refused", httpx.Response(422), NOT_EXERCISED),
+      ("in band", refusal, NOT_EXERCISED),
+      ("server error", httpx.Response(500), "500"),
+      ("bad JSON", httpx.Response(200, text="oops"), "not JSON"),
+      ("missing products", ok(), "products"),
+      ("bad price", ok(products=[malformed]), "good"),
+      ("bad condition", ok(products=[invalid]), "good"),
+    ):
+      business = Business()
+      with (
+        self.subTest(name=name),
+        mock.patch.object(business, "_search", return_value=response),
+      ):
+        test = self.price_condition_test(business)
+        check = getattr(test, self.PRICE_CONDITION)
+        if expected == PASSED:
+          check()
+        elif expected == NOT_EXERCISED:
+          self.assertEqual(self.skip_of(check)[0], expected)
+        else:
+          self.assertIn(expected, failure(check))
+        body = {
+          "query": "cable",
+          "context": {"currency": "USD"},
+          "filters": {"condition": ["new"], "price": {"max": 1800}},
+        }
+        self.assertEqual(business.requests, [("/catalog/search", body)])
 
   def test_a_refused_empty_search_passes_in_every_posture(self) -> None:
     """A 400, a 422, an error response and an error message all pass."""

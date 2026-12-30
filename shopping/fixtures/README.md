@@ -92,8 +92,8 @@ and fails if any of those addresses comes back.
 The catalog tests have triggers of their own. They run on the search and
 lookup capabilities alone, so a business that offers a catalog and no
 checkout declares these and nothing else; only `unit_price_item_sku` also
-creates a checkout. The catalog tests' other two inputs, a search query and
-the lookup batch limit, are in the conformance input (`catalog`, below).
+creates a checkout. The search query, optional REST price and condition
+scenario and lookup batch limit go in the conformance input (`catalog`, below).
 
 | Key                                | Shape                                                                                                                                                                                                                                                     | Tests that need it                                                                                                                                                                                    |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -189,7 +189,7 @@ top-level:
 | `items`                  | A fallback for `valid_item` when `test_fixtures.json` lacks it                 |
 | `out_of_stock_item`      | `validation_test`: an item the server has none of, by `id`                     |
 | `non_existent_item`      | `validation_test`: an `id` the server doesn't sell                             |
-| `catalog`                | `catalog_test`: `search_query` and `max_lookup_ids`, the lookup batch limit    |
+| `catalog`                | `catalog_test` reads `search_query`, `price_condition` and `max_lookup_ids`    |
 
 ## Checking a target folder
 

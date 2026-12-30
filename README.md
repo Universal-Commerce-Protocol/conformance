@@ -91,9 +91,29 @@ Example `conformance_input.json`:
 - `items`: List of items available on your server. The first item in this list will be used for standard checkout tests.
 - `out_of_stock_item`: An item ID that should trigger an out-of-stock error (status `409`) when trying to complete checkout.
 - `non_existent_item`: An item ID that does not exist in your catalog, used to test invalid input handling.
-- `catalog`: **Optional**. Used by `shopping/catalog/catalog_test.py`, whose tests run when your profile advertises `dev.ucp.shopping.catalog.search` or `dev.ucp.shopping.catalog.lookup`. The lookup tests that need a known product find it by search, so they also need the search capability. These tests send no user token, so a capability you gate with a scope in identity linking `config.scopes` is skipped. Tests that need a particular product, such as one with configurable options, take it from the catalog triggers of `test_fixtures.json`, which [shopping/fixtures/README.md](shopping/fixtures/README.md) lists. The MCP catalog tests in `shopping/catalog/mcp_test.py` use the same keys.
+- `catalog`: **Optional**. Used by `shopping/catalog/catalog_test.py`, whose tests run when your profile advertises `dev.ucp.shopping.catalog.search` or `dev.ucp.shopping.catalog.lookup`. The lookup tests that need a known product find it by search, so they also need the search capability. These tests send no user token, so a capability you gate with a scope in identity linking `config.scopes` is skipped. Tests that need a particular product, such as one with configurable options, take it from the catalog triggers of `test_fixtures.json`, which [shopping/fixtures/README.md](shopping/fixtures/README.md) lists. The MCP catalog tests in `shopping/catalog/mcp_test.py` share `search_query` and `max_lookup_ids`.
   - `search_query`: A query that returns at least one product. Tests that need a product skip without it.
   - `max_lookup_ids`: Your lookup batch limit. When set, a lookup with one more identifier must answer `400` with `request_too_large`. Over MCP, it must answer with the JSON-RPC invalid params error instead.
+  - `price_condition` is an optional **REST-only** scenario. Choose a query and filters you support that return at least one match. For example, add this to `conformance_input.json` for new cables up to USD 18.00.
+
+    ```json
+    {
+      "catalog": {
+        "search_query": "cable",
+        "price_condition": {
+          "condition": "new",
+          "currency": "USD",
+          "max": 1800
+        }
+      }
+    }
+    ```
+
+    `search.md` combines filters with AND and leaves the matching level open. By opting in, you expect each product from one `POST /catalog/search` to include a variant with the requested condition among its labels and a price in the requested currency at or below `max` in minor units. Other variants may remain. A used cable at USD 9 and a new cable at USD 25 cannot satisfy the filters together.
+
+    Missing or invalid inputs skip before the request. With version gating on, the test skips if discovery or the response names a version through `2026-08-25`. Set `ucp_version` to the version you want to test. A refusal, an empty page or a message with code `unsupported_filter` or `filter_ignored` skips the scenario. These codes are conventions. The test does not interpret message text.
+
+    A variant with the right label in another currency may qualify. If no variant proves a match for that product, the test skips unless another product definitely fails. A product with no matching label fails in any currency.
 - `identity_linking`: **Optional**. Used by `common/identity_linking/identity_linking_test.py`, whose tests run when your profile advertises `dev.ucp.common.identity_linking`. They read your protected-resource and authorization server metadata, and send one request with a made-up token to an operation you gate.
   - `request`: An operation gated by a scope in your `config.scopes`, as `{"path": "/catalog/search", "body": {...}}` on your shopping REST endpoint. It must answer the made-up token with `401` and the full `identity_required` challenge. Without it, the test uses a catalog search for `catalog.search_query` when you gate catalog search, and skips otherwise.
 
