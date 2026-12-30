@@ -17,6 +17,7 @@ Backordered
 Braintree
 Carrefour
 Centricity
+chargeback
 checkout
 Chewy
 codespell
@@ -100,6 +101,7 @@ testpaths
 tryfirst
 UCP
 Ulta
+unpadded
 Villagetown
 Visa
 vulnz
