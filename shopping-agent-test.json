@@ -72,6 +72,14 @@
             "webhook_url": "http://localhost:{webhook_port}/webhooks/partners/test_partner/events/order"
           }
         }
+      ],
+      "dev.ucp.common.ask": [
+        {
+          "name": "dev.ucp.common.ask",
+          "version": "{ucp_version}",
+          "spec": "https://ucp.dev/{ucp_version}/specification/common/ask/",
+          "schema": "https://ucp.dev/{ucp_version}/schemas/common/ask.json"
+        }
       ]
     },
     "payment_handlers": {}
