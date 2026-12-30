@@ -945,6 +945,7 @@ class DynamicFixtureContext:
     "total_lines_destination": "get_total_lines_destination",
     "disclosure_item_sku": "get_disclosure_item_sku",
     "policy_disclosure_item_sku": "get_policy_disclosure_item_sku",
+    "recognized_eligibility_claim": "get_recognized_eligibility_claim",
   }
 
   def __init__(
@@ -1499,6 +1500,26 @@ class DynamicFixtureContext:
     return self._non_blank_string(
       self._get_test_fixture("policy_disclosure_item_sku")
     )
+
+  # Reverse-domain identifier (common/types/reverse_domain_name.json): at
+  # least two dot-separated segments, each starting with a lowercase letter.
+  _ELIGIBILITY_CLAIM_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9_]*)+$")
+
+  def get_recognized_eligibility_claim(self) -> str | None:
+    """Get an eligibility claim the business recognizes and prices.
+
+    The claim is a reverse-domain name sent in `context.eligibility`. A
+    business that accepts eligibility claims and changes pricing for this
+    value is the one the provisional-discount tests can exercise. Returns
+    None when the server declares none, or a value that is not a
+    reverse-domain name.
+    """
+    val = self._non_blank_string(
+      self._get_test_fixture("recognized_eligibility_claim")
+    )
+    if val is None or self._ELIGIBILITY_CLAIM_RE.fullmatch(val) is None:
+      return None
+    return val
 
 
 ConfiguredFixtureContext = DynamicFixtureContext
