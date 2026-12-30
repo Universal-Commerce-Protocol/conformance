@@ -1,0 +1,209 @@
+{
+  "id": "reauthorization_after_mandate_expiry",
+  "title": "A re-authorization dated after the mandate's verified exp",
+  "test_plan_vector": null,
+  "spec": [
+    "Platform Verification 6: MUST check that `authorized` and `captured` do not exceed `mandated` (`receipt_exceeds_mandate`), that `captured` does not exceed `authorized` (`receipt_capture_exceeds_authorization`), and that `refunded` does not exceed `captured` (`receipt_refund_exceeds_capture`). The check uses the recomputed totals, or the stated totals for the receipt at which recomputation stopped and every receipt after it. An outcome is reported on every receipt for which the totals are over, not only the first. These outcomes are independent of `receipt_totals_mismatch`: a receipt can report both. For each `succeeded` `authorization` or `authorization_adjustment`, when the platform holds the verified `exp` of the Payment Mandate that `mandate_ref` covers, it also checks that `event.occurred_at` is not later than that `exp` (`receipt_authorization_after_mandate_expiry`). When the mandate carries no `exp`, or the platform does not hold it verified, this check is not established and no outcome is reported. Captures, releases and refunds against an existing authorization are not checked against `exp`.",
+    "Running Totals: `totals.mandated` is the `payment_amount` of the Payment Mandate that `mandate_ref` covers. The other totals start at 0 and change only on `succeeded` events: `authorization` and `authorization_adjustment` add to `authorized`, `release` subtracts from it, `capture` adds to `captured`, `capture_reversal` subtracts from it, `refund` adds to `refunded`, `refund_reversal` subtracts from it. A capture does not reduce `authorized`.",
+    "Edge Cases, Authorization expiry: a `release` receipt for the expired, uncaptured amount, then a new `authorization` receipt with the same `mandate_ref`. Without a new mandate, the new authorization is limited to `mandated` minus `captured`, so `authorized` never exceeds `mandated`, and is allowed only while the Payment Mandate itself is unexpired. A new authorization whose `occurred_at` is after the mandate's verified `exp` is `receipt_authorization_after_mandate_expiry`. Because `occurred_at` is stated by the business, this check catches an authorization the business itself dates after expiry; it cannot detect a false earlier date.",
+    "Business Requirements 3: MUST NOT authorize or capture so that `authorized` or `captured` exceeds `mandated`. Any increase in what the buyer pays beyond `mandated` (a tip, an overage, an order change, or a re-authorization above the original amount) MUST be covered by a new closed Payment Mandate from the platform. Movements that spend against the new mandate form their own chain, keyed by its `mandate_ref`. A new authorization also needs the Payment Mandate to be unexpired: once its `exp` has passed, a new `authorization` or `authorization_adjustment` needs a new mandate."
+  ],
+  "signing": "TEST-ONLY P-256 keys derived from fixed labels in common/payments/ap2_receipt_fixtures.py; deterministic ECDSA (RFC 6979). Never use them outside these vectors.",
+  "notes": "The same chain as reauthorization_within_mandate, but the platform holds the Payment Mandate's verified exp, 2026-11-11T00:00:00Z. The re-authorization of 2400 is within mandated minus captured, and the totals are stated honestly, but its occurred_at, 2026-11-12T10:00:00Z, is later than exp, so only receipt_authorization_after_mandate_expiry applies. Receipts 0 to 2 are dated before exp and report nothing.",
+  "inputs": {
+    "issuers": {
+      "https://merchant.example/.well-known/ucp": {
+        "keys": [
+          {
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "test_only_2026",
+            "use": "sig",
+            "alg": "ES256",
+            "x": "gyT0sIDrvE1CD7JvEmEoOasWx_dmXhJVi-dOqj4V-Po",
+            "y": "BprggvW48ulKwczERsKtS3NdLc7YdYIfx1nuics9hFA"
+          }
+        ]
+      }
+    },
+    "mandates": [
+      {
+        "credential_token": "test_only_payment_mandate_reauthorization_after_mandate_expiry",
+        "business": "https://merchant.example/.well-known/ucp",
+        "payment_amount": 5400,
+        "exp": 1794355200
+      }
+    ],
+    "order": {
+      "id": "order_reauthorization_after_mandate_expiry",
+      "checkout_id": "chk_reauthorization_after_mandate_expiry",
+      "currency": "USD",
+      "line_items": [
+        {
+          "id": "li_1",
+          "totals": [
+            {
+              "type": "subtotal",
+              "amount": 5000
+            },
+            {
+              "type": "total",
+              "amount": 5000
+            }
+          ]
+        }
+      ],
+      "adjustments": [],
+      "totals": [
+        {
+          "type": "subtotal",
+          "amount": 5000
+        },
+        {
+          "type": "tax",
+          "amount": 400
+        },
+        {
+          "type": "total",
+          "amount": 5400
+        }
+      ],
+      "ap2": {
+        "receipts": [
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJldmVudCI6eyJhbW91bnQiOjU0MDAsImN1cnJlbmN5IjoiVVNEIiwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTA5VDE0OjUzOjIwWiIsInN0YXR1cyI6InN1Y2NlZWRlZCIsInR5cGUiOiJhdXRob3JpemF0aW9uIn0sImlhdCI6MTc5NDIzNjA2MCwiaXNzIjoiaHR0cHM6Ly9tZXJjaGFudC5leGFtcGxlLy53ZWxsLWtub3duL3VjcCIsIm1hbmRhdGVfcmVmIjoic2hhLTI1NjpwYmUwWDRwSElLcXh6bndGNzNueTdnbncwcTgzcVpucXVLcDJkQ2xlUmQ0Iiwib3JkZXJfaWQiOiJvcmRlcl9yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJwcmV2IjpudWxsLCJzZXEiOjEsInRvdGFscyI6eyJhdXRob3JpemVkIjo1NDAwLCJjYXB0dXJlZCI6MCwibWFuZGF0ZWQiOjU0MDAsInJlZnVuZGVkIjowfX0.KmvpgA05Z8mi3ErAHEC_MnYcCO0vRcDSbLrM-8cbQ9XmRkhCPxG94Ugoi-LW-cjHvFCILXQL7dsXjyn2sm0OBA",
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJldmVudCI6eyJhbW91bnQiOjMwMDAsImN1cnJlbmN5IjoiVVNEIiwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTEwVDAyOjAwOjAwWiIsInN0YXR1cyI6InN1Y2NlZWRlZCIsInR5cGUiOiJjYXB0dXJlIn0sImlhdCI6MTc5NDI3NjA2MCwiaXNzIjoiaHR0cHM6Ly9tZXJjaGFudC5leGFtcGxlLy53ZWxsLWtub3duL3VjcCIsIm1hbmRhdGVfcmVmIjoic2hhLTI1NjpwYmUwWDRwSElLcXh6bndGNzNueTdnbncwcTgzcVpucXVLcDJkQ2xlUmQ0Iiwib3JkZXJfaWQiOiJvcmRlcl9yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJwcmV2Ijoic2hhLTI1NjpuSkRjeUhwNkx5bW9SVzU5cDI2R0s0SVNpd3N5Vmw1R09LckRuMmpBQ3pRIiwic2VxIjoyLCJ0b3RhbHMiOnsiYXV0aG9yaXplZCI6NTQwMCwiY2FwdHVyZWQiOjMwMDAsIm1hbmRhdGVkIjo1NDAwLCJyZWZ1bmRlZCI6MH19.ivDRW0URNVP0j19qssMwScrGzECsc3d9-6nmRBH5eYuGmgleNYEq6AShFqi6gJpaHbLTN6kvVYh7lcIwvqfVfQ",
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJldmVudCI6eyJhbW91bnQiOjI0MDAsImN1cnJlbmN5IjoiVVNEIiwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTEwVDAyOjA1OjAwWiIsInN0YXR1cyI6InN1Y2NlZWRlZCIsInR5cGUiOiJyZWxlYXNlIn0sImlhdCI6MTc5NDI3NjM2MCwiaXNzIjoiaHR0cHM6Ly9tZXJjaGFudC5leGFtcGxlLy53ZWxsLWtub3duL3VjcCIsIm1hbmRhdGVfcmVmIjoic2hhLTI1NjpwYmUwWDRwSElLcXh6bndGNzNueTdnbncwcTgzcVpucXVLcDJkQ2xlUmQ0Iiwib3JkZXJfaWQiOiJvcmRlcl9yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJwcmV2Ijoic2hhLTI1NjpoLUViS2hwQmxST3lBSldqaEhGeVpGVlVVS0RfTFJtMVBHZ1k4dG82QkNzIiwic2VxIjozLCJ0b3RhbHMiOnsiYXV0aG9yaXplZCI6MzAwMCwiY2FwdHVyZWQiOjMwMDAsIm1hbmRhdGVkIjo1NDAwLCJyZWZ1bmRlZCI6MH19.g37TLzPA6ipgUXERt2XmE-Sg0Clp1brDY2x-fUNLqab6JvSpraQkgxa9lTlBtR3_eQV9LGAc4KyCYUr1hRrnng",
+          "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Rfb25seV8yMDI2IiwidHlwIjoidWNwLWFwMi1yZWNlaXB0K2p3dCJ9.eyJjaGVja291dF9pZCI6ImNoa19yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJldmVudCI6eyJhbW91bnQiOjI0MDAsImN1cnJlbmN5IjoiVVNEIiwib2NjdXJyZWRfYXQiOiIyMDI2LTExLTEyVDEwOjAwOjAwWiIsInN0YXR1cyI6InN1Y2NlZWRlZCIsInR5cGUiOiJhdXRob3JpemF0aW9uIn0sImlhdCI6MTc5NDQ3NzY2MCwiaXNzIjoiaHR0cHM6Ly9tZXJjaGFudC5leGFtcGxlLy53ZWxsLWtub3duL3VjcCIsIm1hbmRhdGVfcmVmIjoic2hhLTI1NjpwYmUwWDRwSElLcXh6bndGNzNueTdnbncwcTgzcVpucXVLcDJkQ2xlUmQ0Iiwib3JkZXJfaWQiOiJvcmRlcl9yZWF1dGhvcml6YXRpb25fYWZ0ZXJfbWFuZGF0ZV9leHBpcnkiLCJwcmV2Ijoic2hhLTI1Njp0S2hsS0RVNjU1bEVNaHB2blQyWW5YYmNaNDI2ZTlYdDI5VnoweHNWaWkwIiwic2VxIjo0LCJ0b3RhbHMiOnsiYXV0aG9yaXplZCI6NTQwMCwiY2FwdHVyZWQiOjMwMDAsIm1hbmRhdGVkIjo1NDAwLCJyZWZ1bmRlZCI6MH19.98KOGcQUETUYKpw-Juk8OPPeWsTgBW4KqhNvvHrgxN_1etDPPLDLreP-PcckFZPlewK8QZaWIzqiI83QJWjhCg"
+        ]
+      }
+    }
+  },
+  "decoded_receipts": [
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_reauthorization_after_mandate_expiry",
+        "event": {
+          "amount": 5400,
+          "currency": "USD",
+          "occurred_at": "2026-11-09T14:53:20Z",
+          "status": "succeeded",
+          "type": "authorization"
+        },
+        "iat": 1794236060,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:pbe0X4pHIKqxznwF73ny7gnw0q83qZnquKp2dCleRd4",
+        "order_id": "order_reauthorization_after_mandate_expiry",
+        "prev": null,
+        "seq": 1,
+        "totals": {
+          "authorized": 5400,
+          "captured": 0,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    },
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_reauthorization_after_mandate_expiry",
+        "event": {
+          "amount": 3000,
+          "currency": "USD",
+          "occurred_at": "2026-11-10T02:00:00Z",
+          "status": "succeeded",
+          "type": "capture"
+        },
+        "iat": 1794276060,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:pbe0X4pHIKqxznwF73ny7gnw0q83qZnquKp2dCleRd4",
+        "order_id": "order_reauthorization_after_mandate_expiry",
+        "prev": "sha-256:nJDcyHp6LymoRW59p26GK4ISiwsyVl5GOKrDn2jACzQ",
+        "seq": 2,
+        "totals": {
+          "authorized": 5400,
+          "captured": 3000,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    },
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_reauthorization_after_mandate_expiry",
+        "event": {
+          "amount": 2400,
+          "currency": "USD",
+          "occurred_at": "2026-11-10T02:05:00Z",
+          "status": "succeeded",
+          "type": "release"
+        },
+        "iat": 1794276360,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:pbe0X4pHIKqxznwF73ny7gnw0q83qZnquKp2dCleRd4",
+        "order_id": "order_reauthorization_after_mandate_expiry",
+        "prev": "sha-256:h-EbKhpBlROyAJWjhHFyZFVUUKD_LRm1PGgY8to6BCs",
+        "seq": 3,
+        "totals": {
+          "authorized": 3000,
+          "captured": 3000,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    },
+    {
+      "header": {
+        "alg": "ES256",
+        "kid": "test_only_2026",
+        "typ": "ucp-ap2-receipt+jwt"
+      },
+      "payload": {
+        "checkout_id": "chk_reauthorization_after_mandate_expiry",
+        "event": {
+          "amount": 2400,
+          "currency": "USD",
+          "occurred_at": "2026-11-12T10:00:00Z",
+          "status": "succeeded",
+          "type": "authorization"
+        },
+        "iat": 1794477660,
+        "iss": "https://merchant.example/.well-known/ucp",
+        "mandate_ref": "sha-256:pbe0X4pHIKqxznwF73ny7gnw0q83qZnquKp2dCleRd4",
+        "order_id": "order_reauthorization_after_mandate_expiry",
+        "prev": "sha-256:tKhlKDU655lEMhpvnT2YnXbcZ426e9Xt29Vz0xsVii0",
+        "seq": 4,
+        "totals": {
+          "authorized": 5400,
+          "captured": 3000,
+          "mandated": 5400,
+          "refunded": 0
+        }
+      }
+    }
+  ],
+  "expected": {
+    "outcomes": [
+      {
+        "receipt_index": 3,
+        "code": "receipt_authorization_after_mandate_expiry"
+      }
+    ],
+    "warnings": [],
+    "reconciliation": []
+  }
+}

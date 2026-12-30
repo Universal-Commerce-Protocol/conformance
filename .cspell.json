@@ -10,6 +10,8 @@
     ".vscode/**",
     ".cspell.json",
     "**/*.svg",
+    "common/payments/fixtures/ap2_order_receipts/**",
+    "common/payments/fixtures/processor_reconciliation/**",
     ".gitignore",
     "package.json",
     "requirements/catalog/**"
