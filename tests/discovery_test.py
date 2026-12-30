@@ -212,6 +212,43 @@ class ExtendsTest(unittest.TestCase):
       profile.extension_extends("dev.ucp.shopping.nothing", "dev.ucp.x")
     )
 
+  def test_null_payment_and_version_fields_do_not_crash(self) -> None:
+    """Profiles with explicit null payment or version fields parse cleanly."""
+    profile = UcpProfile(
+      {
+        "ucp": {
+          "version": None,
+          "payment": None,
+          "capabilities": {},
+        },
+        "payment": None,
+      }
+    )
+    self.assertEqual(profile.ucp_version, "")
+    self.assertEqual(profile.payment_handlers, set())
+
+    nested_null = UcpProfile({"ucp": {"version": {"root": None}}})
+    self.assertEqual(nested_null.ucp_version, "")
+
+  def test_supports_capability_checks_all_aliases_for_min_version(self) -> None:
+    """supports_capability checks former-name aliases for min_version."""
+    profile = UcpProfile(
+      {
+        "ucp": {
+          "version": "2026-08-25",
+          "capabilities": {
+            "dev.ucp.common.payment.ap2_mandate": [{"version": "2026-04-08"}],
+            "dev.ucp.shopping.ap2_mandate": [{"version": "2026-08-25"}],
+          },
+        }
+      }
+    )
+    self.assertTrue(
+      profile.supports_capability(
+        "dev.ucp.common.payment.ap2_mandate", min_version="2026-08-25"
+      )
+    )
+
 
 if __name__ == "__main__":
   unittest.main()
