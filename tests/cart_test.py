@@ -18,6 +18,7 @@ import copy
 import json
 from typing import Any
 import unittest
+import unittest.mock
 
 from absl.testing import flagsaver
 from framework.discovery import UcpProfile
@@ -323,12 +324,13 @@ def _wired_cart_test(
   *,
   profile: UcpProfile | None = None,
   fixtures: dict[str, Any] | None = None,
+  config: dict[str, Any] | None = None,
 ) -> cart_test.CartTest:
   """Return a CartTest wired to `_CartStore` without network I/O."""
   test = cart_test.CartTest(method)
   test.client = store.client()
   test._shopping_service_endpoint = ENDPOINT
-  test.conformance_config = {}
+  test.conformance_config = dict(config or {})
   test.server_profile = profile
   test.fixture_ctx = base.DynamicFixtureContext(
     {
@@ -953,6 +955,779 @@ class CartSuiteTestsTest(unittest.TestCase):
       missing_delegate.test_embedded_cart_response_includes_config_delegate
     )
     self.assertIn("CART-0030", message)
+
+
+class _RulesCartStore(_CartStore):
+  """Configurable cart server exercising referenced Checkout/Overview rules."""
+
+  def __init__(
+    self,
+    *,
+    currency: str = "USD",
+    drop_total_entry: bool = False,
+    ignore_line_quantity: bool = False,
+    bad_update_totals: bool = False,
+    append_on_update: bool = False,
+    missing_ucp_version: bool = False,
+    error_status_on_success: bool = False,
+    unknown_cart_mode: str = "404",
+    out_of_stock_mode: str = "200_resourceless",
+    unknown_item_mode: str = "404",
+    invalid_request_mode: str = "422",
+    quantity_unit_mode: str = "200_recoverable",
+    idempotency_conflict_mode: str = "409",
+    version_unsupported_mode: str = "422",
+  ) -> None:
+    super().__init__()
+    self.currency = currency
+    self.drop_total_entry = drop_total_entry
+    self.ignore_line_quantity = ignore_line_quantity
+    self.bad_update_totals = bad_update_totals
+    self.append_on_update = append_on_update
+    self.missing_ucp_version = missing_ucp_version
+    self.error_status_on_success = error_status_on_success
+    self.unknown_cart_mode = unknown_cart_mode
+    self.out_of_stock_mode = out_of_stock_mode
+    self.unknown_item_mode = unknown_item_mode
+    self.invalid_request_mode = invalid_request_mode
+    self.quantity_unit_mode = quantity_unit_mode
+    self.idempotency_conflict_mode = idempotency_conflict_mode
+    self.version_unsupported_mode = version_unsupported_mode
+    self._idem: dict[tuple[str, str], tuple[str, int, dict[str, Any]]] = {}
+
+  def _ucp_envelope(self) -> dict[str, Any]:
+    ucp: dict[str, Any] = {}
+    if not self.missing_ucp_version:
+      ucp["version"] = "2026-08-25"
+    if self.error_status_on_success:
+      ucp["status"] = "error"
+    return ucp
+
+  def _build_lines(self, raw_lines: list[dict[str, Any]]) -> list[dict]:
+    built = []
+    for line in raw_lines:
+      sku = line["item"]["id"]
+      qty = line["quantity"]
+      amount = 1000 if self.ignore_line_quantity else 1000 * qty
+      built.append(
+        {
+          "id": line.get("id") or self._next_id("li"),
+          "item": {"id": sku, "title": sku, "price": 1000},
+          "quantity": qty,
+          "totals": [
+            {"type": "subtotal", "amount": amount},
+            {"type": "total", "amount": amount},
+          ],
+        }
+      )
+    return built
+
+  def _totals_for(
+    self, lines: list[dict[str, Any]], discount: int = 0
+  ) -> list[dict[str, Any]]:
+    subtotal = sum(1000 * li["quantity"] for li in lines)
+    totals: list[dict[str, Any]] = [{"type": "subtotal", "amount": subtotal}]
+    if discount:
+      totals.append({"type": "discount", "amount": -discount})
+    if not self.drop_total_entry:
+      totals.append({"type": "total", "amount": subtotal - discount})
+    return totals
+
+  def _error_response(
+    self,
+    *,
+    code: str,
+    content: str,
+    severity: str = "unrecoverable",
+    path: str | None = None,
+    leak_resource: bool = False,
+  ) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+      "type": "error",
+      "code": code,
+      "content": content,
+      "severity": severity,
+    }
+    if path:
+      msg["path"] = path
+    body: dict[str, Any] = {
+      "ucp": {"version": "2026-08-25", "status": "error"},
+      "messages": [msg],
+    }
+    if leak_resource:
+      body["id"] = "cart_leaked"
+      body["line_items"] = []
+    return body
+
+  def handle(self, request: httpx.Request) -> httpx.Response:
+    """Route cart requests with idempotency, version, and validation checks."""
+    self.requests.append(request)
+    prefix = httpx.URL(ENDPOINT).path
+    route = request.url.path[len(prefix) :].strip("/").split("/")
+    raw_body = request.content.decode("utf-8") if request.content else ""
+    body = json.loads(raw_body) if raw_body else {}
+
+    agent_hdr = request.headers.get("ucp-agent", "")
+    if "unsupported" in agent_hdr and route == ["carts"]:
+      if self.version_unsupported_mode == "422":
+        return httpx.Response(
+          422,
+          json={
+            "code": "version_unsupported",
+            "content": "Protocol version 2099-01-01 is not supported",
+          },
+        )
+      if self.version_unsupported_mode == "200_error":
+        return httpx.Response(
+          200,
+          json=self._error_response(
+            code="version_unsupported",
+            content="Protocol version 2099-01-01 is not supported",
+          ),
+        )
+
+    idem_key = request.headers.get("idempotency-key")
+    if idem_key and request.method in ("POST", "PUT"):
+      cache_key = (request.method, f"{request.url.path}:{idem_key}")
+      if cache_key in self._idem:
+        prev_body, prev_status, prev_json = self._idem[cache_key]
+        if prev_body == raw_body:
+          return httpx.Response(prev_status, json=copy.deepcopy(prev_json))
+        if self.idempotency_conflict_mode == "409":
+          return httpx.Response(
+            409,
+            json={
+              "code": "idempotency_conflict",
+              "content": "Idempotency-Key reused with a different body",
+            },
+          )
+
+    if route == ["carts"] and request.method == "POST":
+      resp = self._handle_create(body)
+    elif len(route) == 2 and route[0] == "carts":
+      cart = self.carts.get(route[1])
+      if cart is None and request.method == "GET":
+        return self._handle_unknown_get(route[1])
+      if cart is None:
+        return httpx.Response(404, json={"detail": "not found"})
+      if request.method == "GET":
+        return httpx.Response(200, json=copy.deepcopy(cart))
+      if request.method == "PUT":
+        resp = self._handle_update(cart, body)
+      else:
+        return httpx.Response(405)
+    else:
+      return super().handle(request)
+
+    if (
+      idem_key and request.method in ("POST", "PUT") and resp.status_code < 400
+    ):
+      cache_key = (request.method, f"{request.url.path}:{idem_key}")
+      self._idem[cache_key] = (raw_body, resp.status_code, resp.json())
+    return resp
+
+  def _handle_unknown_get(self, cart_id: str) -> httpx.Response:
+    if self.unknown_cart_mode == "404":
+      return httpx.Response(
+        404, json={"code": "not_found", "content": f"Cart {cart_id} not found"}
+      )
+    if self.unknown_cart_mode == "200_not_found":
+      return httpx.Response(
+        200,
+        json=self._error_response(
+          code="not_found", content=f"Cart {cart_id} not found"
+        ),
+      )
+    if self.unknown_cart_mode == "200_leaks_resource":
+      return httpx.Response(
+        200,
+        json=self._error_response(
+          code="not_found",
+          content=f"Cart {cart_id} not found",
+          leak_resource=True,
+        ),
+      )
+    if self.unknown_cart_mode == "200_wrong_code":
+      return httpx.Response(
+        200,
+        json=self._error_response(
+          code="other_error", content=f"Cart {cart_id} not found"
+        ),
+      )
+    return httpx.Response(
+      200,
+      json={
+        "ucp": self._ucp_envelope(),
+        "id": cart_id,
+        "currency": self.currency,
+        "line_items": [],
+        "totals": [
+          {"type": "subtotal", "amount": 0},
+          {"type": "total", "amount": 0},
+        ],
+      },
+    )
+
+  def _handle_create(self, body: dict[str, Any]) -> httpx.Response:
+    raw_lines = body.get("line_items") or []
+    for line in raw_lines:
+      sku = (line.get("item") or {}).get("id")
+      qty = line.get("quantity", 1)
+      if qty <= 0 and self.invalid_request_mode != "accept":
+        if self.invalid_request_mode == "422":
+          return httpx.Response(
+            422,
+            json={
+              "code": "invalid_parameter",
+              "content": "quantity must be >= 1",
+            },
+          )
+        return httpx.Response(
+          200,
+          json=self._error_response(
+            code="invalid_parameter",
+            content="quantity must be >= 1",
+            path="$.line_items[0].quantity",
+          ),
+        )
+      if sku == "gardenias" and self.out_of_stock_mode != "accept":
+        if self.out_of_stock_mode == "400":
+          return httpx.Response(
+            400,
+            json={"code": "out_of_stock", "content": "Item out of stock"},
+          )
+        if self.out_of_stock_mode in ("200_resource", "200_resource_warning"):
+          cart_id = self._next_id("cart")
+          msg: dict[str, Any] = {
+            "type": (
+              "warning"
+              if self.out_of_stock_mode == "200_resource_warning"
+              else "error"
+            ),
+            "code": "out_of_stock",
+            "content": "Item out of stock",
+            "path": "$.line_items[0]",
+          }
+          if msg["type"] == "error":
+            msg["severity"] = "recoverable"
+          return httpx.Response(
+            200,
+            json={
+              "ucp": self._ucp_envelope(),
+              "id": cart_id,
+              "currency": self.currency,
+              "line_items": [],
+              "totals": [
+                {"type": "subtotal", "amount": 0},
+                {"type": "total", "amount": 0},
+              ],
+              "messages": [msg],
+            },
+          )
+        return httpx.Response(
+          200,
+          json=self._error_response(
+            code="out_of_stock",
+            content="Item out of stock",
+            path="$.line_items[0]",
+            leak_resource=(self.out_of_stock_mode == "200_leaks_resource"),
+          ),
+        )
+      if sku == "pink_wumpus" and self.unknown_item_mode != "accept":
+        if self.unknown_item_mode == "404":
+          return httpx.Response(
+            404,
+            json={"code": "not_found", "content": "Unknown catalog item"},
+          )
+        return httpx.Response(
+          200,
+          json=self._error_response(
+            code="not_found",
+            content="Unknown catalog item",
+            path="$.line_items[0]",
+          ),
+        )
+      qu = (line.get("item") or {}).get("quantity_unit")
+      if (
+        isinstance(qu, dict)
+        and qu.get("unit") not in (None, "C62")
+        and self.quantity_unit_mode != "accept"
+      ):
+        if self.quantity_unit_mode == "400":
+          return httpx.Response(
+            400,
+            json={
+              "code": "quantity_unit_mismatch",
+              "content": "quantity_unit does not match sale basis",
+            },
+          )
+        if self.quantity_unit_mode in (
+          "200_convert",
+          "200_convert_custom_code",
+        ):
+          cart_id = self._next_id("cart")
+          lines = self._build_lines(raw_lines)
+          warn_code = (
+            "unit_converted"
+            if self.quantity_unit_mode == "200_convert_custom_code"
+            else "quantity_unit_converted"
+          )
+          return httpx.Response(
+            201,
+            json={
+              "ucp": self._ucp_envelope(),
+              "id": cart_id,
+              "currency": self.currency,
+              "line_items": lines,
+              "totals": self._totals_for(lines),
+              "messages": [
+                {
+                  "type": "warning",
+                  "code": warn_code,
+                  "content": "Converted quantity_unit to authoritative basis",
+                  "path": "$.line_items[0].item.quantity_unit",
+                }
+              ],
+            },
+          )
+        if self.quantity_unit_mode == "200_resource_unrecoverable":
+          cart_id = self._next_id("cart")
+          lines = self._build_lines(raw_lines)
+          return httpx.Response(
+            200,
+            json={
+              "ucp": self._ucp_envelope(),
+              "id": cart_id,
+              "currency": self.currency,
+              "line_items": lines,
+              "totals": self._totals_for(lines),
+              "messages": [
+                {
+                  "type": "error",
+                  "code": "quantity_unit_mismatch",
+                  "content": "quantity_unit does not match sale basis",
+                  "severity": "unrecoverable",
+                  "path": "$.line_items[0].item.quantity_unit",
+                }
+              ],
+            },
+          )
+        if self.quantity_unit_mode == "200_echoes_unit":
+          cart_id = self._next_id("cart")
+          lines = self._build_lines(raw_lines)
+          lines[0]["item"]["quantity_unit"] = dict(qu)
+          return httpx.Response(
+            200,
+            json={
+              "ucp": self._ucp_envelope(),
+              "id": cart_id,
+              "currency": self.currency,
+              "line_items": lines,
+              "totals": self._totals_for(lines),
+              "messages": [
+                {
+                  "type": "error",
+                  "code": "quantity_unit_mismatch",
+                  "content": "quantity_unit mismatch",
+                  "severity": "recoverable",
+                  "path": "$.line_items[0]",
+                }
+              ],
+            },
+          )
+        sev = (
+          "unrecoverable"
+          if self.quantity_unit_mode == "200_unrecoverable"
+          else "recoverable"
+        )
+        return httpx.Response(
+          200,
+          json=self._error_response(
+            code="quantity_unit_mismatch",
+            content="quantity_unit does not match sale basis",
+            severity=sev,
+            path="$.line_items[0].item.quantity_unit",
+          ),
+        )
+
+    cart_id = self._next_id("cart")
+    lines = self._build_lines(raw_lines)
+    cart: dict[str, Any] = {
+      "ucp": self._ucp_envelope(),
+      "id": cart_id,
+      "currency": self.currency,
+      "line_items": lines,
+      "totals": self._totals_for(lines),
+    }
+    self.carts[cart_id] = cart
+    return httpx.Response(201, json=copy.deepcopy(cart))
+
+  def _handle_update(
+    self, cart: dict[str, Any], body: dict[str, Any]
+  ) -> httpx.Response:
+    new_lines = self._build_lines(body.get("line_items") or [])
+    if self.append_on_update:
+      cart["line_items"] = list(cart["line_items"]) + new_lines
+    else:
+      cart["line_items"] = new_lines
+    cart["totals"] = self._totals_for(cart["line_items"])
+    if self.bad_update_totals:
+      cart["totals"] = [{"type": "subtotal", "amount": 9999}]
+    return httpx.Response(200, json=copy.deepcopy(cart))
+
+
+_DEFAULT_RULES_CONFIG = {
+  "currency": "USD",
+  "out_of_stock_item": {"id": "gardenias", "title": "Gardenias"},
+  "non_existent_item": {"id": "pink_wumpus", "title": "Pink Wumpus"},
+}
+
+
+class CartReferencedRulesHelpersTest(unittest.TestCase):
+  """Unit tests for cart_totals_problems, cart_envelope_problems, etc."""
+
+  def test_cart_totals_problems_valid_and_mutants(self) -> None:
+    """cart_totals_problems passes valid carts and catches each mutant."""
+    valid = {
+      "currency": "USD",
+      "line_items": [
+        {
+          "id": "li_1",
+          "item": {"id": "bouquet_roses", "price": 3500},
+          "quantity": 2,
+          "totals": [
+            {"type": "subtotal", "amount": 7000},
+            {"type": "total", "amount": 7000},
+          ],
+        }
+      ],
+      "totals": [
+        {"type": "subtotal", "amount": 7000},
+        {"type": "discount", "amount": -500},
+        {"type": "total", "amount": 6500},
+      ],
+    }
+    self.assertEqual(
+      cart_test.cart_totals_problems(valid, expected_currency="USD"), []
+    )
+
+    no_total = copy.deepcopy(valid)
+    no_total["totals"] = [{"type": "subtotal", "amount": 7000}]
+    self.assertTrue(
+      any(
+        "exactly one 'total'" in p
+        for p in cart_test.cart_totals_problems(no_total)
+      )
+    )
+
+    wrong_currency = copy.deepcopy(valid)
+    wrong_currency["currency"] = "EUR"
+    self.assertTrue(
+      any(
+        "currency mismatch" in p
+        for p in cart_test.cart_totals_problems(
+          wrong_currency, expected_currency="USD"
+        )
+      )
+    )
+
+    bad_line_qty = copy.deepcopy(valid)
+    bad_line_qty["line_items"][0]["totals"] = [
+      {"type": "subtotal", "amount": 3500},
+      {"type": "total", "amount": 3500},
+    ]
+    self.assertTrue(
+      any(
+        "expected price (3500) * quantity (2)" in p
+        for p in cart_test.cart_totals_problems(bad_line_qty)
+      )
+    )
+    self.assertEqual(
+      cart_test.cart_totals_problems(bad_line_qty, check_line_pricing=False),
+      [],
+    )
+
+    empty_line_totals = copy.deepcopy(valid)
+    empty_line_totals["line_items"][0]["totals"] = []
+    self.assertEqual(cart_test.cart_totals_problems(empty_line_totals), [])
+
+    bad_line_custom = copy.deepcopy(valid)
+    bad_line_custom["line_items"][0]["totals"].append(
+      {"type": "handling_custom", "amount": 100}
+    )
+    self.assertTrue(
+      any(
+        "cart.line_items[0].totals:" in p
+        for p in cart_test.cart_totals_problems(bad_line_custom)
+      )
+    )
+
+  def test_cart_envelope_and_resourceless_error_problems(self) -> None:
+    """Envelope helpers catch missing version, error status, and leaks."""
+    self.assertEqual(
+      cart_test.cart_envelope_problems({"ucp": {"version": "2026-08-25"}}),
+      [],
+    )
+    bad_env = cart_test.cart_envelope_problems({"ucp": {"status": "error"}})
+    self.assertTrue(any("ucp.version" in p for p in bad_env))
+    self.assertTrue(any("ucp.status" in p for p in bad_env))
+    self.assertEqual(
+      cart_test.resourceless_error_problems(
+        {"ucp": {"version": "2026-08-25", "status": "error"}, "messages": []}
+      ),
+      [],
+    )
+    leaked = cart_test.resourceless_error_problems(
+      {
+        "ucp": {"version": "2026-08-25", "status": "error"},
+        "id": "cart_1",
+        "line_items": [],
+      }
+    )
+    self.assertTrue(any("resource payload fields" in p for p in leaked))
+
+
+class CartReferencedRulesSuiteTest(unittest.TestCase):
+  """Drive the referenced Checkout/Overview cart tests against mutants."""
+
+  def _wired(
+    self,
+    method: str,
+    store: _RulesCartStore,
+    *,
+    profile: UcpProfile | None = None,
+  ) -> cart_test.CartTest:
+    return _wired_cart_test(
+      method,
+      store,
+      profile=profile or _profile(),
+      config=_DEFAULT_RULES_CONFIG,
+    )
+
+  def test_cart_totals_and_pricing_catches_mutants(self) -> None:
+    """Totals test passes conformant server and catches all pricing mutants."""
+    self._wired(
+      "test_cart_totals_and_pricing_on_create_and_update", _RulesCartStore()
+    ).test_cart_totals_and_pricing_on_create_and_update()
+
+    # On 2026-04-08, per-line price * quantity is not asserted.
+    self._wired(
+      "test_cart_totals_and_pricing_on_create_and_update",
+      _RulesCartStore(ignore_line_quantity=True),
+      profile=_profile(version="2026-04-08"),
+    ).test_cart_totals_and_pricing_on_create_and_update()
+
+    for label, kwargs, expected in (
+      ("no_total", {"drop_total_entry": True}, "exactly one 'total'"),
+      ("ignore_qty", {"ignore_line_quantity": True}, "quantity (2)"),
+      ("wrong_currency", {"currency": "EUR"}, "currency mismatch"),
+      ("bad_update", {"bad_update_totals": True}, "Update Cart totals"),
+    ):
+      with self.subTest(mutant=label):
+        test = self._wired(
+          "test_cart_totals_and_pricing_on_create_and_update",
+          _RulesCartStore(**kwargs),
+        )
+        msg = failure(test.test_cart_totals_and_pricing_on_create_and_update)
+        self.assertIn(expected, msg)
+
+  def test_update_cart_replacement_mutants(self) -> None:
+    """Replacement test passes clean servers and catches appending servers."""
+    self._wired(
+      "test_update_cart_replaces_line_items", _RulesCartStore()
+    ).test_update_cart_replaces_line_items()
+
+    appending = self._wired(
+      "test_update_cart_replaces_line_items",
+      _RulesCartStore(append_on_update=True),
+    )
+    self.assertIn(
+      "full replacement",
+      failure(appending.test_update_cart_replaces_line_items),
+    )
+
+  def test_quantity_unit_mismatch_pass_and_mutants(self) -> None:
+    """quantity_unit passes convert/400/recoverable and catches bad postures."""
+    for mode in (
+      "400",
+      "200_recoverable",
+      "200_unrecoverable",
+      "200_convert",
+      "200_convert_custom_code",
+    ):
+      with self.subTest(ok_mode=mode):
+        self._wired(
+          "test_cart_mismatching_quantity_unit_not_silently_reinterpreted",
+          _RulesCartStore(quantity_unit_mode=mode),
+        ).test_cart_mismatching_quantity_unit_not_silently_reinterpreted()
+
+    for mode, expected in (
+      ("accept", "messages[] entry of type 'error'"),
+      ("200_resource_unrecoverable", "severity 'recoverable'"),
+      ("200_echoes_unit", "must never echo"),
+    ):
+      with self.subTest(bad_mode=mode):
+        bad = self._wired(
+          "test_cart_mismatching_quantity_unit_not_silently_reinterpreted",
+          _RulesCartStore(quantity_unit_mode=mode),
+        )
+        msg = failure(
+          bad.test_cart_mismatching_quantity_unit_not_silently_reinterpreted
+        )
+        self.assertIn(expected, msg)
+
+  def test_envelope_and_unknown_cart_not_found_mutants(self) -> None:
+    """Envelope and unknown-cart tests catch version, status, and leaks."""
+    self._wired(
+      "test_cart_envelope_on_create_get_and_update", _RulesCartStore()
+    ).test_cart_envelope_on_create_get_and_update()
+
+    for label, kwargs, expected in (
+      ("missing_version", {"missing_ucp_version": True}, "ucp.version"),
+      ("error_status", {"error_status_on_success": True}, "ucp.status"),
+    ):
+      with self.subTest(envelope_mutant=label):
+        bad = self._wired(
+          "test_cart_envelope_on_create_get_and_update",
+          _RulesCartStore(**kwargs),
+        )
+        self.assertIn(
+          expected, failure(bad.test_cart_envelope_on_create_get_and_update)
+        )
+
+    for mode in ("404", "200_not_found"):
+      with self.subTest(unknown_ok=mode):
+        self._wired(
+          "test_get_unknown_cart_returns_not_found",
+          _RulesCartStore(unknown_cart_mode=mode),
+        ).test_get_unknown_cart_returns_not_found()
+
+    for mode, expected in (
+      ("empty_cart", "messages[] entry of type 'error'"),
+      ("200_leaks_resource", "resource payload fields"),
+      ("200_wrong_code", "code 'not_found'"),
+    ):
+      with self.subTest(unknown_bad=mode):
+        bad = self._wired(
+          "test_get_unknown_cart_returns_not_found",
+          _RulesCartStore(unknown_cart_mode=mode),
+        )
+        self.assertIn(
+          expected, failure(bad.test_get_unknown_cart_returns_not_found)
+        )
+
+  def test_availability_and_invalid_request_mutants(self) -> None:
+    """Out-of-stock, unknown item, and schema validation catch mutants."""
+    for mode in (
+      "400",
+      "200_resourceless",
+      "200_resource",
+      "200_resource_warning",
+    ):
+      with self.subTest(oos_ok=mode):
+        self._wired(
+          "test_create_cart_out_of_stock_item_is_refused",
+          _RulesCartStore(out_of_stock_mode=mode),
+        ).test_create_cart_out_of_stock_item_is_refused()
+
+    for mode, expected in (
+      ("accept", "messages[] entry of type 'error'"),
+      ("200_leaks_resource", "must not set ucp.status 'error'"),
+    ):
+      with self.subTest(oos_bad=mode):
+        bad = self._wired(
+          "test_create_cart_out_of_stock_item_is_refused",
+          _RulesCartStore(out_of_stock_mode=mode),
+        )
+        self.assertIn(
+          expected, failure(bad.test_create_cart_out_of_stock_item_is_refused)
+        )
+
+    for mode in ("404", "200_resourceless"):
+      with self.subTest(unknown_item_ok=mode):
+        self._wired(
+          "test_create_cart_unknown_item_is_refused",
+          _RulesCartStore(unknown_item_mode=mode),
+        ).test_create_cart_unknown_item_is_refused()
+
+    bad_item = self._wired(
+      "test_create_cart_unknown_item_is_refused",
+      _RulesCartStore(unknown_item_mode="accept"),
+    )
+    self.assertIn(
+      "messages[] entry of type 'error'",
+      failure(bad_item.test_create_cart_unknown_item_is_refused),
+    )
+
+    for mode in ("422", "200_error"):
+      with self.subTest(invalid_ok=mode):
+        self._wired(
+          "test_create_cart_invalid_request_rejected",
+          _RulesCartStore(invalid_request_mode=mode),
+        ).test_create_cart_invalid_request_rejected()
+
+    bad_req = self._wired(
+      "test_create_cart_invalid_request_rejected",
+      _RulesCartStore(invalid_request_mode="accept"),
+    )
+    self.assertIn(
+      "messages[] entry of type 'error'",
+      failure(bad_req.test_create_cart_invalid_request_rejected),
+    )
+
+  def test_cart_idempotency_create_and_update_mutants(self) -> None:
+    """Idempotency tests pass replay+409 and fail when conflict re-executes."""
+    self._wired(
+      "test_cart_idempotency_create", _RulesCartStore()
+    ).test_cart_idempotency_create()
+    bad_create = self._wired(
+      "test_cart_idempotency_create",
+      _RulesCartStore(idempotency_conflict_mode="reexecute"),
+    )
+    self.assertIn("409", failure(bad_create.test_cart_idempotency_create))
+
+    self._wired(
+      "test_cart_idempotency_update", _RulesCartStore()
+    ).test_cart_idempotency_update()
+    bad_update = self._wired(
+      "test_cart_idempotency_update",
+      _RulesCartStore(idempotency_conflict_mode="reexecute"),
+    )
+    self.assertIn("409", failure(bad_update.test_cart_idempotency_update))
+
+  def test_cart_version_negotiation_unsupported_pass_skip_and_fail(
+    self,
+  ) -> None:
+    """Version negotiation passes 422/200, skips external, fails accept."""
+    with unittest.mock.patch(
+      "shopping.cart.cart_test.unsupported_version_profile_url",
+      return_value="http://localhost:8285/profiles/unsupported.json",
+    ):
+      for mode in ("422", "200_error"):
+        with self.subTest(mode=mode):
+          self._wired(
+            "test_cart_version_negotiation_unsupported",
+            _RulesCartStore(version_unsupported_mode=mode),
+          ).test_cart_version_negotiation_unsupported()
+
+      bad = self._wired(
+        "test_cart_version_negotiation_unsupported",
+        _RulesCartStore(version_unsupported_mode="accept"),
+      )
+      self.assertIn(
+        "version_unsupported",
+        failure(bad.test_cart_version_negotiation_unsupported),
+      )
+
+    with unittest.mock.patch(
+      "shopping.cart.cart_test.unsupported_version_profile_url",
+      return_value=None,
+    ):
+      ext = self._wired(
+        "test_cart_version_negotiation_unsupported", _RulesCartStore()
+      )
+      category, _ = skipped(ext.test_cart_version_negotiation_unsupported)
+      self.assertEqual(category, "environment")
 
 
 if __name__ == "__main__":

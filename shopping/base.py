@@ -32,6 +32,7 @@ import time
 from typing import Any, TypedDict
 from urllib.parse import urlsplit
 from framework import jsonpath
+from framework.agent_profile_server import AgentProfileServer
 from framework.base_test import (
   FLAGS,
   BaseIntegrationTest,
@@ -87,6 +88,10 @@ f_models.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
 # without allocations, or with allocations to shipping/fees, contribute to
 # `discount`."
 DISCOUNT_TOTAL_TYPES = frozenset({"discount", "items_discount"})
+
+# Entry types whose amount is an additive charge and MUST be non-negative
+# (total.json: minimum 0 for these types).
+ADDITIVE_TOTAL_TYPES = frozenset({"subtotal", "fulfillment", "tax", "fee"})
 
 
 def discount_total_entries(totals: Any) -> list[dict[str, Any]]:
@@ -3280,6 +3285,104 @@ class ShoppingIntegrationTestBase(BaseIntegrationTest):
       problems,
       f"{where} violates embedded service binding rules:\n  "
       + "\n  ".join(problems),
+    )
+
+  def assert_version_unsupported(
+    self,
+    response: httpx.Response,
+    *,
+    resource_label: str = "checkout",
+    resource_fields: tuple[str, ...] = ("id",),
+  ) -> None:
+    """Assert that a response is a spec-conformant version_unsupported error.
+
+    overview/index.md (Error Codes and Request-Time Validation) defines
+    version_unsupported with REST status 422 and specifies that no resource
+    is created. Two resourceless JSON shapes are accepted:
+
+    * HTTP 422 carrying the REST protocol-error shape
+      ({"code": "version_unsupported", "content": "..."});
+    * HTTP 422 or HTTP 200 carrying a resourceless UCP Error Response
+      (ucp.status == "error", messages[] containing a valid error
+      envelope with code == "version_unsupported").
+
+    Other 4xx codes (such as 400 invalid_profile_url or 424
+    profile_unreachable), 5xx responses, and resource-bearing responses are
+    rejected even if the body mentions the word "version".
+    """
+    self.assertIn(
+      response.status_code,
+      (422, 200),
+      "A request whose profile declares an unsupported version"
+      f" ({AgentProfileServer.UNSUPPORTED_VERSION}) must receive HTTP 422"
+      " (or a resourceless HTTP 200 UCP Error Response) with code"
+      " 'version_unsupported' (overview/index.md, Request-Time Validation);"
+      f" got HTTP {response.status_code}: {response.text[:500]}",
+    )
+    try:
+      data = response.json()
+    except ValueError:
+      data = None
+    self.assertIsInstance(
+      data,
+      dict,
+      "A version_unsupported refusal must return a JSON object;"
+      f" got HTTP {response.status_code}: {response.text[:500]}",
+    )
+    leaked = [f for f in resource_fields if data.get(f) is not None]
+    self.assertFalse(
+      leaked,
+      f"A version_unsupported refusal must not create or return a"
+      f" {resource_label} resource (overview/index.md, Request-Time"
+      f" Validation); got fields {leaked!r}: {response.text[:500]}",
+    )
+
+    if isinstance(data.get("messages"), list):
+      errors = error_messages(data)
+      self.assertTrue(
+        errors,
+        "A UCP Error Response for version_unsupported must carry at least one"
+        f" messages[] entry of type 'error'; got: {response.text[:500]}",
+      )
+      self._assert_error_envelope(errors)
+      ucp_envelope = data.get("ucp")
+      self.assertIsInstance(
+        ucp_envelope,
+        dict,
+        "A UCP Error Response for version_unsupported must carry a ucp"
+        f" envelope with status 'error'; got: {response.text[:500]}",
+      )
+      self.assertEqual(
+        ucp_envelope.get("status"),
+        "error",
+        "Expected ucp.status 'error' on a resourceless version_unsupported"
+        f" response; got: {response.text[:500]}",
+      )
+      self.assertTrue(
+        any(m.get("code") == "version_unsupported" for m in errors),
+        "Expected a messages[] error with code 'version_unsupported'"
+        " (overview/index.md, Error Codes); got:\n"
+        f"{describe_messages(errors)}",
+      )
+      return
+
+    self.assertEqual(
+      response.status_code,
+      422,
+      "An HTTP 200 refusal for version_unsupported must be a resourceless UCP"
+      " Error Response carrying ucp.status 'error' and messages[];"
+      f" got: {response.text[:500]}",
+    )
+    self.assertEqual(
+      data.get("code"),
+      "version_unsupported",
+      "Expected REST protocol error code 'version_unsupported' on HTTP 422"
+      f" (overview/index.md, Error Codes); got: {response.text[:500]}",
+    )
+    self.assertTrue(
+      isinstance(data.get("content"), str) and data["content"].strip(),
+      "Expected a non-empty 'content' description on a 422"
+      f" version_unsupported error; got: {response.text[:500]}",
     )
 
   # ── cart capability (cart.md, cart/rest.md) ──────────────────────────────
