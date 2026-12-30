@@ -93,6 +93,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     "the order's first expectation reuses the selected option's title as "
     "its description, a sample server choice that no rule requires"
   )
+  @requires_capability("dev.ucp.shopping.fulfillment")
   def test_order_fulfillment_retrieval(self) -> None:
     """Test that fulfillment expectations are persisted in the order.
 
@@ -215,6 +216,7 @@ class OrderTest(ShoppingIntegrationTestBase):
     "adds a shipped event through PUT /orders/{id}, the sample server's own "
     "endpoint; the spec defines only GET /orders/{id}"
   )
+  @requires_capability("dev.ucp.shopping.fulfillment")
   def test_order_update(self) -> None:
     """Test updating an existing order.
 
