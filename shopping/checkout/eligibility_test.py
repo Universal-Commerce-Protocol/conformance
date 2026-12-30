@@ -45,16 +45,79 @@ ignored without error, so a business that drops the claim from its response
 conforms. The only failure is a checkout that does not get through.
 """
 
+import re
+from typing import Any
+
 from absl.testing import absltest
 from framework.decorators import requires_capability
 from framework.decorators import spec_assert
-from shopping.base import ShoppingIntegrationTestBase
+from shopping.base import (
+  ShoppingIntegrationTestBase,
+  describe_messages,
+  rfc9535_jsonpath_problems,
+)
 
 _CHECKOUT_CAPABILITY = "dev.ucp.shopping.checkout"
 
 # A reverse domain name under the documentation domain, naming a benefit no
 # business offers, so no business can recognize it.
 _UNRECOGNIZED_CLAIM = "com.example.ucp_conformance_unknown_benefit"
+
+_ACTION_PATH_PREFIX_RE = re.compile(
+  r"""
+  ^(?:\$\.actions|\$\['actions'\]|\$\["actions"\])
+  (?:
+    \.([A-Za-z_][A-Za-z0-9_]*)
+    |\['([^'\\]+)'\]
+    |\["([^"\\]+)"\]
+  )
+  (?P<selector>\[.*\])\Z
+  """,
+  re.VERBOSE,
+)
+_ACTION_INDEX_RE = re.compile(r"^\[(-?\d+)\]\Z")
+_ACTION_ID_FILTER_RE = re.compile(
+  r"""
+  ^\[\?\s*(?:\(\s*)?
+  (?:
+    @\.id\s*==\s*(['"])([^'"]+)\1
+    |(['"])([^'"]+)\3\s*==\s*@\.id
+  )
+  (?:\s*\))?\s*\]\Z
+  """,
+  re.VERBOSE,
+)
+
+
+def _selects_exact_action_occurrence(path: str, body: dict[str, Any]) -> bool:
+  """Return whether `path` selects exactly one Action occurrence in `body`."""
+  if rfc9535_jsonpath_problems(path, body):
+    return False
+  match = _ACTION_PATH_PREFIX_RE.match(path)
+  if not match:
+    return False
+  action_type = match.group(1) or match.group(2) or match.group(3)
+  actions = body.get("actions")
+  if not isinstance(actions, dict) or action_type not in actions:
+    return False
+  instances = actions[action_type]
+  if not isinstance(instances, list) or not instances:
+    return False
+  selector = match.group("selector")
+  idx_match = _ACTION_INDEX_RE.match(selector)
+  if idx_match:
+    index = int(idx_match.group(1))
+    return -len(instances) <= index < len(instances)
+  id_match = _ACTION_ID_FILTER_RE.match(selector)
+  if id_match:
+    target_id = id_match.group(2) or id_match.group(4)
+    hits = [
+      item
+      for item in instances
+      if isinstance(item, dict) and item.get("id") == target_id
+    ]
+    return len(hits) == 1
+  return False
 
 
 @requires_capability(_CHECKOUT_CAPABILITY)
@@ -106,6 +169,96 @@ class CheckoutEligibilityTest(ShoppingIntegrationTestBase):
     # assertion to add after it.
     self.complete_checkout_session(
       checkout_id, context={"eligibility": [_UNRECOGNIZED_CLAIM]}
+    )
+
+  @spec_assert(
+    "REQ-SHOPPING-CHECKOUT-0023",  # blocked Complete returns incomplete + error
+    "REQ-SHOPPING-CHECKOUT-0054",  # error path selects exact Action occurrence
+  )
+  def test_action_blocking_completion_returns_incomplete_with_action_path(
+    self,
+  ) -> None:
+    """An Action blocking completion returns incomplete and an Action path.
+
+    Given a checkout carrying an outstanding Action for `action_item_sku`,
+    When Complete Checkout is rejected because of that Action,
+    Then the response is HTTP 200 with `status: incomplete`, no `order`, and
+    a recoverable error Message whose `path` selects that exact Action
+    occurrence.
+    """
+    action_sku = self.require_trigger("action_item_sku")
+    ready = self.create_checkout_session(
+      item_id=action_sku,
+      buyer=self.DEFAULT_BUYER,
+      select_fulfillment=True,
+    )
+    checkout_id = ready["id"]
+    if not ready.get("actions"):
+      self.skip_not_exercised(
+        "checkout for action_item_sku returned no actions; pass "
+        "--agent_profile_url advertising the extension that declares the "
+        "Action"
+      )
+    self.assert_outstanding_actions(
+      ready, where="checkout before Complete Checkout"
+    )
+
+    response = self.attempt_complete_checkout(checkout_id)
+    if 200 <= response.status_code < 300:
+      try:
+        candidate = response.json()
+      except ValueError:
+        candidate = None
+      if (
+        isinstance(candidate, dict)
+        and (candidate.get("ucp") or {}).get("status") != "error"
+        and candidate.get("status") in ("completed", "complete_in_progress")
+      ):
+        self.skip_not_exercised(
+          "the outstanding Action for action_item_sku did not prevent "
+          "Complete Checkout from being accepted"
+        )
+
+    self.assert_response_status(response, 200)
+    body = self.checkout_from(response, "Complete Checkout")
+    self.assertEqual(
+      body.get("id"),
+      checkout_id,
+      "Complete Checkout returned a different checkout id",
+    )
+    self.assertIsNone(
+      body.get("order"),
+      "Action-blocked Complete Checkout must not return an order",
+    )
+    self.assertEqual(
+      body.get("status"),
+      "incomplete",
+      "Action-blocked Complete Checkout must return status 'incomplete', "
+      f"got {body.get('status')!r}",
+    )
+    self.assert_outstanding_actions(
+      body, where="Action-blocked Complete Checkout"
+    )
+    recoverable_errors = [
+      m
+      for m in (body.get("messages") or [])
+      if isinstance(m, dict)
+      and m.get("type") == "error"
+      and m.get("severity") == "recoverable"
+    ]
+    self.assertTrue(
+      recoverable_errors,
+      "Action-blocked Complete Checkout must include a recoverable error "
+      f"message:\n{describe_messages(body.get('messages') or [])}",
+    )
+    self.assertTrue(
+      any(
+        isinstance(m.get("path"), str)
+        and _selects_exact_action_occurrence(m["path"], body)
+        for m in recoverable_errors
+      ),
+      "No recoverable error message path selects an exact Action occurrence "
+      f"in actions:\n{describe_messages(recoverable_errors)}",
     )
 
 
