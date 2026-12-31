@@ -441,6 +441,17 @@ class ValidationTest(ShoppingIntegrationTestBase):
       headers=self.get_headers(),
     )
 
+    if response.status_code == 200:
+      try:
+        body = response.json()
+      except ValueError:
+        body = None
+      if (
+        isinstance(body, dict) and body.get("status") == "complete_in_progress"
+      ):
+        settled = self.settle_completion(checkout_id, body)
+        response = httpx.Response(200, json=settled, request=response.request)
+
     self.assert_business_error(
       response,
       about="the failed payment",

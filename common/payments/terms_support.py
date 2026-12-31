@@ -18,8 +18,6 @@ Holds the per-release Payment Terms URLs and a mock agent profile server that
 declares the extension, so only the suites that opt in negotiate it.
 """
 
-import json
-
 from fastapi.responses import JSONResponse
 
 from framework.agent_profile_server import AgentProfileServer
@@ -68,10 +66,7 @@ class TermsAgentProfileServer(AgentProfileServer):
       unchanged, so the route never advertises a capability whose spec and
       schema do not exist at that release.
       """
-      content = self._profile_template.replace(
-        "{webhook_port}", str(self.webhook_port)
-      ).replace("{ucp_version}", self.ucp_version)
-      content_dict = json.loads(content)
+      content_dict = self.render_profile()
       terms = terms_release(self.ucp_version)
       if terms is None:
         return JSONResponse(content=content_dict)

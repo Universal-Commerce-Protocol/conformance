@@ -26,12 +26,15 @@ from common.payments import (
   ap2_support,
   ap2_test,
   card_credential_test,
+  terms_support,
+  terms_test,
   token_binding_test,
 )
 from core import protocol_test
 import httpx
 from shopping.checkout import lifecycle_test
 from shopping.order import webhook_structure_test, webhook_test
+from shopping.validation import validation_test
 from tests import strict_store
 
 
@@ -66,6 +69,61 @@ class AsyncCompletionTests(unittest.TestCase):
         ]
         self.assertEqual(len(completes), 1)
         self.assertEqual(store.requests[-1].method, "GET")
+
+  def test_payment_failure_settles_async(self) -> None:
+    """`test_payment_failure` settles async declines and rejects completions."""
+
+    class AsyncDeclineStore(strict_store.StrictStore):
+      """Store that answers `complete_in_progress`, then declines or places."""
+
+      def __init__(self, *, decline: bool) -> None:
+        super().__init__(async_completion=True)
+        self._decline = decline
+        self._pending_declines: set[str] = set()
+
+      def _complete(self, checkout, body) -> httpx.Response:
+        checkout["status"] = "complete_in_progress"
+        if self._decline:
+          self._pending_declines.add(checkout["id"])
+        else:
+          self._pending.add(checkout["id"])
+        return httpx.Response(200, json=self._view(checkout))
+
+      def _get(self, checkout) -> httpx.Response:
+        if checkout["id"] in self._pending_declines:
+          self._pending_declines.discard(checkout["id"])
+          checkout["status"] = "ready_for_complete"
+          checkout["messages"] = [
+            {
+              "type": "error",
+              "code": "payment_failed",
+              "path": "$.payment",
+              "content": "The card was declined.",
+              "severity": "recoverable",
+            }
+          ]
+          return httpx.Response(200, json=self._view(checkout))
+        return super()._get(checkout)
+
+    decline_store = AsyncDeclineStore(decline=True)
+    case = strict_store.wired(
+      validation_test.ValidationTest, "test_payment_failure", decline_store
+    )
+    self.addCleanup(case.client.close)
+    case.test_payment_failure()
+    completes = [
+      r for r in decline_store.requests if r.url.path.endswith("/complete")
+    ]
+    self.assertEqual(len(completes), 1)
+    self.assertEqual(decline_store.requests[-1].method, "GET")
+
+    bad_store = AsyncDeclineStore(decline=False)
+    bad_case = strict_store.wired(
+      validation_test.ValidationTest, "test_payment_failure", bad_store
+    )
+    self.addCleanup(bad_case.client.close)
+    with self.assertRaises(AssertionError):
+      bad_case.test_payment_failure()
 
 
 class WebhookUnparsedFlagsTest(unittest.TestCase):
@@ -254,6 +312,84 @@ class Ap2RemoteFlagsTest(unittest.TestCase):
     serialized = json.dumps(response.json())
     self.assertIn("https://hooks.example/", serialized)
     self.assertNotIn("http://localhost:8284", serialized)
+
+
+class TermsRemoteFlagsTest(unittest.TestCase):
+  """`PaymentTermsTest` honors agent profile and webhook flags."""
+
+  def test_terms_profile_url_respects_agent_profile_url(self) -> None:
+    """Swaps suite profile paths and preserves external URLs."""
+    case = terms_test.PaymentTermsTest(
+      "test_selected_term_names_an_offered_term"
+    )
+    with (
+      flagsaver.flagsaver(agent_profile_url=None),
+      mock.patch.dict(os.environ),
+    ):
+      os.environ.pop("FLAGS_agent_profile_url", None)
+      self.assertRegex(
+        case._terms_profile_url(),
+        r"^http://localhost:\d+/profiles/shopping-agent-terms\.json$",
+      )
+    for flag, expected in [
+      (
+        "https://agent.example/profiles/agent.json",
+        "https://agent.example/profiles/shopping-agent-terms.json",
+      ),
+      (
+        "https://agent.example/sub/profiles/shopping-agent.json",
+        "https://agent.example/sub/profiles/shopping-agent-terms.json",
+      ),
+      (
+        "https://external.example/.well-known/ucp",
+        "https://external.example/.well-known/ucp",
+      ),
+    ]:
+      with flagsaver.flagsaver(agent_profile_url=flag):
+        self.assertEqual(case._terms_profile_url(), expected)
+
+  def test_terms_profile_server_uses_webhook_base_url(self) -> None:
+    """`/profiles/shopping-agent-terms.json` interpolates `webhook_base_url`."""
+    server = terms_support.TermsAgentProfileServer(
+      port=8285,
+      webhook_port=8284,
+      ucp_version="2026-08-25",
+      webhook_base_url="https://hooks.example/",
+    )
+
+    async def fetch() -> httpx.Response:
+      async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app),
+        base_url="http://testserver",
+      ) as client:
+        return await client.get(
+          terms_support.TermsAgentProfileServer.TERMS_PROFILE_PATH
+        )
+
+    response = asyncio.run(fetch())
+    self.assertEqual(response.status_code, 200)
+    serialized = json.dumps(response.json())
+    self.assertIn("https://hooks.example/", serialized)
+    self.assertNotIn("http://localhost:8284", serialized)
+
+  def test_terms_start_agent_server_passes_webhook_base_url(self) -> None:
+    """`_start_agent_server` forwards `webhook_base_url` to the server."""
+    case = terms_test.PaymentTermsTest(
+      "test_selected_term_names_an_offered_term"
+    )
+    case.conformance_config = {"ucp_version": "2026-08-25"}
+    with (
+      flagsaver.flagsaver(webhook_base_url="https://hooks.example/"),
+      mock.patch.object(
+        terms_test, "TermsAgentProfileServer"
+      ) as mock_server_cls,
+    ):
+      case._start_agent_server()
+      mock_server_cls.assert_called_once()
+      self.assertEqual(
+        mock_server_cls.call_args.kwargs["webhook_base_url"],
+        "https://hooks.example/",
+      )
 
 
 class LostCompleteVersionGatingTest(unittest.TestCase):
