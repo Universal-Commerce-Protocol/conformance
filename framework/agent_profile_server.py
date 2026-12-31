@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from framework.constants import DEFAULT_UCP_VERSION
 import httpx
 import uvicorn
@@ -51,6 +51,12 @@ class AgentProfileServer:
     "/profiles/agent-unsupported-checkout.json"
   )
   UNSUPPORTED_CHECKOUT_VERSION = "2000-01-01"
+  # A profile URL that answers a redirect, and the profile it points at, for
+  # the check that a business doesn't follow it (overview/index.md, Profile
+  # Requirements, Fetching). `{token}` is new for each test, because a
+  # business may cache what a profile URL answered.
+  REDIRECTING_PROFILE_PATH = "/profiles/redirecting/{token}/agent.json"
+  REDIRECT_TARGET_PATH = "/profiles/redirecting/{token}/target.json"
   CHECKOUT_CAPABILITY = "dev.ucp.shopping.checkout"
 
   def __init__(
@@ -84,6 +90,8 @@ class AgentProfileServer:
     self.ucp_version = ucp_version
     self.webhook_base_url = webhook_base_url
     self.app = FastAPI()
+    self._redirect_requests: set[tuple[str, str]] = set()
+    self._redirect_condition = threading.Condition()
 
     if profile_dict is not None:
       self._profile_template = json.dumps(profile_dict)
@@ -132,6 +140,28 @@ class AgentProfileServer:
       entry["version"] = self.UNSUPPORTED_CHECKOUT_VERSION
     return profile
 
+  def _note_redirect_request(self, path: str, token: str) -> None:
+    with self._redirect_condition:
+      self._redirect_requests.add((path, token))
+      self._redirect_condition.notify_all()
+
+  def wait_for_redirect_request(
+    self, path: str, token: str, timeout: float
+  ) -> bool:
+    """Return whether a redirect check's URL is fetched within a time.
+
+    Args:
+      path: `REDIRECTING_PROFILE_PATH` or `REDIRECT_TARGET_PATH`.
+      token: The token of the test's own URLs.
+      timeout: How long to wait for the request, in seconds. A business may
+        fetch the profile after it has answered.
+
+    """
+    with self._redirect_condition:
+      return self._redirect_condition.wait_for(
+        lambda: (path, token) in self._redirect_requests, timeout
+      )
+
   def _setup_routes(self) -> None:
     async def _respond_profile() -> JSONResponse:
       return JSONResponse(content=self.render_profile())
@@ -144,6 +174,15 @@ class AgentProfileServer:
     async def _respond_unsupported_checkout_profile() -> JSONResponse:
       return JSONResponse(content=self.render_unsupported_checkout_profile())
 
+    async def _respond_redirect(token: str) -> RedirectResponse:
+      self._note_redirect_request(self.REDIRECTING_PROFILE_PATH, token)
+      # Relative, so that it also works through a tunnel.
+      return RedirectResponse("target.json", status_code=302)
+
+    async def _respond_redirect_target(token: str) -> JSONResponse:
+      self._note_redirect_request(self.REDIRECT_TARGET_PATH, token)
+      return JSONResponse(content=self.render_profile())
+
     self.app.get(self.PROFILE_PATH, response_model=None)(_respond_profile)
     self.app.get(self.LEGACY_PROFILE_PATH, response_model=None)(
       _respond_profile
@@ -153,6 +192,12 @@ class AgentProfileServer:
     )
     self.app.get(self.UNSUPPORTED_CHECKOUT_PROFILE_PATH, response_model=None)(
       _respond_unsupported_checkout_profile
+    )
+    self.app.get(self.REDIRECTING_PROFILE_PATH, response_model=None)(
+      _respond_redirect
+    )
+    self.app.get(self.REDIRECT_TARGET_PATH, response_model=None)(
+      _respond_redirect_target
     )
 
     @self.app.get("/healthz")

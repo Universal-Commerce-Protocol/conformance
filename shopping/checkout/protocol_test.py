@@ -19,10 +19,13 @@ The vertical-agnostic half of protocol conformance lives in
 to a server advertising the shopping vertical.
 """
 
+import uuid
+
 from absl.testing import absltest
 from framework.agent_profile_server import AgentProfileServer
 from framework.base_test import (
   DEFAULT_UCP_VERSION,
+  redirecting_profile_url,
   unsupported_checkout_profile_url,
   unsupported_version_profile_url,
 )
@@ -47,6 +50,11 @@ except ImportError:
   from ucp_sdk.models.schemas.common.types.payment import (
     Payment,
   )
+
+# How long to wait for each profile URL to be fetched, in seconds. A business
+# may answer 503 and fetch the profile in the background (overview/index.md,
+# Profile Requirements, Fetching).
+PROFILE_FETCH_WAIT = 2.0
 
 # Rebuild models to resolve forward references
 checkout.Checkout.model_rebuild(_types_namespace={"Payment": Payment})
@@ -390,6 +398,63 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
       " (overview/index.md, Error Codes); got:\n"
       f"{describe_messages(errors)}",
     )
+
+  @outside_catalog(
+    "overview/index.md (overview.md in 2026-04-08), Profile Requirements, "
+    "Fetching rule 2: implementations MUST NOT follow redirects when they "
+    "dereference a profile URL"
+  )
+  def test_profile_redirect_is_not_followed(self):
+    """Test that the business doesn't follow a redirect to a profile.
+
+    Given a profile URL that answers 302 to a second URL, where the suite
+    serves a valid profile,
+    When a checkout creation request references the first URL,
+    Then the business never requests the second one.
+
+    A business that follows redirects can be sent from an allowed URL to an
+    address it would have refused, such as one on its internal network.
+
+    The test looks only at the requests that reach the suite's profile
+    server, not at the answer (Error Codes gives 424 `profile_unreachable`
+    for a profile that can't be fetched). A redirect followed more than
+    `PROFILE_FETCH_WAIT` seconds after the first URL is fetched isn't caught.
+    """
+    self.skip_unless_server_implements(
+      "2026-04-08", what="that a profile redirect must not be followed"
+    )
+    token = uuid.uuid4().hex
+    profile_url = redirecting_profile_url(token)
+    if profile_url is None:
+      self.skip_environment(
+        "the profile redirect check needs the suite's profile server;"
+        " --agent_profile_url names a profile served elsewhere"
+      )
+
+    response = self.client.post(
+      self.get_shopping_url("/checkout-sessions"),
+      json=self.create_checkout_payload().model_dump(
+        mode="json", by_alias=True, exclude_none=True
+      ),
+      headers=self.get_headers(custom_profile_url=profile_url),
+    )
+    if not self.agent_server.wait_for_redirect_request(
+      AgentProfileServer.REDIRECTING_PROFILE_PATH, token, PROFILE_FETCH_WAIT
+    ):
+      self.skip_not_exercised(
+        f"the business answered HTTP {response.status_code} without fetching"
+        " the profile (it may accept only HTTPS or pre-approved profile URLs;"
+        " see --agent_profile_url)"
+      )
+    if self.agent_server.wait_for_redirect_request(
+      AgentProfileServer.REDIRECT_TARGET_PATH, token, PROFILE_FETCH_WAIT
+    ):
+      self.fail(
+        f"The profile URL {profile_url} answered 302, and the business"
+        " requested the redirect's target; it MUST NOT follow redirects when"
+        " it fetches a profile (overview/index.md, Profile Requirements,"
+        " Fetching)"
+      )
 
 
 if __name__ == "__main__":

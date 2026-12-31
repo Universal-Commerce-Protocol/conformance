@@ -61,6 +61,7 @@ __all__ = [
   "is_local_url",
   "merged_headers",
   "redact_secrets",
+  "redirecting_profile_url",
   "unsupported_checkout_profile_url",
   "unsupported_version_profile_url",
 ]
@@ -259,6 +260,16 @@ def unsupported_checkout_profile_url() -> str | None:
   """
   return _suite_profile_url(
     AgentProfileServer.UNSUPPORTED_CHECKOUT_PROFILE_PATH
+  )
+
+
+def redirecting_profile_url(token: str) -> str | None:
+  """Return a URL of the suite's profile server that answers a redirect.
+
+  Built and limited like `unsupported_version_profile_url`.
+  """
+  return _suite_profile_url(
+    AgentProfileServer.REDIRECTING_PROFILE_PATH.format(token=token)
   )
 
 
