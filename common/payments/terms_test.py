@@ -48,11 +48,13 @@ advertise the capability or when the driven checkout carries no terms.
 
 import datetime
 import re
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 from absl.testing import absltest
 from common.payments.terms_support import TermsAgentProfileServer
-from framework.base_test import FLAGS
+from framework.agent_profile_server import AgentProfileServer
+from framework.base_test import agent_profile_url, FLAGS, flag_value
 from framework.decorators import requires_capability
 from shopping.base import ShoppingIntegrationTestBase
 from shopping.base import UnifiedUpdate
@@ -106,17 +108,27 @@ class PaymentTermsTest(ShoppingIntegrationTestBase):
       port=flags.mock_agent_port if flags.is_parsed() else 8285,
       webhook_port=flags.mock_webhook_port if flags.is_parsed() else 8284,
       ucp_version=self.ucp_version,
+      webhook_base_url=flag_value("webhook_base_url"),
     )
     self.agent_server.start()
     self.addCleanup(self.agent_server.stop)
 
   def _terms_profile_url(self) -> str:
     """Return the URL of the agent profile that declares terms."""
-    flags = FLAGS
-    port = flags.mock_agent_port if flags.is_parsed() else 8285
-    return (
-      f"http://localhost:{port}{TermsAgentProfileServer.TERMS_PROFILE_PATH}"
-    )
+    configured = agent_profile_url()
+    parsed = urlsplit(configured)
+    if not parsed.query and not parsed.fragment:
+      for path in (
+        AgentProfileServer.PROFILE_PATH,
+        AgentProfileServer.LEGACY_PROFILE_PATH,
+      ):
+        if parsed.path.endswith(path):
+          new_path = (
+            parsed.path[: -len(path)]
+            + TermsAgentProfileServer.TERMS_PROFILE_PATH
+          )
+          return urlunsplit(parsed._replace(path=new_path))
+    return configured
 
   def get_headers(
     self,

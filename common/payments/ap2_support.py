@@ -18,7 +18,6 @@ Holds the per-release AP2 names, the UCP capability intersection, and a mock
 agent profile server that declares the AP2 Mandates extension.
 """
 
-import json
 from typing import Any
 from fastapi.responses import JSONResponse
 from framework.agent_profile_server import AgentProfileServer
@@ -166,10 +165,7 @@ class Ap2AgentProfileServer(AgentProfileServer):
       least one top-level signing key. Names and URLs follow the declared
       UCP release.
       """
-      content = self._profile_template.replace(
-        "{webhook_port}", str(self.webhook_port)
-      ).replace("{ucp_version}", self.ucp_version)
-      content_dict = json.loads(content)
+      content_dict = self.render_profile()
       ap2 = ap2_release(self.ucp_version)
       if ap2 is None:
         return JSONResponse(content=content_dict)

@@ -84,10 +84,11 @@ class CardCredentialTest(ShoppingIntegrationTestBase):
     )
 
     self.assert_response_status(response, 200)
+    settled = self.settle_completion(checkout_id, response.json())
     self.assertEqual(
-      response.json().get("status"),
+      settled.get("status"),
       "completed",
-      msg="Checkout status not 'completed'",
+      msg=f"Checkout status not 'completed', got '{settled.get('status')}'",
     )
 
 
