@@ -373,11 +373,13 @@ class CatalogSearchTest(CatalogTestBase):
     if not isinstance(loyalty, dict):
       self.fail("loyalty must be a map")
     observed = False
-    for member in loyalty.values():
+    for key, member in loyalty.items():
       if not isinstance(member, dict) or not isinstance(
         member.get("provisional"), bool
       ):
         self.fail("Each loyalty membership must have a boolean provisional")
+      if key == claim and not member["provisional"]:
+        self.fail("The unverified test claim must be provisional")
       if member["provisional"]:
         observed = True
         if "display_id" in member:

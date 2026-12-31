@@ -104,9 +104,11 @@ the lookup batch limit, are in the conformance input (`catalog`, below).
 | `catalog_loyalty_claim`            | A non-identifying test claim such as `com.example.store_card` that the business accepts without verifying it on Search. Never use a member number.                                                                                                        | `catalog_test.test_provisional_loyalty_omits_display_id`                                                                                                                                              |
 
 When `dev.ucp.common.loyalty` extends Catalog Search, the REST test sends
-`catalog.search_query` with the claim in `context.eligibility`. It checks
-that every provisional membership omits `display_id`, even a masked one.
-Without a provisional membership the test skips as not exercised.
+`catalog.search_query` with the claim in `context.eligibility`. If the shop
+returns the test claim, it must set `provisional: true` for that entry.
+Every provisional membership must omit `display_id`, even a masked one.
+The test skips as not exercised if the claim is absent and no other
+membership is provisional.
 Only this test uses `/profiles/agent-loyalty.json`. A tunnel to the suite's
 profile server must also serve that path. With an external profile URL
 that the suite cannot map to this path, the test skips.

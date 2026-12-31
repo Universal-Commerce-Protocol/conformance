@@ -1198,12 +1198,25 @@ class LoyaltySearchTest(unittest.TestCase):
         self.assertIn("display_id", result.detail)
         self.assertNotIn("5678", result.detail)
 
+  def test_unverified_claim_cannot_be_marked_verified(self):
+    """A provisional sibling must not hide a misreported test claim."""
+    verified = dict(self.MEMBER, provisional=False)
+    for loyalty in (
+      {self.CLAIM: verified},
+      {self.CLAIM: dict(verified, display_id="****5678")},
+      {"com.example.other": self.MEMBER, self.CLAIM: verified},
+    ):
+      with self.subTest(loyalty=loyalty):
+        result = self.probe(loyalty=loyalty)
+        self.assertEqual(result.status, FAILED, result)
+        self.assertIn("test claim", result.detail)
+
   def test_no_provisional_membership_does_not_pass(self):
-    """Missing or verified-only memberships leave the rule untested."""
+    """An absent claim and no provisional memberships leave nothing to test."""
     for fields in (
       {},
       {"loyalty": {}},
-      {"loyalty": {self.CLAIM: dict(self.MEMBER, provisional=False)}},
+      {"loyalty": {"com.example.other": dict(self.MEMBER, provisional=False)}},
     ):
       with self.subTest(fields=fields):
         self.assertEqual(self.probe(**fields).category, NOT_EXERCISED)
