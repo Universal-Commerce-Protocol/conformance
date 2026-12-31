@@ -89,9 +89,8 @@ checks the rule itself against a server of 2026-08-25 or later: it names a
 `known_customer` with stored addresses by email, leaves the `headers` out,
 and fails if any of those addresses comes back.
 
-The catalog tests have triggers of their own. They run on the search and
-lookup capabilities alone, so a business that offers a catalog and no
-checkout declares these and nothing else; only `unit_price_item_sku` also
+The catalog tests have triggers of their own. A business that offers a
+catalog without checkout can use all but `unit_price_item_sku`, which
 creates a checkout. The catalog tests' other two inputs, a search query and
 the lookup batch limit, are in the conformance input (`catalog`, below).
 
@@ -102,8 +101,19 @@ the lookup batch limit, are in the conformance input (`catalog`, below).
 | `catalog_unit_price_item_sku`      | The ID of an item whose catalog variant carries a display-comparator `unit_price` (e.g., a 50 m cable spool quoted per meter); checkout lines need not echo it (`CHECKOUT-0020`)                                                                          | `catalog_test.test_variant_unit_price_invariants`                                                                                                                                                     |
 | `unit_price_item_sku`              | The ID of an item priced on a different transactional basis than its sale basis (such as catch-weight produce priced per pound and sold each): a checkout takes it as `item.id` and MUST echo `item.unit_price`                                           | `catalog_test.test_line_item_echoes_unit_price_when_pricing_basis_differs`                                                                                                                            |
 | `catalog_search_default_page_size` | The page size, a whole number of 1 or more, that `/catalog/search` applies to a request without `pagination.limit`                                                                                                                                        | `catalog_test.test_search_without_limit_applies_default_page_size`                                                                                                                                    |
+| `catalog_loyalty_claim`            | A non-identifying test claim such as `com.example.store_card` that the business accepts without verifying it on Search. Never use a member number.                                                                                                        | `catalog_test.test_provisional_loyalty_omits_display_id`                                                                                                                                              |
 
-Three of their tests need more than the key, and skip saying what.
+When `dev.ucp.common.loyalty` extends Catalog Search, the REST test sends
+`catalog.search_query` with the claim in `context.eligibility`. If the shop
+returns the test claim, it must set `provisional: true` for that entry.
+Every provisional membership must omit `display_id`, even a masked one.
+The test skips as not exercised if the claim is absent and no other
+membership is provisional.
+Only this test uses `/profiles/agent-loyalty.json`. A tunnel to the suite's
+profile server must also serve that path. With an external profile URL
+that the suite cannot map to this path, the test skips.
+
+Three other tests need more than the key, and skip saying what.
 `catalog_test.test_variant_unit_price_invariants` skips with `no trigger
 declared: catalog_unit_price_item_sku naming an item whose catalog variant
 carries unit_price` when the lookup returns no such variant: a variant may

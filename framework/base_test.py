@@ -59,6 +59,7 @@ __all__ = [
   "flag_value",
   "is_local_http_url",
   "is_local_url",
+  "loyalty_profile_url",
   "merged_headers",
   "redact_secrets",
   "unsupported_checkout_profile_url",
@@ -238,6 +239,11 @@ def agent_profile_url() -> str:
     flag_value("agent_profile_url")
     or f"http://localhost:{agent_port}{AgentProfileServer.PROFILE_PATH}"
   )
+
+
+def loyalty_profile_url() -> str | None:
+  """Return the suite's loyalty profile URL, or None for external profiles."""
+  return _suite_profile_url(AgentProfileServer.LOYALTY_PROFILE_PATH)
 
 
 def unsupported_version_profile_url() -> str | None:

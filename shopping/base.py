@@ -940,6 +940,7 @@ class DynamicFixtureContext:
     "catalog_unit_price_item_sku": "get_catalog_unit_price_item_sku",
     "unit_price_item_sku": "get_unit_price_item_sku",
     "catalog_search_default_page_size": "get_catalog_search_default_page_size",
+    "catalog_loyalty_claim": "get_catalog_loyalty_claim",
     "custom_total_item_sku": "get_custom_total_item_sku",
     "total_lines_item_sku": "get_total_lines_item_sku",
     "total_lines_destination": "get_total_lines_destination",
@@ -1387,6 +1388,16 @@ class DynamicFixtureContext:
     if isinstance(val, bool) or not isinstance(val, int) or val < 1:
       return None
     return val
+
+  def get_catalog_loyalty_claim(self) -> str | None:
+    """Read a synthetic claim using the 2026-08-25 reverse_domain_name."""
+    claim = self._get_test_fixture("catalog_loyalty_claim")
+    if isinstance(claim, str) and re.fullmatch(
+      r"[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+",
+      claim,
+    ):
+      return claim
+    return None
 
   def get_action_item_sku(self) -> str | None:
     """Get an item SKU that surfaces an outstanding Action."""

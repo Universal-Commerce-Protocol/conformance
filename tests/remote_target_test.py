@@ -488,6 +488,43 @@ class PublicAddressTest(unittest.TestCase):
     self.assertIsInstance(ucp["payment_handlers"], dict)
     PlatformSchema(**ucp)
 
+  def test_only_the_loyalty_profile_negotiates_search_loyalty(self):
+    """Do not opt other requests into receiving membership data."""
+    loyalty = "dev.ucp.common.loyalty"
+
+    async def fetch(server):
+      async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app),
+        base_url="http://testserver",
+      ) as client:
+        return await client.get("/profiles/agent-loyalty.json")
+
+    for release, path in (
+      ("2026-01-23", None),
+      ("2026-04-08", "loyalty"),
+      ("2026-08-25", "common/extensions/loyalty"),
+    ):
+      with self.subTest(release=release):
+        server = AgentProfileServer(
+          port=0, webhook_port=8284, ucp_version=release
+        )
+        ordinary = server.render_profile()["ucp"]["capabilities"]
+        self.assertNotIn(loyalty, ordinary)
+        response = asyncio.run(fetch(server))
+        self.assertEqual(response.status_code, 200)
+        ucp = response.json()["ucp"]
+        if path is None:
+          self.assertNotIn(loyalty, ucp["capabilities"])
+          continue
+        PlatformSchema(**ucp)
+        (entry,) = ucp["capabilities"][loyalty]
+        self.assertEqual(entry["version"], release)
+        self.assertEqual(entry["extends"], ["dev.ucp.shopping.catalog.search"])
+        self.assertEqual(
+          entry["spec"].rstrip("/"),
+          f"https://ucp.dev/{release}/specification/{path}",
+        )
+
   def test_agent_profile_url(self):
     """Test the UCP-Agent profile URL, by default and when set."""
     with (

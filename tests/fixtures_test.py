@@ -58,6 +58,7 @@ UNSUPPORTED_BY_FLOWER_SHOP = frozenset(
     "catalog_unit_price_item_sku",
     "unit_price_item_sku",
     "catalog_search_default_page_size",
+    "catalog_loyalty_claim",
     "custom_total_item_sku",
     "total_lines_item_sku",
     "total_lines_destination",
@@ -124,6 +125,7 @@ class TriggerTest(unittest.TestCase):
         "catalog_unit_price_item_sku": "cable_50m",
         "unit_price_item_sku": "apples_lb",
         "catalog_search_default_page_size": 10,
+        "catalog_loyalty_claim": "com.example.store_card",
         "custom_total_item_sku": "bottle_deposit_bouquet",
         "total_lines_item_sku": "split_tax_bouquet",
         "total_lines_destination": {
@@ -165,6 +167,7 @@ class TriggerTest(unittest.TestCase):
           "catalog_product_with_options": {"id": "prod_runner"},
           "catalog_variant": {"product_id": "prod_runner"},
           "catalog_search_default_page_size": 0,
+          "catalog_loyalty_claim": "buyer@example.com",
         }
       }
     )
@@ -176,6 +179,7 @@ class TriggerTest(unittest.TestCase):
       "catalog_product_with_options",
       "catalog_variant",
       "catalog_search_default_page_size",
+      "catalog_loyalty_claim",
     ):
       with self.subTest(key=key):
         self.assertIsNone(context.trigger(key))

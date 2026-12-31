@@ -14,12 +14,13 @@
 
 """Catalog tests: search, lookup and get product over the REST binding.
 
-Each test checks a MUST of the catalog specification, an item of the REST
-binding's Conformance list, or a constraint of the catalog schemas. The pages
+Tests check MUSTs of the catalog or loyalty specification, items of the REST
+binding's Conformance list, or catalog schema constraints. The catalog pages
 are specification/shopping/catalog/ in the 2026-08-25 release and
 specification/catalog/ in 2026-04-08, and the rules tested are the same in
 both, except the unit-price and default page size rules, which 2026-08-25
-introduced.
+introduced. The loyalty test sends a `catalog_loyalty_claim` fixture only
+when the business advertises loyalty on search.
 
 The merchant names a query that returns at least one product under
 `catalog.search_query` in its conformance input. Tests that need a product
@@ -41,11 +42,13 @@ builds on the checkout tests' base and needs that capability too.
 import re
 import uuid
 from absl.testing import absltest
-from framework.base_test import BaseIntegrationTest
+from framework.base_test import BaseIntegrationTest, loyalty_profile_url
 from framework.decorators import no_rule
+from framework.decorators import outside_catalog
 from framework.decorators import partly
 from framework.decorators import requires_capability
 from framework.decorators import spec_assert
+from framework.outcomes import CAPABILITY, skip_reason
 from framework.services import gated_scopes, rest_endpoint
 import httpx
 from shopping.base import (
@@ -58,6 +61,7 @@ from shopping.base import (
 
 SEARCH = "dev.ucp.shopping.catalog.search"
 LOOKUP = "dev.ucp.shopping.catalog.lookup"
+LOYALTY = "dev.ucp.common.loyalty"
 CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
 # The statuses that refuse a request body: the 400 the REST binding names for
 # missing parameters, and the 422 of a body that fails validation.
@@ -202,10 +206,14 @@ class CatalogTestBase(BaseIntegrationTest):
       self.skip_no_trigger(name)
     return value
 
-  def post(self, path: str, body: dict) -> httpx.Response:
+  def post(
+    self, path: str, body: dict, *, profile_url: str | None = None
+  ) -> httpx.Response:
     """POST a catalog request with the standard UCP headers."""
     return self.client.post(
-      self.endpoint + path, json=body, headers=self.get_headers()
+      self.endpoint + path,
+      json=body,
+      headers=self.get_headers(custom_profile_url=profile_url),
     )
 
   def json_body(self, response: httpx.Response) -> dict:
@@ -213,8 +221,13 @@ class CatalogTestBase(BaseIntegrationTest):
     try:
       body = response.json()
     except ValueError:
-      self.fail(f"Response is not JSON: {response.text[:200]}")
-    self.assertIsInstance(body, dict, msg="Response body is not an object")
+      if self.include_http_bodies:
+        self.fail(f"Response is not JSON: {response.text[:200]}")
+      body = None
+    if self.include_http_bodies:
+      self.assertIsInstance(body, dict, msg="Response body is not an object")
+    elif not isinstance(body, dict):
+      self.fail("Expected a JSON object in the response")
     return body
 
   def products_of(self, body: dict) -> list[dict]:
@@ -232,12 +245,14 @@ class CatalogTestBase(BaseIntegrationTest):
       return []
     return [v for v in variants if isinstance(v, dict)]
 
-  def search(self, **fields) -> dict:
+  def search(self, *, profile_url: str | None = None, **fields) -> dict:
     """Run the merchant's search query and return the 200 response body."""
     query = self.catalog_config.get("search_query")
     if not query:
       self.skip_no_trigger("catalog.search_query in the conformance input")
-    response = self.post("/catalog/search", {"query": query, **fields})
+    response = self.post(
+      "/catalog/search", {"query": query, **fields}, profile_url=profile_url
+    )
     self.assert_response_status(response, 200)
     return self.json_body(response)
 
@@ -321,6 +336,56 @@ class CatalogTestBase(BaseIntegrationTest):
 @requires_capability(SEARCH)
 class CatalogSearchTest(CatalogTestBase):
   """POST /catalog/search."""
+
+  @requires_capability(LOYALTY)
+  @outside_catalog(
+    "common/extensions/loyalty.md (loyalty.md in 2026-04-08) requires "
+    "provisional memberships to omit display_id"
+  )
+  def test_provisional_loyalty_omits_display_id(self) -> None:
+    """Every provisional membership returned by search omits display_id."""
+    version = min(
+      self.ucp_version,
+      self.advertised_release() or self.ucp_version,
+      self.advertised_release(SEARCH) or self.ucp_version,
+      self.advertised_release(LOYALTY) or self.ucp_version,
+    )
+    if version < "2026-04-08":
+      self.skip_not_applicable("Loyalty requires UCP 2026-04-08 or later")
+    if not self.server_profile.extension_extends(LOYALTY, SEARCH):
+      self.skipTest(skip_reason(CAPABILITY, f"{LOYALTY} extending {SEARCH}"))
+
+    claim = self.require_trigger("catalog_loyalty_claim")
+    if version < "2026-08-25" and not re.fullmatch(
+      r"[a-z][a-z0-9]*(?:\.[a-z][a-z0-9_]*)+", claim
+    ):
+      self.skip_no_trigger("catalog_loyalty_claim")
+
+    profile_url = loyalty_profile_url()
+    if profile_url is None:
+      self.skip_environment("Loyalty needs the suite's agent profile server")
+    # A failing response may contain the very identifier we check for.
+    self.include_http_bodies = False
+    body = self.search(
+      profile_url=profile_url, context={"eligibility": [claim]}
+    )
+    loyalty = body.get("loyalty", {})
+    if not isinstance(loyalty, dict):
+      self.fail("loyalty must be a map")
+    observed = False
+    for key, member in loyalty.items():
+      if not isinstance(member, dict) or not isinstance(
+        member.get("provisional"), bool
+      ):
+        self.fail("Each loyalty membership must have a boolean provisional")
+      if key == claim and not member["provisional"]:
+        self.fail("The unverified test claim must be provisional")
+      if member["provisional"]:
+        observed = True
+        if "display_id" in member:
+          self.fail("A provisional membership must omit display_id")
+    if not observed:
+      self.skip_not_exercised("Search returned no provisional membership")
 
   @no_rule(
     "rest.md Conformance item 1: implement an endpoint for each advertised "
