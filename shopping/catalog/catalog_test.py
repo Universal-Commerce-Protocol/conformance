@@ -174,9 +174,9 @@ def negotiated(body) -> str | None:
   return version if isinstance(version, str) else None
 
 
-# `$.filters.condition`, `$.filters["condition"]` or `$.filters['condition']`.
+# `$.filters.condition` (any quoting) or one element, e.g. `[0]`.
 CONDITION_FILTER_PATH = re.compile(
-  r"^\$\.filters(\.condition|\[[\"']condition[\"']\])"
+  r"^\$\.filters(\.condition|\[[\"']condition[\"']\])($|\[[0-9]+\]$)"
 )
 
 

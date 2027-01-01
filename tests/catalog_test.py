@@ -1447,9 +1447,19 @@ class ConditionTestsTest(CatalogCase):
       self.check(self.FILTER, ConditionBusiness("notes_a_variant"))
     )
     self.assertIn("product 'prod_gift_card'", message)
-    for path in ("$.filters.condition", '$.filters["condition"]'):
+    for path in (
+      "$.filters.condition",
+      '$.filters["condition"]',
+      "$.filters.condition[0]",
+    ):
       self.assertTrue(catalog_test.names_condition_filter(path), path)
-    for path in (None, "$.products[0].variants[0].condition", "$.filters"):
+    for path in (
+      None,
+      "$.products[0].variants[0].condition",
+      "$.filters",
+      "$.filters.condition_other",
+      "$.filters.condition.value",
+    ):
       self.assertFalse(catalog_test.names_condition_filter(path), path)
 
   def test_a_response_negotiated_back_is_not_applicable(self) -> None:
