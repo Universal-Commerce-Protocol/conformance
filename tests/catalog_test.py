@@ -37,8 +37,10 @@ from framework.base_test import BaseIntegrationTest
 from framework.discovery import UcpProfile
 from framework.outcomes import (
   CAPABILITY,
+  FAILED,
   NO_TRIGGER,
   NOT_APPLICABLE,
+  NOT_APPLICABLE_PREFIX,
   NOT_EXERCISED,
   PASSED,
   SKIPPED,
@@ -1273,6 +1275,261 @@ class SearchTestsTest(CatalogCase):
       },
     )
     self.assertIn("CATALOG-0008", failure(getattr(same_test, method)))
+
+
+class ConditionBusiness(Business):
+  """A catalog whose variants state `condition`, behind MockTransport.
+
+  Three products: a phone sold new and refurbished, a case sold new, and a
+  gift card with no stated condition. As built it follows ucp#1070; each
+  fault breaks one rule.
+  """
+
+  def __init__(self, fault: str | None = None, **options: Any) -> None:
+    """Configure the business.
+
+    Args:
+      fault: None follows the rules. "empty": the case's condition is [].
+        "duplicate": it is ["new", "new"]. "no_labels": no variant states
+        a condition. "ignores_filter": a filtered search returns every
+        product. "unstated_matches": the gift card, with no condition,
+        matches every filter. "reports_drop": it ignores the filter and
+        says so in an info message. "refuses": it answers the filter 400.
+        "keeps_variants": a matching product keeps its other variants,
+        which the specification allows. "notes_a_variant": it ignores the
+        filter and sends a message about one variant's `condition`.
+        "negotiates_back": it ignores the filter and answers on 2026-08-25.
+      **options: What `Business` takes.
+
+    """
+    super().__init__(**options)
+    self.fault = fault
+
+  def catalog(self) -> list[dict[str, Any]]:
+    """Return the products, each with the variants it sells."""
+    case = {"empty": [], "duplicate": ["new", "new"]}.get(self.fault, ["new"])
+    stated = {
+      "var_phone_new": ["new"],
+      "var_phone_refurbished": ["used", "refurbished"],
+      "var_case": case,
+    }
+    if self.fault == "no_labels":
+      stated = {}
+    products = []
+    for product_id, variant_ids in (
+      ("prod_phone", ["var_phone_new", "var_phone_refurbished"]),
+      ("prod_case", ["var_case"]),
+      ("prod_gift_card", ["var_gift_card"]),
+    ):
+      variants = [
+        {
+          "id": variant_id,
+          "title": variant_id,
+          "description": {"plain": variant_id},
+          "price": dict(SPOOL_PRICE),
+          **({"condition": stated[variant_id]} if variant_id in stated else {}),
+        }
+        for variant_id in variant_ids
+      ]
+      products.append(
+        {
+          "id": product_id,
+          "title": product_id,
+          "description": {"plain": product_id},
+          "price_range": {"min": SPOOL_PRICE, "max": SPOOL_PRICE},
+          "variants": variants,
+        }
+      )
+    return products
+
+  def _ok(self, capability: str, **members: Any) -> httpx.Response:
+    # Answers on a release after 2026-08-25 unless it negotiates back.
+    version = RELEASE if self.fault == "negotiates_back" else "2026-12-22"
+    envelope = {
+      "version": version,
+      "capabilities": {capability: [{"version": version}]},
+    }
+    return httpx.Response(200, json={"ucp": envelope, **members})
+
+  def _search(self, body: dict[str, Any]) -> httpx.Response:
+    wanted = (body.get("filters") or {}).get("condition")
+    products = self.catalog()
+    if self.fault == "notes_a_variant":
+      message = {
+        "type": "info",
+        "code": "condition_estimated",
+        "path": "$.products[1].variants[0].condition",
+        "content": "This condition is the seller's estimate.",
+      }
+      return self._ok(SEARCH, products=products, messages=[message])
+    if wanted is None or self.fault in ("ignores_filter", "negotiates_back"):
+      return self._ok(SEARCH, products=products)
+    if self.fault == "refuses":
+      return httpx.Response(400, json={"code": "invalid_request"})
+    if self.fault == "reports_drop":
+      message = {
+        "type": "info",
+        "code": "unsupported_filter",
+        "path": '$.filters["condition"]',
+        "content": "The condition filter was not applied.",
+      }
+      return self._ok(SEARCH, products=products, messages=[message])
+
+    def matches(variant: dict[str, Any]) -> bool:
+      if "condition" not in variant:
+        return self.fault == "unstated_matches"
+      return not set(wanted).isdisjoint(variant["condition"])
+
+    found = []
+    for product in products:
+      kept = [v for v in product["variants"] if matches(v)]
+      if kept:
+        if self.fault != "keeps_variants":
+          product["variants"] = kept
+        found.append(product)
+    return self._ok(SEARCH, products=found)
+
+
+class ConditionTestsTest(CatalogCase):
+  """The variant condition tests of ucp#1070."""
+
+  SHAPE = "test_search_variant_condition_is_distinct_labels"
+  FILTER = "test_search_condition_filter_matches_a_labeled_variant"
+
+  def check(self, method: str, business: Business) -> Any:
+    """Return a condition test method wired to a business."""
+    test = wired(catalog_test.CatalogSearchTest, method, business)
+    return getattr(test, method)
+
+  def test_a_conforming_business_passes(self) -> None:
+    """Both tests pass, also when a match keeps its other variants."""
+    for fault in (None, "keeps_variants"):
+      with self.subTest(fault=fault):
+        business = ConditionBusiness(fault)
+        self.check(self.SHAPE, business)()
+        self.check(self.FILTER, business)()
+    # The label carried by the fewest products is the one filtered on.
+    self.assertEqual(
+      business.bodies("/catalog/search")[-1],
+      {"query": "cable", "filters": {"condition": ["refurbished"]}},
+    )
+
+  def test_an_empty_or_repeated_condition_fails(self) -> None:
+    """[] and ["new", "new"] are not condition arrays."""
+    for fault, problem in (
+      ("empty", "expected a non-empty array, got []"),
+      ("duplicate", "expected distinct labels, got ['new', 'new']"),
+    ):
+      with self.subTest(fault=fault):
+        message = failure(self.check(self.SHAPE, ConditionBusiness(fault)))
+        self.assertIn(f"variant 'var_case': {problem}", message)
+
+  def test_condition_problem_reads_any_json(self) -> None:
+    """Only a non-empty array of distinct non-empty strings has no problem."""
+    self.assertIsNone(catalog_test.condition_problem(["new", "secondhand"]))
+    self.assertIsNone(catalog_test.condition_problem(["mint"]))
+    for value in ([], None, "new", {"new": 1}, [""], [1], ["a", "a"]):
+      with self.subTest(value=value):
+        self.assertIsNotNone(catalog_test.condition_problem(value))
+
+  def test_an_ignored_filter_fails(self) -> None:
+    """Products without the label come back as if no filter was sent."""
+    message = failure(
+      self.check(self.FILTER, ConditionBusiness("ignores_filter"))
+    )
+    self.assertIn("filters.condition ['refurbished']", message)
+    self.assertIn("product 'prod_case'", message)
+    self.assertIn("product 'prod_gift_card'", message)
+
+  def test_a_message_about_a_variant_does_not_skip(self) -> None:
+    """Only a message on `filters.condition` reads as a dropped filter."""
+    message = failure(
+      self.check(self.FILTER, ConditionBusiness("notes_a_variant"))
+    )
+    self.assertIn("product 'prod_gift_card'", message)
+    for path in (
+      "$.filters.condition",
+      '$.filters["condition"]',
+      "$.filters.condition[0]",
+    ):
+      self.assertTrue(catalog_test.names_condition_filter(path), path)
+    for path in (
+      None,
+      "$.products[0].variants[0].condition",
+      "$.filters",
+      "$.filters.condition_other",
+      "$.filters.condition.value",
+    ):
+      self.assertFalse(catalog_test.names_condition_filter(path), path)
+
+  def test_a_response_negotiated_back_is_not_applicable(self) -> None:
+    """A newer profile that answers on 2026-08-25 is not graded."""
+    for method in (self.SHAPE, self.FILTER):
+      with self.subTest(method=method):
+        with self.assertRaises(unittest.SkipTest) as skipped:
+          self.check(method, ConditionBusiness("negotiates_back"))()
+        self.assertTrue(
+          str(skipped.exception).startswith(NOT_APPLICABLE_PREFIX),
+          skipped.exception,
+        )
+
+  def test_a_variant_without_condition_does_not_match(self) -> None:
+    """The gift card states no condition, so no filter returns it."""
+    message = failure(
+      self.check(self.FILTER, ConditionBusiness("unstated_matches"))
+    )
+    self.assertIn(
+      "product 'prod_gift_card': variant conditions [None]", message
+    )
+    self.assertNotIn("prod_phone", message)
+
+  def test_no_labels_a_reported_drop_or_a_refusal_is_not_exercised(
+    self,
+  ) -> None:
+    """Without a label, or with the filter not applied, nothing is checked."""
+    for method, fault in (
+      (self.SHAPE, "no_labels"),
+      (self.FILTER, "no_labels"),
+      (self.FILTER, "reports_drop"),
+      (self.FILTER, "refuses"),
+    ):
+      with self.subTest(method=method, fault=fault):
+        category, _ = self.skip_of(self.check(method, ConditionBusiness(fault)))
+        self.assertEqual(category, NOT_EXERCISED)
+
+  def test_only_a_server_newer_than_2026_08_25_is_graded(self) -> None:
+    """Older servers skip as not applicable unless version gating is off."""
+    for method in (self.SHAPE, self.FILTER):
+      for release in ("2026-04-08", RELEASE):
+        with self.subTest(method=method, release=release):
+          business = ConditionBusiness("ignores_filter")
+          outcome = run(
+            catalog_test.CatalogSearchTest,
+            method,
+            profile(SEARCH, release=release),
+            business,
+            {},
+          )
+          self.assertEqual(outcome.status, NOT_APPLICABLE, outcome)
+          self.assertEqual(business.requests, [])
+      with self.subTest(method=method, release="2026-12-22"):
+        outcome = run(
+          catalog_test.CatalogSearchTest,
+          method,
+          profile(SEARCH, release="2026-12-22"),
+          ConditionBusiness(),
+          {},
+        )
+        self.assertEqual(outcome.status, PASSED, outcome)
+    with flagsaver.flagsaver(version_gating="off"):
+      outcome = run(
+        catalog_test.CatalogSearchTest,
+        self.FILTER,
+        profile(SEARCH, release="2026-04-08"),
+        ConditionBusiness("ignores_filter"),
+        {},
+      )
+    self.assertEqual(outcome.status, FAILED, outcome)
 
 
 class LookupTestsTest(CatalogCase):
