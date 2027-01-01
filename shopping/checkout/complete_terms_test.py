@@ -32,7 +32,11 @@ _CHECKOUT = "dev.ucp.shopping.checkout"
 
 
 def _purchase_terms(body: dict[str, Any]) -> dict[str, Any]:
-  """Return the currency, the total and the top-level lines of a checkout."""
+  """Return the currency, the total and the top-level lines of a checkout.
+
+  Other totals entries (discounts, fulfillment, tax) and the lines that carry
+  `parent_id` are left out. A change to them shows only if it moves the total.
+  """
   return {
     "currency": body.get("currency"),
     "total": [
@@ -72,8 +76,8 @@ class CompleteTermsTest(ShoppingIntegrationTestBase):
     Then the completed checkout, in the response and on Get Checkout, has
     the same currency, total and top-level line items.
 
-    A business may refuse to complete, so the test skips when no order is
-    placed.
+    A business may refuse to complete, with a 4xx or in-band, so the test
+    skips when no order is placed. Any other non-200 status fails.
     """
     self._skip_unless_stated()
     created = self.create_checkout_session(buyer=self.DEFAULT_BUYER)
@@ -87,6 +91,11 @@ class CompleteTermsTest(ShoppingIntegrationTestBase):
     terms = _purchase_terms(reviewed)
 
     response = self.attempt_complete_checkout(checkout_id)
+    if 400 <= response.status_code < 500:
+      self.skip_not_exercised(
+        f"Complete Checkout was refused with HTTP {response.status_code}:"
+        f" {response.text[:500]}"
+      )
     self.assert_response_status(response, 200)
     completed = self.settle_completion(checkout_id, response.json())
     problem = completion_problem(completed)

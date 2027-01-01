@@ -38,6 +38,8 @@ class TermsStore(StrictStore):
   def _complete(
     self, checkout: dict[str, Any], body: dict[str, Any]
   ) -> httpx.Response:
+    if self.fault in ("409", "500"):
+      return httpx.Response(int(self.fault), json={"detail": "Try later"})
     if self.fault == "refuse":
       view = self._view(checkout)
       view["status"] = "incomplete"
@@ -112,6 +114,13 @@ class CompleteTermsTest(unittest.TestCase):
     category, detail = skipped(self.check(TermsStore("refuse")))
     self.assertEqual(category, NOT_EXERCISED)
     self.assertIn("New price", detail)
+    category, detail = skipped(self.check(TermsStore("409")))
+    self.assertEqual(category, NOT_EXERCISED)
+    self.assertIn("HTTP 409", detail)
+
+  def test_server_error_fails(self):
+    """Test that a 5xx is a failure, not a refusal."""
+    self.assertIn("500", failure(self.check(TermsStore("500"))))
 
 
 if __name__ == "__main__":
