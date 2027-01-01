@@ -776,6 +776,35 @@ class TerminalSessionsAgainstStrictStoreTest(unittest.TestCase):
     )
     self.assertEqual(store.checkouts[created["id"]]["status"], "canceled")
 
+  def test_cancel_during_an_accepted_completion_is_final(self):
+    """A cancel that wins over an accepted completion leaves no order."""
+    store = strict_store.StrictStore(async_completion=True)
+    probe = make_probe(store)
+    checkouts = [
+      probe.create_checkout_session(buyer=probe.DEFAULT_BUYER)["id"]
+      for _ in range(2)
+    ]
+    for checkout_id in checkouts:
+      accepted = probe.attempt_complete_checkout(checkout_id)
+      self.assertEqual(accepted.json()["status"], "complete_in_progress")
+    canceled, kept = (
+      f"{strict_store.ENDPOINT}/checkout-sessions/{checkout_id}"
+      for checkout_id in checkouts
+    )
+
+    response = probe.client.post(f"{canceled}/cancel")
+
+    self.assertEqual(response.json()["status"], "canceled")
+    for _ in range(2):
+      read = probe.client.get(canceled).json()
+      self.assertEqual(read["status"], "canceled")
+      self.assertNotIn("order", read)
+    self.assertEqual(store.orders, {})
+    self.assertEqual(store.deliveries, [])
+    # The other accepted completion still settles.
+    self.assertEqual(probe.client.get(kept).json()["status"], "completed")
+    self.assertEqual(len(store.orders), 1)
+
   def test_terminal_words_reject_incomplete_and_missing_buyer(self):
     """Unrelated validation errors do not pass terminal-session checks."""
     from shopping.checkout import lifecycle_test

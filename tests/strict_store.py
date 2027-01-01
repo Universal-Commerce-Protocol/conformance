@@ -481,6 +481,9 @@ class StrictStore:
     if checkout["status"] == "canceled":
       return self._not_found(checkout["id"])
     checkout["status"] = "canceled"
+    # A cancel that wins over an accepted completion also drops the order the
+    # next Get would place: `canceled` is terminal.
+    self._pending.discard(checkout["id"])
     return httpx.Response(200, json=self._view(checkout))
 
   def _place(self, checkout: dict[str, Any]) -> None:
